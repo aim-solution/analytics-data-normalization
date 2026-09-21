@@ -1,0 +1,19 @@
+# Секрети та локальна конфігурація
+.env
+*.json.key
+service-account*.json
+
+# Результати прогонів і кеш
+projects/*/cache/
+
+# Робочі файли
+__pycache__/
+*.pyc
+.DS_Store
+.idea/
+~$*.xlsx
+
+./data/input/*
+./data/output/*
+
+AIM_Data_TIM_2024_01-12.xlsx

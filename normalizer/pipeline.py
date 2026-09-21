@@ -1,0 +1,270 @@
+"""Оркестрація конвеєра.
+
+Порядок фаз свідомо такий: спершу ДЕШЕВЕ по всіх рядках, потім ДОРОГЕ по тому,
+що лишилось, і дороге працює з патернами, а не з рядками.
+"""
+import collections, csv, os, time
+
+from . import ingest, resolve as R, segment, validate as V
+from .config import Project
+from .dedupe import PatternCache
+from .extract_llm import get as get_llm
+from .extract_rules import (SubbrandMatcher, brand_of_declaration, contextual_match,
+                            density, dimensions)
+from .learn import LearningLoop
+from .output import write
+from .prefilter import Prefilter
+
+
+def _write_learned_rules(project_path, rules):
+    """Правила, вивчені LLM, лишаються окремим файлом — щоб їх можна було
+    переглянути і відкликати, не чіпаючи ручний і намайнений словники."""
+    if not rules:
+        return
+    path = os.path.join(project_path, "dict", "aliases_llm.csv")
+    known = set()
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as f:
+            known = {r["alias"] for r in csv.DictReader(f) if r.get("alias")}
+    new = [c for c in rules if c.alias not in known]
+    if not new:
+        return
+    exists = os.path.exists(path)
+    with open(path, "a", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        if not exists:
+            w.writerow(["alias", "subbrand", "support", "confidence", "sample"])
+        for c in new:
+            w.writerow([c.alias, c.subbrand, c.support, round(c.confidence, 2), c.sample[:200]])
+
+
+def _load_known_non_products(project_path, taxonomy_fingerprint):
+    """Патерни, про які минулого разу з'ясували: це не товар цього ринку.
+
+    Прив'язані до відбитка таксономії: щойно в неї додали суббренди, питання
+    ставиться заново — раптом тепер відповідник з'явився."""
+    path = os.path.join(project_path, "dict", "known_non_products.csv")
+    if not os.path.exists(path):
+        return frozenset(), []
+    with open(path, encoding="utf-8") as f:
+        rows = list(csv.DictReader(f))
+    live = {r["pattern"] for r in rows
+            if r.get("taxonomy_fingerprint") == taxonomy_fingerprint}
+    return frozenset(live), rows
+
+
+def _write_known_non_products(project_path, previous, entities, taxonomy_fingerprint):
+    path = os.path.join(project_path, "dict", "known_non_products.csv")
+    by_pattern = {r["pattern"]: r for r in previous}
+    for e in entities:
+        if not e.get("pattern"):
+            continue
+        by_pattern[e["pattern"]] = {
+            "pattern": e["pattern"],
+            "proposed_name": e.get("proposed") or e.get("alias") or "",
+            "positions": e.get("cluster_size", 0),
+            "taxonomy_fingerprint": taxonomy_fingerprint,
+            "sample": e.get("sample", "")[:200],
+        }
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, ["pattern", "proposed_name", "positions",
+                               "taxonomy_fingerprint", "sample"])
+        w.writeheader()
+        w.writerows(by_pattern.values())
+
+
+def _extend_product_index(project_path, learned):
+    """Нові пари (суббренд, товщина) дописуються в каталог.
+
+    Товщину беремо з опису, формат назви — зі словника. Наступного місяця така
+    сама позиція піде як звичайне влучання, без жодних прапорців. Саме це знімає
+    потребу «перевіряти все-все» на новому ринку."""
+    if not learned:
+        return 0
+    path = os.path.join(project_path, "dict", "product_index_learned.csv")
+    known = set()
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as f:
+            known = {(r["subbrand"], r["thickness"]) for r in csv.DictReader(f)}
+    new = {}
+    for sb, th, pn in learned:
+        key = (sb, str(int(th)))
+        if key in known or key in new:
+            continue
+        new[key] = pn
+    if not new:
+        return 0
+    exists = os.path.exists(path) and os.path.getsize(path) > 0
+    with open(path, "a", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        if not exists:
+            w.writerow(["subbrand", "thickness", "product_name", "source"])
+        for (sb, th), pn in sorted(new.items()):
+            w.writerow([sb, th, pn, "learned_format"])
+    return len(new)
+
+
+def _write_new_entities(project_path, entities):
+    """Черга нових сутностей: LLM каже «жоден суббренд не підходить».
+
+    Це не сміття — це або справді новий продукт на ринку, або промах префільтра.
+    І те, й те вимагає рішення людини, тому складається окремим файлом."""
+    if not entities:
+        return
+    agg = {}
+    for e in entities:
+        key = (e["proposed"] or e["alias"] or e["sample"][:60]).strip()
+        cur = agg.setdefault(key, {"proposed": e["proposed"], "positions": 0,
+                                   "sample": e["sample"]})
+        cur["positions"] += e["cluster_size"]
+    path = os.path.join(project_path, "dict", "new_entities_proposed.csv")
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(["proposed_name", "positions", "sample", "decision"])
+        for k, v in sorted(agg.items(), key=lambda kv: -kv[1]["positions"]):
+            w.writerow([k, v["positions"], v["sample"], ""])
+
+
+def run(project_path, input_path, output_path, llm_provider="none", use_cache=True):
+    t0 = time.time()
+    p = Project(project_path)
+
+    # ── фаза 0-1: прийом і префільтр ───────────────────────────────────────
+    rows = ingest.read_rows(input_path, p.source)
+    kept, dropped = Prefilter(p.filters).apply(rows)
+
+    matcher = SubbrandMatcher(p.aliases)
+    cache = PatternCache(os.path.join(project_path, "cache", "patterns.json"),
+                         fingerprint=p.fingerprint) if use_cache else None
+
+    # ── фаза 2: сегментація ────────────────────────────────────────────────
+    stats = collections.Counter()
+    items = []
+    is_product = lambda f: bool(matcher.match(f)[0])          # noqa: E731
+    for rec in kept:
+        text = str(rec.get("description") or "")
+        foot = segment.footer(text)
+        frags = segment.items(text, is_product=is_product)
+        if not frags:
+            stats["descriptions_without_items"] += 1
+            frags = [text[:300]]        # не втрачаємо рядок — піде в чергу на перегляд
+        brand = brand_of_declaration(rec, foot, p)
+        for i, fr in enumerate(frags):
+            items.append({"rec": rec, "foot": foot, "index": i, "fragment": fr,
+                          "brand": brand})
+
+    # ── фаза 3: трек А по всіх позиціях ────────────────────────────────────
+    from .textnorm import key_exact
+    for it in items:
+        fr = it["fragment"]
+        exact = p.patterns.get(key_exact(fr))
+        if exact:                     # рішення аналітика за цим патерном — без питань
+            it.update(subbrand=exact["subbrand"], kind="exact_alias", score=1.0)
+            stats["track_a_manual_pattern"] += 1
+            continue
+        cached = cache.get(fr) if cache else None
+        if cached:
+            sb, kind, score = cached["subbrand"], cached["kind"], cached["score"]
+        else:
+            sb, kind, score = matcher.match(fr)
+            if not sb:
+                # бренд декларації відомий із ТМ/виробника — пробуємо «Марка X»
+                sb = contextual_match(fr, it.get("brand"), p)
+                if sb:
+                    kind, score = "contextual_alias", 0.9
+            if cache and sb:
+                cache.put(fr, {"subbrand": sb, "kind": kind, "score": score})
+        it.update(subbrand=sb, kind=kind, score=score)
+        stats[f"track_a_{kind}" if sb else "residual"] += 1
+
+    # ── фаза 4: цикл навчання на залишку ───────────────────────────────────
+    residual = [it["fragment"] for it in items if not it["subbrand"]]
+    resolved_pairs = [(it["fragment"], it["subbrand"]) for it in items if it["subbrand"]]
+    llm_error, loop = None, None
+    if residual:
+        try:
+            llm = get_llm(llm_provider)
+        except RuntimeError as e:
+            from .extract_llm import NoopLLM
+            llm, llm_error = NoopLLM(), str(e)
+        if llm.name != "none":
+            known, known_rows = _load_known_non_products(project_path, p.taxonomy_fingerprint)
+            loop = LearningLoop(p, matcher, llm,
+                                corpus=[it["fragment"] for it in items])
+            loop.known_non_products = known
+            try:
+                learned = loop.run(residual, resolved_pairs)
+            except Exception as e:                       # noqa: BLE001
+                llm_error, learned = str(e), {}
+            for it in items:
+                if not it["subbrand"] and it["fragment"] in learned:
+                    it.update(subbrand=learned[it["fragment"]], kind="llm", score=0.7)
+                    stats["track_b"] += 1
+                    if cache:
+                        cache.put(it["fragment"],
+                                  {"subbrand": it["subbrand"], "kind": "llm", "score": 0.7})
+            _write_learned_rules(project_path, loop.accepted)
+            _write_new_entities(project_path, loop.new_entities)
+            _write_known_non_products(project_path, known_rows, loop.new_entities,
+                                      p.taxonomy_fingerprint)
+
+    # ── фаза 5-6: резолюція, густина на рівні декларації ────────────────────
+    normalized = []
+    learned_names = []
+    for it in items:
+        rec, fr = it["rec"], it["fragment"]
+        dims = dimensions(fr, p.rules)
+        qty, unit = segment.quantity(fr)
+        dd = density(fr, str(rec.get("description") or ""))
+        row = R.resolve(rec, it["foot"], it["subbrand"] or "", dims, qty, unit, dd, p)
+        row.update({"_row_uid": rec["_row_uid"], "_source_file": rec["_source_file"],
+                    "_source_row": rec["_source_row"], "_item_index": it["index"],
+                    "_item_text": fr[:2000],
+                    "_source_description": str(rec.get("description") or "")[:32000],
+                    "_track": {"llm": "B"}.get(it["kind"], "A" if it["subbrand"] else "unresolved")})
+        row["_match_kind"], row["_match_score"] = it["kind"], it["score"]
+        conf = p.confirmed.get(key_exact(fr))
+        if conf:
+            same = str(row.get("Subbrand") or "").strip() == conf.get("subbrand", "").strip()
+            row["_confirmed"] = "match" if same else "changed"
+        if row.pop("_pn_source", None) == "learned_format" and row.get("Subbrand"):
+            learned_names.append((row["Subbrand"], row["Thickness, mm"], row["Product name"]))
+        normalized.append(row)
+
+    # ── фаза 7: валідація і вивід ──────────────────────────────────────────
+    _extend_product_index(project_path, learned_names)
+    for row in normalized:
+        V.validate_row(row, row.pop("_match_kind", None), row.pop("_match_score", None), p)
+        row.pop("_pn_source", None)
+    review = [r for r in normalized if r.pop("_needs_review", False)]
+    if cache:
+        cache.save()
+
+    track_a = sum(v for k, v in stats.items() if k.startswith("track_a_"))
+    summary = {
+        "Проєкт": p.name,
+        "Вхідний файл": os.path.basename(input_path),
+        "Сирих рядків": len(rows),
+        "Пройшли префільтр": len(kept),
+        "Відсіяно префільтром": len(dropped),
+        "Позицій на виході (рядок = позиція)": len(normalized),
+        "Закрито треком А (словник+правила)": track_a,
+        "Закрито треком Б (LLM)": stats["track_b"],
+        "Не розпізнано": stats["residual"] - stats["track_b"],
+        "У черзі на перегляд": len(review),
+        "Частка на перегляд": f"{len(review)/max(len(normalized),1):.1%}",
+        "Попадань у кеш патернів": cache.hits if cache else 0,
+        "Унікальних патернів у кеші": len(cache.data) if cache else 0,
+        "LLM-провайдер": llm_provider if not llm_error else f"{llm_provider} (недоступний)",
+    }
+    if loop:
+        summary.update(loop.summary())
+        if stats["residual"]:
+            summary["Викликів LLM на 100 нерозпізнаних позицій"] = round(
+                loop.llm_calls / stats["residual"] * 100, 1)
+    if llm_error:
+        summary["УВАГА: трек Б не відпрацював"] = llm_error[:200]
+    summary["Час виконання, с"] = round(time.time() - t0, 1)
+
+    write(output_path, p.schema, normalized, review, dropped, summary)
+    return summary

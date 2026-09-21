@@ -1,0 +1,78 @@
+# Колонки виводу. Перший блок — формат AIM_market_monitoring, другий — нові характеристики,
+# третій — службові поля аудиту (питання 1: зв'язок з сирим рядком зберігаємо).
+columns:
+  - KD
+  - UA Company
+  - Foreign partner
+  - Date
+  - Month
+  - Year
+  - prod(sales)/ imp/exp
+  - HS Code
+  - Type
+  - Country of Producer/ Destination
+  - Producer holding
+  - Brand group
+  - Brand
+  - Subbrand
+  - Form type
+  - Product name
+  - Thickness, mm
+  - Width, mm
+  - Length, mm
+  - Quantity
+  - Quantity unit
+  - Declared density, kg/m3
+enums:
+  Form type: [slab, roll, cylinder, Blowing wool]
+# Три порожні колонки, які заповнює аналітик у review_queue:
+#   _ok            — «тут усе правильно, більше не питай» (будь-яка позначка)
+#   _fix_subbrand  — правильний суббренд, якщо система помилилась
+#   _fix_alias     — текст-ознака, щоб виправлення узагальнилось на всі написання
+# tools/ingest_review.py перетворює їх на правила словника
+audit_columns:
+  - _ok
+  - _fix_subbrand
+  - _fix_alias
+  - _row_uid
+  - _source_file
+  - _source_row
+  - _item_index
+  - _item_text
+  - _source_description
+  - _track
+  - _confidence
+  - _flags
+
+# Порядок колонок в аркуші review_queue: спершу те, чим аналітик користується,
+# щоб не гортати таблицю вправо через 25 колонок на кожному рядку.
+review_columns:
+  - _ok
+  - _fix_subbrand
+  - _fix_alias
+  - _flags
+  - _confidence
+  - Subbrand
+  - Product name
+  - Type
+  - Form type
+  - Thickness, mm
+  - Width, mm
+  - Length, mm
+  - Quantity
+  - Quantity unit
+  - _item_text
+  - _source_description
+  - UA Company
+  - Foreign partner
+  - Date
+  - HS Code
+  - Country of Producer/ Destination
+  - Producer holding
+  - Brand group
+  - Brand
+  - Declared density, kg/m3
+  - _track
+  - _row_uid
+  - _source_row
+  - _item_index
