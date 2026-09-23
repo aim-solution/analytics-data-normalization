@@ -102,6 +102,9 @@ class NoopLLM:
     def extract(self, fragments, subbrands):
         return [None] * len(fragments)
 
+    def ping(self):
+        return None
+
 
 class VertexLLM:
     """Не тестовано в цій сесії — потребує облікових даних GCP.

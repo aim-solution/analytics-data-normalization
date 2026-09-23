@@ -10,7 +10,8 @@ def read_rows(path, source_cfg):
     it = ws.iter_rows(values_only=True)
     hdr = list(next(it))
     pos = {h: i for i, h in enumerate(hdr) if h is not None}
-    mapping = source_cfg["columns"]
+    mapping = {k: v for k, v in (source_cfg.get("columns") or {}).items()
+               if v and str(v) != "CHANGE_ME"}
     missing = [src for src in mapping.values() if src not in pos]
     if missing:
         raise ValueError(f"У файлі немає колонок джерела: {missing}")

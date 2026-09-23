@@ -34,6 +34,7 @@ audit_columns:
   - _ok
   - _fix_subbrand
   - _fix_alias
+  - _note
   - _row_uid
   - _source_file
   - _source_row
@@ -50,6 +51,7 @@ review_columns:
   - _ok
   - _fix_subbrand
   - _fix_alias
+  - _note
   - _flags
   - _confidence
   - Subbrand

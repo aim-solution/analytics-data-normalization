@@ -1,7 +1,13 @@
 """Крок 2 — сегментація. Один опис -> N товарних позицій (рядок = позиція).
 Плюс «підвал» опису: країна виробництва, виробник, торгова марка — вони спільні
-для всіх позицій декларації."""
+для всіх позицій декларації.
+
+Регулярні вирази можна перекрити з `parse.yaml` профілю через `configure()`.
+Без файлу лишаються типові правила української митниці (пілот).
+`mode: single` — один рядок джерела = одна позиція (накладні, прайси)."""
 import re
+
+MODE = "multi"
 
 SPLIT = re.compile(r";|\n|\.(?=[А-ЯІЇЄA-Z])|(?<=\d)\s*;\s*")
 FOOTER_CUT = re.compile(r"(Кра[їi]на\s*виробництва|Виробник\s*[:\s]|Тор[гr]\w*\s*марка)", re.I)
@@ -42,10 +48,46 @@ NOISE = re.compile(
     r"НОМЕР\s*ПАРТІ|ДЕКЛАРАЦІ|СЕРТИФІКАТ|НЕ\s*МІСТИТЬ|ТЕПЛОПРОВІДНОСТ)", re.I)
 
 
+def configure(cfg=None):
+    """Підставляє regex з parse.yaml. Порожній/відсутній конфіг — типові значення."""
+    global MODE, SPLIT, FOOTER_CUT, RE_COUNTRY_CODE, RE_COUNTRY_NAME, RE_PRODUCER, RE_TM, NOISE
+    MODE = "multi"
+    SPLIT = re.compile(r";|\n|\.(?=[А-ЯІЇЄA-Z])|(?<=\d)\s*;\s*")
+    FOOTER_CUT = re.compile(r"(Кра[їi]на\s*виробництва|Виробник\s*[:\s]|Тор[гr]\w*\s*марка)", re.I)
+    RE_COUNTRY_CODE = re.compile(r"Кра[їi]на\s*виробництва\s*[:\-]?\s*([A-ZА-ЯІЇЄ]{2})\b", re.I)
+    RE_COUNTRY_NAME = re.compile(
+        r"Кра[їi]на\s*виробництва\s*[:\-]?\s*([А-ЯІЇЄа-яіїєʼ'\- ]{4,25})", re.I)
+    RE_PRODUCER = re.compile(
+        r"Виробник\s*[:\-]?\s*(.+?)(?:\s*[,;.]?\s*(?:Кра[їi]на\s*виробництва|Тор[гr]\w*\s*марка)|$)",
+        re.I | re.S)
+    RE_TM = re.compile(r"Тор[гr]\w*\s*марка\s*[:\-]?\s*[\"«]?([^\"».;]{2,60})", re.I)
+    NOISE = re.compile(
+        r"(ТУ\s*У\b|ДСТУ|ГОСТ|\bEN\s*\d{3}|ХІМІЧНИЙ\s*СКЛАД|ВМІСТ\s*ОКСИД|МАС\.?\s*%|"
+        r"НОМЕР\s*ПАРТІ|ДЕКЛАРАЦІ|СЕРТИФІКАТ|НЕ\s*МІСТИТЬ|ТЕПЛОПРОВІДНОСТ)", re.I)
+    if not cfg:
+        return
+    MODE = str(cfg.get("mode") or "multi").strip().lower()
+    def rx(key, current):
+        raw = cfg.get(key)
+        return re.compile(raw, re.I | re.S) if raw else current
+    SPLIT = rx("split", SPLIT)
+    FOOTER_CUT = rx("footer_cut", FOOTER_CUT)
+    RE_COUNTRY_CODE = rx("country_code", RE_COUNTRY_CODE)
+    RE_COUNTRY_NAME = rx("country_name", RE_COUNTRY_NAME)
+    RE_PRODUCER = rx("producer", RE_PRODUCER)
+    RE_TM = rx("trademark", RE_TM)
+    NOISE = rx("noise", NOISE)
+
+
 def parts(text):
     """Сирі фрагменти опису, ще без склеювання."""
-    body = text
+    body = text or ""
     m = FOOTER_CUT.search(body)
+    if MODE == "single":
+        if m:
+            body = body[:m.start()]
+        body = re.sub(r"\s+", " ", body.strip(" .,:;-"))
+        return [body] if len(body) >= 3 else []
     if m and m.start() > 40:
         body = body[:m.start()]
     out = []

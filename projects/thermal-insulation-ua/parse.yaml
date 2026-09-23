@@ -1,0 +1,3 @@
+# Нарізка опису. Порожньо = типові правила українських декларацій у segment.py.
+# Ключі, які можна задати (Python regex): split, footer_cut, country_code,
+# country_name, producer, trademark, noise.

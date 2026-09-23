@@ -11,12 +11,21 @@ class Project:
         self.schema = self._yaml("schema.yaml")
         self.rules = self._yaml("rules.yaml")
         self.validators = self._yaml("validators.yaml")
+        self.parse = self._yaml("parse.yaml", optional=True)
+        meta = self._yaml("project.yaml", optional=True) or {}
+        self.schema_version = int(meta.get("schema_version") or 1)
+        self.title = meta.get("title") or self.name
         self.taxonomy = self._csv("dict/taxonomy.csv", key="subbrand")
+        for r in self._csv_rows("dict/taxonomy_manual.csv"):
+            if r.get("subbrand"):
+                self.taxonomy[r["subbrand"]] = r
         self.aliases = self._csv("dict/aliases.csv", key="alias_folded")
         self.product_index = {
             (r["subbrand"], int(r["thickness"])): r["product_name"]
-            for rel in ("dict/product_index.csv", "dict/product_index_learned.csv")
+            for rel in ("dict/product_index.csv", "dict/product_index_learned.csv",
+                        "dict/product_index_manual.csv")
             for r in self._csv_rows(rel)
+            if r.get("subbrand") and r.get("thickness")
         }
         self.patterns = {r["pattern"]: r for r in self._csv_rows("dict/patterns_manual.csv")}
         self.confirmed = {r["pattern"]: r for r in self._csv_rows("dict/patterns_confirmed.csv")}
@@ -26,7 +35,8 @@ class Project:
         for sb, r in self.taxonomy.items():
             self.by_brand.setdefault(r.get("brand", ""), []).append(sb)
         self.fingerprint = self._fingerprint()
-        self.taxonomy_fingerprint = self._fingerprint(("dict/taxonomy.csv",))
+        self.taxonomy_fingerprint = self._fingerprint(
+            ("dict/taxonomy.csv", "dict/taxonomy_manual.csv"))
 
     def _fingerprint(self, files=None):
         """Відбиток словників і правил. Змінився — кеш рішень недійсний."""
@@ -34,17 +44,23 @@ class Project:
         for rel in files or ("dict/taxonomy.csv", "dict/aliases.csv", "dict/product_index.csv",
                              "dict/aliases_manual.csv", "dict/aliases_llm.csv",
                              "dict/patterns_manual.csv", "dict/patterns_confirmed.csv",
-                             "dict/product_index_learned.csv", "dict/brand_by_party.csv",
-                             "rules.yaml"):
+                             "dict/product_index_learned.csv", "dict/product_index_manual.csv",
+                             "dict/taxonomy_manual.csv", "dict/brand_by_party.csv",
+                             "rules.yaml", "parse.yaml"):
             path = os.path.join(self.path, rel)
             if os.path.exists(path):
                 with open(path, "rb") as f:
                     h.update(rel.encode()); h.update(f.read())
         return h.hexdigest()[:16]
 
-    def _yaml(self, rel):
-        with open(os.path.join(self.path, rel), encoding="utf-8") as f:
-            return yaml.safe_load(f)
+    def _yaml(self, rel, optional=False):
+        path = os.path.join(self.path, rel)
+        if not os.path.exists(path):
+            if optional:
+                return {}
+            raise FileNotFoundError(path)
+        with open(path, encoding="utf-8") as f:
+            return yaml.safe_load(f) or {}
 
     def _csv_rows(self, rel):
         p = os.path.join(self.path, rel)

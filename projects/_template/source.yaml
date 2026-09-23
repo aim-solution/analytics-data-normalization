@@ -1,0 +1,22 @@
+# Мапінг колонок сирого файлу → канонічні імена рушія.
+name: source
+sheet: 0
+columns:
+  company:        CHANGE_ME
+  company_code:   CHANGE_ME
+  partner:        CHANGE_ME
+  date:           CHANGE_ME
+  month:          CHANGE_ME
+  year:           CHANGE_ME
+  direction:      CHANGE_ME
+  hs_code:        CHANGE_ME
+  hs_group:       CHANGE_ME
+  hs_name:        CHANGE_ME
+  description:    CHANGE_ME
+  origin_country: CHANGE_ME
+  partner_country: CHANGE_ME
+  qty1:           CHANGE_ME
+  value_usd:      CHANGE_ME
+direction_map:
+  "Імпорт": Import
+  "Експорт": Export

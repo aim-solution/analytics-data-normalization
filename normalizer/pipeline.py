@@ -128,6 +128,7 @@ def _write_new_entities(project_path, entities):
 def run(project_path, input_path, output_path, llm_provider="none", use_cache=True):
     t0 = time.time()
     p = Project(project_path)
+    segment.configure(p.parse)
 
     # ── фаза 0-1: прийом і префільтр ───────────────────────────────────────
     rows = ingest.read_rows(input_path, p.source)

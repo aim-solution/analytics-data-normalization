@@ -135,8 +135,15 @@ class SubbrandMatcher:
         # нечітко: беремо буквену «голову» фрагмента (до перших розмірів)
         head = fold(re.split(r"\d{2,}", fragment)[0])
         if len(head) >= 5:
-            hit = difflib.get_close_matches(head, self.keys, n=1, cutoff=self.cutoff)
-            if hit:
-                return self.exact[hit[0]], "fuzzy_alias", difflib.SequenceMatcher(
-                    None, head, hit[0]).ratio()
+            try:
+                from rapidfuzz import fuzz, process
+                hit = process.extractOne(head, self.keys, scorer=fuzz.ratio,
+                                         score_cutoff=self.cutoff * 100)
+                if hit:
+                    return self.exact[hit[0]], "fuzzy_alias", hit[1] / 100.0
+            except ImportError:
+                hit = difflib.get_close_matches(head, self.keys, n=1, cutoff=self.cutoff)
+                if hit:
+                    return self.exact[hit[0]], "fuzzy_alias", difflib.SequenceMatcher(
+                        None, head, hit[0]).ratio()
         return None, None, 0.0

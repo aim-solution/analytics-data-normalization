@@ -1,14 +1,15 @@
-# Нормалізатор сирих товарних описів — MVP
+# Нормалізатор товарних описів (`adn`)
 
 Перетворює сирі митні декларації на нормалізовані рядки з атрибутами продукту.
 Рушій не знає нічого про конкретний ринок: усе специфічне лежить у профілі проєкту.
 
     projects/<ринок>/   ->  конфіги + словники + еталон
     normalizer/         ->  рушій, спільний для всіх ринків
-    tools/              ->  розвідка масиву, побудова словників, майнінг аліасів, оцінка якості
+    src/adn/            ->  CLI аналітика (`adn`)
+    tools/              ->  тонкі скрипти під тими самими командами
 
-Покрокова інструкція для аналітика — у **`OPERATIONS.md`**: щомісячна рутина на
-відомому ринку і холодний старт нового.
+Версія пакета: **0.2.0a1**. ТЗ — у **`docs/tz/`**. Покрокова інструкція —
+у **`OPERATIONS.md`** і `docs/tz/02-jak-pracjuvaty.md`.
 
 ## Конфігурація
 
@@ -18,8 +19,8 @@ cp .env.example .env     # і заповнити під себе
 
 | Змінна | Типове значення | Навіщо |
 |---|---|---|
-| `NORMALIZER_PROJECT` | `projects/thermal-insulation-ua` | профіль проєкту за замовчуванням, щоб не писати `--project` щоразу |
-| `NORMALIZER_USE_CACHE` | `true` | кеш рішень за патернами; **вимикати після зміни словників** |
+| `ADN_PROJECT` | `projects/thermal-insulation-ua` | профіль за замовчуванням (`NORMALIZER_PROJECT` ще читається) |
+| `ADN_USE_CACHE` | `true` | кеш рішень за патернами; **вимикати після зміни словників** |
 | `LLM_PROVIDER` | `none` | `none` або `vertex` — трек Б |
 | `GOOGLE_CLOUD_PROJECT` | — | проєкт GCP з увімкненим Vertex AI API (обов'язково для `vertex`) |
 | `GOOGLE_CLOUD_LOCATION` | `us-central1` | регіон Vertex AI |
@@ -36,7 +37,7 @@ cp .env.example .env     # і заповнити під себе
 Перевірити конфігурацію одним викликом, не проганяючи весь файл:
 
 ```bash
-python3 run.py --check-llm
+adn llm check
 ```
 
 Показує проєкт, регіон, ендпоінт і модель, робить один тестовий запит і повертає
@@ -52,25 +53,24 @@ Default Credentials середовища: `gcloud auth application-default login
 ## Швидкий старт
 
 ```bash
-# 1. Побудувати словники з історичних нормалізованих даних
-python3 tools/build_taxonomy.py \
-    --source AIM_Data_TIM_2024_01-12.xlsx \
-    --sheet  AIM_market_monitoring_2024 \
-    --out    projects/thermal-insulation-ua/dict
+pip install -e ".[dev]"
 
-# 2. Прогнати місяць
-python3 run.py \
-    --input   AIM_2025-01-12_01_ТІМ.xlsx \
-    --output  data/output/normalized_2024-12.xlsx
+# 1. Побудувати словники з історичних нормалізованих даних
+adn dict build \
+    --gold data/input/AIM_Data_TIM_2024_01-12.xlsx \
+    --sheet AIM_market_monitoring_2024
+
+# 2. Прогнати місяць (завжди офлайн, без LLM)
+adn run --input data/input/AIM_2025-01-12_01_ТІМ.xlsx --yes
 
 # 3. Виміряти якість проти еталону аналітиків
-python3 tools/evaluate.py \
-    --gold AIM_Data_TIM_2024_01-12.xlsx --gold-sheet AIM_market_monitoring_2024 \
-    --pred data/output/normalized_2024-12.xlsx --month 12
+adn eval \
+    --gold data/input/AIM_Data_TIM_2024_01-12.xlsx --gold-sheet AIM_market_monitoring_2024 \
+    --pred data/output/thermal-insulation-ua_AIM_2025-01-12_01_ТІМ.xlsx --month 12
 ```
 
-Увімкнути трек Б: `--llm vertex` або `LLM_PROVIDER=vertex` у `.env`.
-За замовчуванням нерозпізнані позиції просто йдуть у чергу на перегляд.
+Навчання треком Б — окремо: `adn learn --input … --provider vertex`.
+`adn run` мережу не викликає. Старі `run.py` / `tools/*.py` лишаються обгортками.
 
 ## Результат на грудні 2024
 

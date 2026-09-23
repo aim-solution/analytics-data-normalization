@@ -19,12 +19,12 @@ def most_common(counter):
     return counter.most_common(1)[0][0] if counter else ""
 
 
-def main():
+def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--source", required=True)
     ap.add_argument("--sheet", required=True)
     ap.add_argument("--out", required=True, help="каталог dict/ проєкту")
-    a = ap.parse_args()
+    a = ap.parse_args(argv)
 
     wb = openpyxl.load_workbook(a.source, read_only=True)
     ws = wb[a.sheet]
@@ -62,6 +62,29 @@ def main():
             w.writerow([sb, most_common(t["Type"]), most_common(t["Producer holding"]),
                         most_common(t["Brand group"]), most_common(t["Brand"]),
                         most_common(t["Form type"]), sum(t["Type"].values())])
+    # Ручні суббренди перекривають згенеровані (і додають нові).
+    man_path = os.path.join(a.out, "taxonomy_manual.csv")
+    if os.path.exists(man_path):
+        with open(man_path, encoding="utf-8") as mf:
+            manual = {r["subbrand"]: r for r in csv.DictReader(mf) if r.get("subbrand")}
+        if manual:
+            with open(os.path.join(a.out, "taxonomy.csv"), encoding="utf-8") as tf:
+                existing = list(csv.DictReader(tf))
+            by = {r["subbrand"]: r for r in existing}
+            by.update({sb: {"subbrand": sb, "type": r.get("type", ""),
+                             "holding": r.get("holding", ""),
+                             "brand_group": r.get("brand_group", ""),
+                             "brand": r.get("brand", ""),
+                             "form_type": r.get("form_type", ""),
+                             "n": r.get("n", "")} for sb, r in manual.items()})
+            with open(os.path.join(a.out, "taxonomy.csv"), "w", newline="", encoding="utf-8") as f:
+                w = csv.DictWriter(f, ["subbrand", "type", "holding", "brand_group",
+                                       "brand", "form_type", "n"])
+                w.writeheader()
+                for sb in sorted(by):
+                    w.writerow(by[sb])
+            for sb in manual:
+                tax.setdefault(sb, {})
 
     # аліаси: сам суббренд + усі назви продуктів без хвостової товщини
     aliases = {}

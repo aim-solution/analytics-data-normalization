@@ -78,17 +78,18 @@ def gold_index(path, sheet, month):
     return by_key
 
 
-def main():
+def main(argv=None):
     ap = argparse.ArgumentParser()
     load_env()
-    ap.add_argument("--project", default=get("NORMALIZER_PROJECT"), required=not get("NORMALIZER_PROJECT"))
+    ap.add_argument("--project", default=get("NORMALIZER_PROJECT") or get("ADN_PROJECT"),
+                    required=not (get("NORMALIZER_PROJECT") or get("ADN_PROJECT")))
     ap.add_argument("--input", required=True)
     ap.add_argument("--gold", required=True)
     ap.add_argument("--gold-sheet", required=True)
     ap.add_argument("--month", type=int, required=True)
     ap.add_argument("--min-count", type=int, default=2)
     ap.add_argument("--apply", action="store_true", help="дописати однозначні пропозиції в aliases_manual.csv")
-    a = ap.parse_args()
+    a = ap.parse_args(argv)
 
     p = Project(a.project)
     gold = gold_index(a.gold, a.gold_sheet, a.month)

@@ -54,7 +54,7 @@ def decisions_for(counter, target):
     return len(counter)
 
 
-def main():
+def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--input", required=True)
     ap.add_argument("--description-col", help="колонка з описом (коли профілю ще немає)")
@@ -63,10 +63,11 @@ def main():
     ap.add_argument("--sheet", default=0)
     ap.add_argument("--export-clusters", help="xlsx з представниками кластерів на розмітку")
     ap.add_argument("--clusters", type=int, default=300)
-    a = ap.parse_args()
+    a = ap.parse_args(argv)
 
     if a.project:
         p = Project(a.project)
+        segment.configure(p.parse)
         raw = ingest.read_rows(a.input, p.source)
         kept, dropped = Prefilter(p.filters).apply(raw)
         rows = [(r["_source_row"], str(r.get("description") or ""), r.get("hs_code_n"))

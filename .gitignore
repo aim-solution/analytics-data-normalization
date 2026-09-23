@@ -3,12 +3,18 @@
 *.json.key
 service-account*.json
 
-# Результати прогонів і кеш
+# Результати прогонів, кеш і журнал review
 projects/*/cache/
+projects/*/var/
+/var/
 
 # Робочі файли
 __pycache__/
 *.pyc
+*.egg-info/
+.venv/
+.pytest_cache/
+.ruff_cache/
 .DS_Store
 .idea/
 ~$*.xlsx

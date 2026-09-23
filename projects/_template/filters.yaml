@@ -1,0 +1,4 @@
+# Префільтр. Мета: 100% recall (краще зайве, ніж втрачене).
+hs_whitelist: []
+require_any: []
+exclude_any: []

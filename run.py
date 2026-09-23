@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CLI нормалізатора.
+"""Сумісність з 0.1.0-alpha. Новий вхід: ``adn run``.
 
   python3 run.py --input AIM_2025-01-12_01_ТІМ.xlsx \
                  --output data/output/normalized_2024-12.xlsx
