@@ -11,7 +11,7 @@ from .dedupe import PatternCache
 from .extract_llm import get as get_llm
 from .extract_rules import (SubbrandMatcher, brand_of_declaration, contextual_match,
                             density, dimensions)
-from .learn import LearningLoop
+from .learn import LearningLoop, LlmCancelled
 from .output import (build_preview, collapse_review, write, write_latest_pointer,
                      write_preview_sidecar)
 from .prefilter import Prefilter
@@ -128,7 +128,8 @@ def _write_new_entities(project_path, entities):
 
 
 def run(project_path, input_path, output_path, llm_provider="none", use_cache=True,
-        progress=None, write_normalized=False):
+        progress=None, write_normalized=False, confirm_llm=None,
+        llm_max_input_tokens=None):
     t0 = time.time()
     report = Reporter(progress)
     p = Project(project_path)
@@ -201,13 +202,17 @@ def run(project_path, input_path, output_path, llm_provider="none", use_cache=Tr
             from .extract_llm import NoopLLM
             llm, llm_error = NoopLLM(), str(e)
         if llm.name != "none":
-            report.phase("Навчання LLM", total=len(residual))
+            report.phase("Навчання LLM")
             known, known_rows = _load_known_non_products(project_path, p.taxonomy_fingerprint)
             loop = LearningLoop(p, matcher, llm,
-                                corpus=[it["fragment"] for it in items])
+                                corpus=[it["fragment"] for it in items],
+                                confirm=confirm_llm,
+                                input_token_limit=llm_max_input_tokens)
             loop.known_non_products = known
             try:
                 learned = loop.run(residual, resolved_pairs)
+            except LlmCancelled:
+                raise
             except Exception as e:                       # noqa: BLE001
                 llm_error, learned = str(e), {}
             for it in items:

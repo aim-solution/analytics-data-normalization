@@ -92,17 +92,47 @@ def _gold_error(src: str, project_path: str) -> None:
     raise SystemExit("\n".join(lines))
 
 
+def _set_progress(bar, task_id, phase, total, done):
+    """Смуга лише коли є відомий обсяг. Інакше лишається спінер."""
+    current = next(t for t in bar.tasks if t.id == task_id)
+    current.description = phase
+    if total:
+        current.total = total
+        current.completed = done
+    else:
+        current.total = None
+        current.completed = 0
+    bar.refresh()
+
+
 def _call_pipeline(pipe, *args, show_progress: bool = True, **kwargs):
-    """Прогін з рядком прогресу, якщо термінал інтерактивний і не --json."""
+    """Прогін зі спінером. Смуга з’являється лише на фазах із відомим обсягом."""
+    confirm_llm = kwargs.pop("confirm_llm", None)
     if not show_progress or not sys.stderr.isatty():
+        if confirm_llm is not None:
+            kwargs["confirm_llm"] = confirm_llm
         return pipe(*args, **kwargs)
     from rich.progress import (BarColumn, MofNCompleteColumn, Progress,
                                SpinnerColumn, TextColumn, TimeElapsedColumn)
+    from rich.text import Text
+
+    class _BarWhenKnown(BarColumn):
+        def render(self, task):
+            if not task.total:
+                return Text("")
+            return super().render(task)
+
+    class _CountWhenKnown(MofNCompleteColumn):
+        def render(self, task):
+            if not task.total:
+                return Text("")
+            return super().render(task)
+
     with Progress(
         SpinnerColumn(),
         TextColumn("[bold]{task.description}"),
-        BarColumn(),
-        MofNCompleteColumn(),
+        _BarWhenKnown(),
+        _CountWhenKnown(),
         TimeElapsedColumn(),
         console=console,
         transient=True,
@@ -110,13 +140,23 @@ def _call_pipeline(pipe, *args, show_progress: bool = True, **kwargs):
         task = bar.add_task("Прогін", total=None)
 
         def hook(ev):
-            phase = ev.get("phase") or "Прогін"
-            total = ev.get("total")
-            done = ev.get("done") or 0
-            if total:
-                bar.update(task, description=phase, total=total, completed=done)
-            else:
-                bar.update(task, description=phase, total=None)
+            _set_progress(
+                bar, task,
+                ev.get("phase") or "Прогін",
+                ev.get("total"),
+                ev.get("done") or 0,
+            )
+
+        if confirm_llm is not None:
+            def guarded(plan):
+                bar.stop()
+                ok = confirm_llm(plan)
+                if ok:
+                    _set_progress(bar, task, "Запит до LLM", None, 0)
+                    bar.start()
+                return ok
+
+            kwargs["confirm_llm"] = guarded
 
         return pipe(*args, **kwargs, progress=hook)
 
@@ -273,6 +313,84 @@ def run(
                 console.print("      здача:  adn run --full")
 
 
+def _print_llm_plan(plan) -> None:
+    """Факти запиту — таблицею, приклади — окремою. Питання сюди не входить."""
+    if isinstance(plan, str):
+        console.print(plan)
+        return
+    facts = Table(title="LLM-запит ще не надіслано", show_header=False)
+    facts.add_column("Поле", style="bold")
+    facts.add_column("Значення")
+    facts.add_row("Модель", str(plan.get("model") or "—"))
+    facts.add_row("Регіон", str(plan.get("location") or "—"))
+    n = len(plan.get("calls") or [])
+    facts.add_row("Викликів", f"{n} (по одному прикладу, не весь файл)")
+    from rich.text import Text
+
+    from normalizer.llm_budget import heat_style, meter
+
+    tokens = int(plan.get("input_tokens") or plan.get("rough_tokens") or 0)
+    limit = int(plan.get("token_limit") or 0)
+    token_ratio = float(plan.get("token_ratio") or 0)
+    cost = float(plan.get("cost_usd") or 0)
+    budget = float(plan.get("budget_usd") or 0)
+    cost_ratio = float(plan.get("cost_ratio") or 0)
+    limit_label = str(limit or "—")
+    if plan.get("limit_note"):
+        limit_label = f"{limit} ({plan['limit_note']})"
+    facts.add_row("Ліміт входу", limit_label)
+    facts.add_row("Вхід", Text(
+        f"{tokens} / {limit}   {meter(token_ratio)}  {token_ratio:.0%}",
+        style=heat_style(token_ratio),
+    ))
+    facts.add_row("Оцінка", Text(
+        f"${cost:.4f} / ${budget:.2f}   {meter(cost_ratio)}  {cost_ratio:.0%}",
+        style=heat_style(cost_ratio),
+    ))
+    console.print(facts)
+    samples = Table(title="Що піде в промпт")
+    samples.add_column("#", justify="right")
+    samples.add_column("Кластер", justify="right")
+    samples.add_column("Фрагмент", overflow="fold")
+    for i, call in enumerate(plan.get("calls") or [], start=1):
+        frag = str(call.get("fragment") or "").replace("\n", " ")
+        samples.add_row(str(i), str(call.get("cluster") or "—"), frag)
+    console.print(samples)
+
+
+def _confirm_key() -> bool:
+    """Enter або Space — так, Esc — ні. Без набору y/n."""
+    import termios
+    import tty
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    try:
+        tty.setcbreak(fd)
+        ch = sys.stdin.read(1)
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+    return ch in {"\r", "\n", " "}
+
+
+def _ask_llm(plan) -> bool:
+    """План окремо від питання. Прогрес на цей час уже зупинений."""
+    _print_llm_plan(plan)
+    console.print()
+    if isinstance(plan, dict) and plan.get("blocked"):
+        console.print(f"[red]Не надіслано:[/] {plan.get('block_reason')}")
+        console.print("[dim]Підняти ліміт: --max-input-tokens N (не вище ADN_LLM_INPUT_TOKENS_MAX).[/]")
+        return False
+    if not sys.stdin.isatty():
+        console.print("Немає інтерактивного термінала — запит не надіслано.")
+        return False
+    console.print("[bold]Надіслати ці запити?[/]  [dim]Enter або Space — так · Esc — ні[/]")
+    try:
+        return _confirm_key()
+    except (OSError, AttributeError):
+        console.print("Не вдалося прочитати клавішу — запит не надіслано.")
+        return False
+
+
 @app.command("learn")
 def learn(
     typer_ctx: typer.Context,
@@ -282,16 +400,30 @@ def learn(
     provider: str = typer.Option("vertex", "--provider", help="vertex | mock"),
     no_cache: bool = typer.Option(False, "--no-cache"),
     yes: bool = typer.Option(False, "--yes"),
+    max_input_tokens: Optional[int] = typer.Option(
+        None, "--max-input-tokens",
+        help="Стеля вхідних токенів цієї партії. Не вище ADN_LLM_INPUT_TOKENS_MAX.",
+    ),
 ):
-    """Окреме навчання (LLM). Не для здачі місяця. Пише aliases_llm.csv."""
+    """Окреме навчання (LLM). Не для здачі місяця. Пише aliases_llm.csv.
+
+    Перед викликом показує план і шкалу ліміту. Enter або Space надсилає, Esc скасовує.
+    --yes підтверджує лише шлях файла, не відправку в модель.
+    """
+    from normalizer.learn import LlmCancelled
     from normalizer.pipeline import run as pipe
     proj = ctx.resolve_project(project)
     out, _ignored = ctx.pick_output(output, proj, str(input), yes=yes, kind="learn")
-    summary = _call_pipeline(
-        pipe, proj, str(input), str(out), llm_provider=provider,
-        use_cache=ctx.use_cache() and not no_cache,
-        show_progress=not _want_json(typer_ctx),
-    )
+    try:
+        summary = _call_pipeline(
+            pipe, proj, str(input), str(out), llm_provider=provider,
+            use_cache=ctx.use_cache() and not no_cache,
+            show_progress=not _want_json(typer_ctx),
+            confirm_llm=_ask_llm,
+            llm_max_input_tokens=max_input_tokens,
+        )
+    except LlmCancelled:
+        raise SystemExit(130)
     if _want_json(typer_ctx):
         console.print(json.dumps(summary, ensure_ascii=False, default=str))
         return

@@ -2,7 +2,7 @@
 
 Цикл однієї ітерації:
   1. залишок (те, що не закрив трек А) згортається в патерни;
-  2. LLM отримує представників найбільших патернів — не всі рядки;
+  2. LLM отримує по одному представнику різних назв зі словника — не шість варіантів однієї марки;
   3. відповідь LLM — кандидат на правило: суббренд + аліас (фрагмент тексту-ознака);
   4. кандидат перевіряється на несуперечливість перед тим, як стати правилом;
   5. прийняті правила додаються у словник, трек А ПЕРЕЗАПУСКАЄТЬСЯ по залишку.
@@ -14,6 +14,51 @@ LLM залежить від числа ітерацій, а не від числ
 import collections
 
 from .textnorm import fold, skeleton
+
+
+def _soft(s):
+    """fold плюс и→і. У митних описах ці літери плутають, а таксономія тримає одну."""
+    return fold(s).replace("И", "I")
+
+
+def _representatives_diverse(clusters, taxonomy, batch, tried, skipped):
+    """Один найбільший скелет на кожну назву з таксономії, далі — решта за розміром.
+
+    Інакше партія з шести викликів — це шість написань однієї марки.
+    """
+    usable = []
+    for key, frags in clusters:
+        if key in tried:
+            continue
+        if key in skipped:
+            continue
+        sample = min(frags, key=len)
+        usable.append((key, sample, len(frags)))
+
+    chosen = []
+    seen = set()
+    for sb in sorted(taxonomy, key=lambda name: len(_soft(name)), reverse=True):
+        needle = _soft(sb)
+        if len(needle) < 3:
+            continue
+        for key, sample, size in usable:
+            if key in seen:
+                continue
+            if needle in _soft(sample):
+                chosen.append((key, sample, size))
+                seen.add(key)
+                break
+    chosen.sort(key=lambda item: -item[2])
+    out = chosen[:batch]
+    if len(out) < batch:
+        have = {item[0] for item in out}
+        for item in usable:
+            if item[0] in have:
+                continue
+            out.append(item)
+            if len(out) >= batch:
+                break
+    return out
 
 
 def _ngrams(s, n=3):
@@ -49,11 +94,37 @@ class Candidate:
         self.support, self.status, self.reason, self.sample = 0, "pending", "", sample
 
 
+class LlmCancelled(Exception):
+    """Користувач відхилив партію до мережевого виклику."""
+
+
+def describe_llm_plan(llm, calls, total_chars):
+    """Текст підтвердження: що саме піде в модель, без самого виклику."""
+    model = getattr(llm, "model", None) or getattr(llm, "name", "—")
+    loc = getattr(llm, "location", None)
+    rough = max(total_chars // 4, 1) if calls else 0
+    lines = [
+        "LLM-запит ще не надіслано.",
+        f"Модель     : {model}" + (f" ({loc})" if loc else ""),
+        f"Викликів   : {len(calls)} (представники патернів, не рядки файла)",
+        f"Символів   : {total_chars} у промптах (грубо ~{rough} вхідних токенів, chars/4)",
+        "Відповідь  : коротке JSON-правило на кожен виклик.",
+        "",
+    ]
+    for i, c in enumerate(calls, start=1):
+        frag = c["fragment"].replace("\n", " ")
+        if len(frag) > 160:
+            frag = frag[:157] + "..."
+        lines.append(f"{i}. кластер {c['cluster']} ряд. · суббрендів у промпті: {c['enum_size']}")
+        lines.append(f"   {frag}")
+    return "\n".join(lines)
+
+
 class LearningLoop:
     """Перетворює відповіді LLM на перевірені правила словника."""
 
     def __init__(self, project, matcher, llm, *, min_gain=0.01, min_alias_len=3,
-                 corpus=()):
+                 corpus=(), confirm=None, input_token_limit=None):
         cfg = (project.rules.get("llm") or {})
         self.p = project
         self.matcher = matcher
@@ -70,6 +141,8 @@ class LearningLoop:
         self.corpus = [fold(x) for x in corpus]     # для оцінки «загальності» аліаса
         self.shortlist_size = cfg.get("enum_shortlist", 40)
         self.barren_limit = cfg.get("stop_after_barren_iterations", 2)
+        self.confirm = confirm
+        self.input_token_limit = input_token_limit
         self.new_entities = []
         self._skipped = set()
         self._by_fold = {fold(sb): sb for sb in project.taxonomy}
@@ -140,17 +213,13 @@ class LearningLoop:
         for frag in residual:
             clusters[skeleton(frag)].append(frag)
         order = sorted(clusters.items(), key=lambda kv: -len(kv[1]))
-        out = []
-        for key, frags in order:
-            if key in tried:
-                continue
-            if key in self.known_non_products:      # минулого разу з'ясували: не наш товар
+        skipped = set()
+        for key, _frags in order:
+            if key in self.known_non_products:
                 self._skipped.add(key)
-                continue
-            out.append((key, frags[0], len(frags)))
-            if len(out) >= self.batch:
-                break
-        return out
+                skipped.add(key)
+        return _representatives_diverse(
+            order, self.p.taxonomy, self.batch, tried, skipped)
 
     known_non_products = frozenset()
 
@@ -174,6 +243,37 @@ class LearningLoop:
                 break
             self.iterations += 1
             samples = [r[1] for r in reps]
+            enums = [shortlist(s, all_subbrands, self.shortlist_size) for s in samples]
+            calls = []
+            total_chars = 0
+            input_tokens = 0
+            from .extract_llm import PROMPT
+            from .llm_budget import assess_prompt, estimate_tokens, resolve_input_limit
+            for (_key, sample, size), enum in zip(reps, enums):
+                text = PROMPT.format(
+                    enum="\n".join(f"- {x}" for x in enum), fragment=sample)
+                total_chars += len(text)
+                input_tokens += estimate_tokens(text)
+                calls.append({
+                    "fragment": sample, "cluster": size, "enum_size": len(enum),
+                })
+            if self.confirm is not None:
+                text = describe_llm_plan(self.llm, calls, total_chars)
+                model = getattr(self.llm, "model", None) or getattr(self.llm, "name", "—")
+                limit, _ceiling, note = resolve_input_limit(self.input_token_limit)
+                budget = assess_prompt(input_tokens, len(calls), limit)
+                payload = {
+                    "text": text,
+                    "model": model,
+                    "location": getattr(self.llm, "location", None) or "—",
+                    "calls": calls,
+                    "total_chars": total_chars,
+                    "rough_tokens": input_tokens,
+                    **budget,
+                    "limit_note": note,
+                }
+                if not self.confirm(payload):
+                    raise LlmCancelled(text)
             tried.update(r[0] for r in reps)
             answers = self.llm.extract_each(
                 [(s, shortlist(s, all_subbrands, self.shortlist_size)) for s in samples])

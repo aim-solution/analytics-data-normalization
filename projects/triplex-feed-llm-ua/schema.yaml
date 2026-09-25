@@ -1,0 +1,60 @@
+columns:
+  - KD
+  - UA Company
+  - Foreign partner
+  - Date
+  - Month
+  - Year
+  - prod(sales)/ imp/exp
+  - HS Code
+  - Type
+  - Country of Producer/ Destination
+  - Producer holding
+  - Brand group
+  - Brand
+  - Subbrand
+  - Form type
+  - Product name
+  - Thickness, mm
+  - Width, mm
+  - Length, mm
+  - Quantity
+  - Quantity unit
+  - Declared density, kg/m3
+enums: {}
+audit_columns:
+  - _ok
+  - _fix_subbrand
+  - _fix_alias
+  - _note
+  - _row_uid
+  - _source_file
+  - _source_row
+  - _item_index
+  - _item_text
+  - _source_description
+  - _track
+  - _confidence
+  - _flags
+review_columns:
+  - _ok
+  - _fix_subbrand
+  - _fix_alias
+  - _note
+  - _flags
+  - _confidence
+  - Subbrand
+  - Product name
+  - Type
+  - Form type
+  - Brand
+  - Quantity
+  - Quantity unit
+  - _item_text
+  - _source_description
+  - UA Company
+  - Date
+  - HS Code
+  - _track
+  - _row_uid
+  - _source_row

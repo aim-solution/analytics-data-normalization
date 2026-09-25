@@ -1,0 +1,31 @@
+country_field:
+  Import: producer
+  Export: destination
+country_codes: {}
+country_names_uk: {}
+product_name:
+  template: "{subbrand}"
+contextual_match:
+  grade_markers: []
+product_index:
+  extend: false
+dimensions:
+  heuristic: min_is_thickness
+  thickness_range: [10, 400]
+  width_range: [100, 2000]
+  length_range: [200, 20000]
+# Аліасів немає: їх має запропонувати adn learn.
+# 8 викликів — по одному на назву з таксономії плюс запас на інше написання.
+llm:
+  blocked_subbrands: []
+  max_alias_len: 24
+  max_alias_document_frequency: 0.80
+  max_digit_share: 0.7
+  enum_shortlist: 8
+  stop_after_barren_iterations: 1
+  min_support: 1
+  max_iterations: 1
+  batch: 8
+  concurrency: 2
+density:
+  report_declared: false

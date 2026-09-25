@@ -34,6 +34,53 @@ def _check(alias, subbrand, sample, residual=None, resolved=None, is_new=False):
     return ok, c.reason
 
 
+def test_confirm_blocks_call():
+    from normalizer.learn import LlmCancelled, describe_llm_plan
+
+    class Boom:
+        name = "vertex"
+        model = "gemini-2.5-flash"
+        location = "us-central1"
+
+        def extract_each(self, pairs):
+            raise AssertionError("мережу викликати не можна")
+
+    loop = _loop()
+    loop.llm = Boom()
+    loop.max_iterations = 1
+    loop.batch = 2
+    loop.confirm = lambda plan: False
+    text = describe_llm_plan(Boom(), [{
+        "fragment": "Фармина корм 3кг", "cluster": 10, "enum_size": 6,
+    }], 400)
+    assert "gemini-2.5-flash" in text
+    assert "Викликів   : 1" in text
+    assert "ще не надіслано" in text
+    try:
+        loop.run(["Фармина корм 3кг"], [])
+    except LlmCancelled as e:
+        assert "Фармина" in str(e) or "Фармина" in e.args[0]
+    else:
+        raise AssertionError("очікували скасування")
+
+
+def test_diverse_samples_one_cluster_per_subbrand():
+    frags = (
+        ["Фарміна дог сух N&D 2,5 kg"] * 5
+        + ["Фарміна дог сух FUN 20 kg"] * 4
+        + ["AnimAll Snack вуха 500 г"] * 3
+        + ["ХВОСТИК корм вологий 100 г"] * 2
+    )
+    loop = _loop()
+    loop.p.taxonomy = {"Фармина": {}, "AnimAll": {}, "ХВОСТИК": {}}
+    loop.batch = 3
+    reps = loop._representatives(frags, set())
+    texts = [sample for _key, sample, _size in reps]
+    assert sum("Фармін" in text for text in texts) == 1
+    assert any("AnimAll" in text for text in texts)
+    assert any("ХВОСТИК" in text for text in texts)
+
+
 def test_reject_missing_subbrand():
     ok, reason = _check("FOO", "Вигаданий бренд", "плити FOO 1000х600х50")
     assert not ok
