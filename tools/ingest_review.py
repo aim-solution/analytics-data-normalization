@@ -170,7 +170,7 @@ def apply_review(project_path, reviewed, sheet="review_queue", author="analyst",
           f"{n4} суббрендів manual.")
     print("Кеш скидати не треба — він прив'язаний до відбитка словника і оновиться сам.")
     if n1:
-        print("Після додавання аліасів: adn dict build")
+        print("Аліаси вже в matcher (aliases_manual). dict build не потрібен.")
     return stats
 
 

@@ -70,6 +70,7 @@ def main(argv=None):
         segment.configure(p.parse)
         raw = ingest.read_rows(a.input, p.source)
         kept, dropped = Prefilter(p.filters).apply(raw)
+        hints = {r["_source_row"]: r for r in kept}
         rows = [(r["_source_row"], str(r.get("description") or ""), r.get("hs_code_n"))
                 for r in kept]
         print(f"Рядків у файлі: {len(raw)}")
@@ -83,6 +84,7 @@ def main(argv=None):
         except ValueError:
             sheet = a.sheet
         rows = read(a.input, a.description_col, a.hs_col, sheet)
+        hints = {}
         print(f"Рядків: {len(rows)}")
         print("Профіль не задано — цифри по всьому файлу, разом з нерелевантними рядками.")
     if not rows:
@@ -132,15 +134,20 @@ def main(argv=None):
         rep = rep[:a.clusters]
         wb = openpyxl.Workbook(); ws = wb.active; ws.title = "labeling_queue"
         cols = ["#", "Входжень", "Частка обсягу", "Кум. частка", "Рядок-джерело",
-                "Фрагмент (представник)", "Subbrand", "Brand", "Type", "Form type", "Коментар"]
+                "Фрагмент (представник)", "Subbrand", "Brand", "Type", "Form type",
+                "Alias", "Коментар"]
         ws.append(cols)
         total = sum(isk.values()); run = 0
         for i, (s, f, n, c) in enumerate(rep, start=1):
             run += c
-            ws.append([i, c, c / total, run / total, n, f[:400], "", "", "", "", ""])
+            hint = hints.get(n, {}) if a.project else {}
+            brand = str(hint.get("_hint_Brand") or "").strip()
+            typ = str(hint.get("_hint_Type") or "").strip()
+            ws.append([i, c, c / total, run / total, n, f[:400],
+                       "", brand, typ, "", "", ""])
         ws.freeze_panes = "A2"
-        ws.auto_filter.ref = f"A1:K{len(rep)+1}"
-        for col, w in zip("ABCDEFGHIJK", (5, 10, 14, 12, 14, 90, 26, 20, 10, 12, 30)):
+        ws.auto_filter.ref = f"A1:L{len(rep)+1}"
+        for col, w in zip("ABCDEFGHIJKL", (5, 10, 14, 12, 14, 90, 26, 20, 10, 12, 28, 30)):
             ws.column_dimensions[col].width = w
         for r in range(2, len(rep) + 2):
             ws.cell(row=r, column=3).number_format = "0.0%"

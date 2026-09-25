@@ -24,6 +24,9 @@ def read_rows(path, source_cfg):
         rec["_row_uid"] = f"{base}:{n}"
         rec["_source_file"] = base
         rec["_source_row"] = n
+        for canon, src in (source_cfg.get("hint_columns") or {}).items():
+            if src and src in pos:
+                rec[f"_hint_{canon}"] = r[pos[src]]
         out.append(rec)
     wb.close()
     return out

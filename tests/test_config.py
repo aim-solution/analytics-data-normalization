@@ -41,6 +41,23 @@ def test_fingerprint_changes_with_manual(tmp_path):
     assert p1.fingerprint != p2.fingerprint
 
 
+def test_aliases_manual_overlay_without_build(tmp_path):
+    src = tmp_path / "proj"
+    (src / "dict").mkdir(parents=True)
+    for name in ("source.yaml", "filters.yaml", "schema.yaml", "rules.yaml", "validators.yaml"):
+        (src / name).write_text("{}\n", encoding="utf-8")
+    (src / "dict" / "aliases.csv").write_text(
+        "alias_folded,subbrand,origin\nIZOVAT100,IZOVAT 100,history\n",
+        encoding="utf-8")
+    (src / "dict" / "aliases_manual.csv").write_text(
+        "alias,subbrand,approved_by,note\nPNP,Penoplex General 150,analyst,\n",
+        encoding="utf-8")
+    p = Project(str(src))
+    from normalizer.textnorm import fold
+    assert p.aliases["IZOVAT100"]["subbrand"] == "IZOVAT 100"
+    assert p.aliases[fold("PNP")]["subbrand"] == "Penoplex General 150"
+
+
 def test_thickness_not_snapped_to_catalog():
     class P:
         product_index = {("IZOVAT 100", 100): "IZOVAT 100-100"}

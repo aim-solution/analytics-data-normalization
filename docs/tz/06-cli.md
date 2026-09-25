@@ -15,10 +15,11 @@
 adn                      інтерактивне меню, якщо немає підкоманди
 adn doctor               оточення, профіль, секрети (без виводу токена)
 adn run                  прогін місяця (офлайн)
-adn review apply         рішення з review_queue → словник
-adn dict build           зібрати робочі csv
+adn apply                рішення з одного xlsx → словник (черга розмітки або review)
+adn review apply         те саме (сумісність)
+adn dict build           зібрати робочі csv з еталону
 adn dict mine            пропозиції аліасів з еталону
-adn dict import-labels   labeling_queue → таксономія
+adn dict import-labels   те саме, що apply на labeling_queue
 adn profile              розвідка масиву
 adn eval                 якість проти еталону
 adn project init         діалог нового профілю
@@ -43,18 +44,18 @@ adn llm check            один тестовий виклик, якщо клю
 
 ```bash
 adn run --input data/input/AIM_2025-01-12_01_ТІМ.xlsx
-# output за замовчуванням: data/output/<проєкт>_<yyyy-mm>.xlsx
-# після прогону Rich друкує світлофор і «наступний крок: відкрий review_queue»
+# робочий xlsx (як_працювати, preview, черга) без normalized
+# здача: adn run --full
+# output: data/output/<проєкт>/<вхід>__run_<YYYY-MM-DD_HHmm>.xlsx
+# після прогону: світлофор, шлях, LATEST.txt, «наступний крок: apply того ж xlsx»
 
-adn review apply --reviewed data/output/normalized_2024-12.xlsx --dry-run
-adn review apply --reviewed data/output/normalized_2024-12.xlsx
-# якщо були аліаси:
-adn dict build --gold data/input/AIM_Data_TIM_2024_01-12.xlsx --sheet AIM_market_monitoring_2024
+adn apply --workbook data/output/thermal-insulation-ua/<файл-прогону>.xlsx --dry-run
+adn apply --workbook data/output/thermal-insulation-ua/<файл-прогону>.xlsx
 
 adn run --input data/input/AIM_2025-01-12_01_ТІМ.xlsx
 ```
 
-Якщо `--output` не задано — передбачуваний шлях + підтвердження в діалозі (крім `--yes`).
+Якщо `--output` не задано — новий файл з часом прогону + підтвердження в діалозі (крім `--yes`). Явний `--output` на існуючий файл не перезаписує без `--yes`.
 
 Помилка «це еталон, не сирий файл» — окреме повідомлення зі списком відсутніх колонок `source.yaml` і підказкою `adn eval` / `adn dict build`.
 
@@ -66,7 +67,7 @@ adn run --input data/input/AIM_2025-01-12_01_ТІМ.xlsx
 
 `adn run` без `--input` → вибір файлу з `data/input/` (фільтр `*.xlsx`, ігнор `~$*`).
 
-`adn review apply` без `--reviewed` → вибір з `data/output/`.
+`adn apply` без `--workbook` → вибір з `data/output/` (включно з підкаталогами проєктів, новіші спочатку).
 
 `adn dict mine` без `--month` → запропонувати місяці, які є і в сирому (колонка `M`), і в еталоні.
 
@@ -110,14 +111,14 @@ created_by: adn project init
 Rich:
 
 - таблиця світлофора (показник / значення / норма / статус);
-- прогрес лише якщо прогін > 2 с;
+- прогрес фаз під час прогону (Rich), якщо stderr — TTY і не `--json`; після завершення рядок зникає, лишається світлофор;
 - після команди — **один** наступний крок, не стіна опцій.
 
 Приклад після `adn run`:
 
 ```
-Далі: відкрий review_queue у normalized_2024-12.xlsx
-      або  adn review apply --reviewed data/output/normalized_2024-12.xlsx --dry-run
+Далі: відкрий review_queue
+      або  adn review apply --reviewed data/output/<проєкт>/<файл-прогону>.xlsx --dry-run
 ```
 
 ## 7. Відповідність командам 0.1.0-alpha

@@ -12,8 +12,10 @@ from .extract_llm import get as get_llm
 from .extract_rules import (SubbrandMatcher, brand_of_declaration, contextual_match,
                             density, dimensions)
 from .learn import LearningLoop
-from .output import write
+from .output import (build_preview, collapse_review, write, write_latest_pointer,
+                     write_preview_sidecar)
 from .prefilter import Prefilter
+from .progress import Reporter
 
 
 def _write_learned_rules(project_path, rules):
@@ -125,24 +127,31 @@ def _write_new_entities(project_path, entities):
             w.writerow([k, v["positions"], v["sample"], ""])
 
 
-def run(project_path, input_path, output_path, llm_provider="none", use_cache=True):
+def run(project_path, input_path, output_path, llm_provider="none", use_cache=True,
+        progress=None, write_normalized=False):
     t0 = time.time()
+    report = Reporter(progress)
     p = Project(project_path)
     segment.configure(p.parse)
 
     # ── фаза 0-1: прийом і префільтр ───────────────────────────────────────
+    report.phase("Читання файла")
     rows = ingest.read_rows(input_path, p.source)
+    report.phase("Префільтр", total=len(rows))
     kept, dropped = Prefilter(p.filters).apply(rows)
 
     matcher = SubbrandMatcher(p.aliases)
     cache = PatternCache(os.path.join(project_path, "cache", "patterns.json"),
                          fingerprint=p.fingerprint) if use_cache else None
+    first_run = not (cache and cache.data)
 
     # ── фаза 2: сегментація ────────────────────────────────────────────────
     stats = collections.Counter()
     items = []
     is_product = lambda f: bool(matcher.match(f)[0])          # noqa: E731
-    for rec in kept:
+    report.phase("Сегментація", total=len(kept))
+    for i, rec in enumerate(kept, start=1):
+        report.step("Сегментація", i, len(kept))
         text = str(rec.get("description") or "")
         foot = segment.footer(text)
         frags = segment.items(text, is_product=is_product)
@@ -156,7 +165,9 @@ def run(project_path, input_path, output_path, llm_provider="none", use_cache=Tr
 
     # ── фаза 3: трек А по всіх позиціях ────────────────────────────────────
     from .textnorm import key_exact
-    for it in items:
+    report.phase("Словник", total=len(items))
+    for i, it in enumerate(items, start=1):
+        report.step("Словник", i, len(items))
         fr = it["fragment"]
         exact = p.patterns.get(key_exact(fr))
         if exact:                     # рішення аналітика за цим патерном — без питань
@@ -164,8 +175,9 @@ def run(project_path, input_path, output_path, llm_provider="none", use_cache=Tr
             stats["track_a_manual_pattern"] += 1
             continue
         cached = cache.get(fr) if cache else None
-        if cached:
-            sb, kind, score = cached["subbrand"], cached["kind"], cached["score"]
+        if cached is not None:
+            sb = cached.get("subbrand") or None
+            kind, score = cached.get("kind"), cached.get("score") or 0.0
         else:
             sb, kind, score = matcher.match(fr)
             if not sb:
@@ -173,8 +185,8 @@ def run(project_path, input_path, output_path, llm_provider="none", use_cache=Tr
                 sb = contextual_match(fr, it.get("brand"), p)
                 if sb:
                     kind, score = "contextual_alias", 0.9
-            if cache and sb:
-                cache.put(fr, {"subbrand": sb, "kind": kind, "score": score})
+            if cache:
+                cache.put(fr, {"subbrand": sb or "", "kind": kind, "score": score})
         it.update(subbrand=sb, kind=kind, score=score)
         stats[f"track_a_{kind}" if sb else "residual"] += 1
 
@@ -189,6 +201,7 @@ def run(project_path, input_path, output_path, llm_provider="none", use_cache=Tr
             from .extract_llm import NoopLLM
             llm, llm_error = NoopLLM(), str(e)
         if llm.name != "none":
+            report.phase("Навчання LLM", total=len(residual))
             known, known_rows = _load_known_non_products(project_path, p.taxonomy_fingerprint)
             loop = LearningLoop(p, matcher, llm,
                                 corpus=[it["fragment"] for it in items])
@@ -212,7 +225,9 @@ def run(project_path, input_path, output_path, llm_provider="none", use_cache=Tr
     # ── фаза 5-6: резолюція, густина на рівні декларації ────────────────────
     normalized = []
     learned_names = []
-    for it in items:
+    report.phase("Резолюція", total=len(items))
+    for i, it in enumerate(items, start=1):
+        report.step("Резолюція", i, len(items))
         rec, fr = it["rec"], it["fragment"]
         dims = dimensions(fr, p.rules)
         qty, unit = segment.quantity(fr)
@@ -230,6 +245,12 @@ def run(project_path, input_path, output_path, llm_provider="none", use_cache=Tr
             row["_confirmed"] = "match" if same else "changed"
         if row.pop("_pn_source", None) == "learned_format" and row.get("Subbrand"):
             learned_names.append((row["Subbrand"], row["Thickness, mm"], row["Product name"]))
+        if not row.get("Brand") and rec.get("_hint_Brand"):
+            row["Brand"] = rec.get("_hint_Brand")
+        if not row.get("Type") and rec.get("_hint_Type"):
+            row["Type"] = rec.get("_hint_Type")
+        if not row.get("Form type") and rec.get("_hint_Form type"):
+            row["Form type"] = rec.get("_hint_Form type")
         normalized.append(row)
 
     # ── фаза 7: валідація і вивід ──────────────────────────────────────────
@@ -237,23 +258,33 @@ def run(project_path, input_path, output_path, llm_provider="none", use_cache=Tr
     for row in normalized:
         V.validate_row(row, row.pop("_match_kind", None), row.pop("_match_score", None), p)
         row.pop("_pn_source", None)
-    review = [r for r in normalized if r.pop("_needs_review", False)]
+    review_positions = [r for r in normalized if r.pop("_needs_review", False)]
+    review = collapse_review(review_positions)
     if cache:
         cache.save()
 
     track_a = sum(v for k, v in stats.items() if k.startswith("track_a_"))
+    n_out = len(normalized)
+    leftover = max(n_out - track_a, 0)
+    share_a = track_a / n_out if n_out else 0
     summary = {
         "Проєкт": p.name,
         "Вхідний файл": os.path.basename(input_path),
+        "Простими словами": (
+            f"словник упізнав {track_a} з {n_out} рядків ({share_a:.1%}); "
+            f"решта {leftover} — аркуш review_queue"
+        ),
         "Сирих рядків": len(rows),
         "Пройшли префільтр": len(kept),
         "Відсіяно префільтром": len(dropped),
-        "Позицій на виході (рядок = позиція)": len(normalized),
+        "Позицій на виході (рядок = позиція)": n_out,
         "Закрито треком А (словник+правила)": track_a,
         "Закрито треком Б (LLM)": stats["track_b"],
         "Не розпізнано": stats["residual"] - stats["track_b"],
-        "У черзі на перегляд": len(review),
-        "Частка на перегляд": f"{len(review)/max(len(normalized),1):.1%}",
+        "У черзі на перегляд": len(review_positions),
+        "Унікальних формулювань у черзі": len(review),
+        "Частка на перегляд": f"{len(review_positions)/max(n_out,1):.1%}",
+        "Перший прогін профілю": "так" if first_run else "ні",
         "Попадань у кеш патернів": cache.hits if cache else 0,
         "Унікальних патернів у кеші": len(cache.data) if cache else 0,
         "LLM-провайдер": llm_provider if not llm_error else f"{llm_provider} (недоступний)",
@@ -267,5 +298,28 @@ def run(project_path, input_path, output_path, llm_provider="none", use_cache=Tr
         summary["УВАГА: трек Б не відпрацював"] = llm_error[:200]
     summary["Час виконання, с"] = round(time.time() - t0, 1)
 
-    write(output_path, p.schema, normalized, review, dropped, summary)
+    preview = build_preview(normalized, review)
+    summary["Унікальних лінійок"] = preview["n_subbrands"]
+    summary["_top_subbrands"] = preview["top_subbrands"][:12]
+    summary["_top_unmatched"] = [
+        (r.get("_occurrences"), (r.get("_item_text") or "")[:120])
+        for r in preview["unmatched"][:12]
+    ]
+    omit_normalized = (not write_normalized) or (first_run and track_a == 0)
+    if first_run and track_a == 0:
+        summary["Аркуш normalized"] = "пропущено: порожній словник — спочатку labeling_queue"
+        summary["Де всі рядки з лінійкою"] = "ще немає — спочатку розмітка labeling_queue"
+    elif omit_normalized:
+        summary["Аркуш normalized"] = "робочий файл — для здачі adn run --full"
+        summary["Де всі рядки з лінійкою"] = (
+            "немає в цьому файлі. Повний рядок-у-рядок: adn run --full (~70 МБ)"
+        )
+    else:
+        summary["Де всі рядки з лінійкою"] = "аркуш normalized у цьому файлі (один рядок = позиція)"
+    report.phase("Запис xlsx")
+    write(output_path, p.schema, normalized, review, dropped, summary,
+          omit_normalized=omit_normalized, preview=preview)
+    sidecar = write_preview_sidecar(output_path, summary, preview)
+    summary["Файл перегляду"] = sidecar.name
+    write_latest_pointer(output_path, summary, preview_path=str(sidecar))
     return summary

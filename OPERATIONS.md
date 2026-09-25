@@ -19,18 +19,21 @@ cp ~/Downloads/AIM_2025-01-01_ТІМ.xlsx data/input/
 ### Крок 2. Прогін
 
 ```bash
-python3 run.py --input data/input/AIM_2025-01-01_ТІМ.xlsx \
-               --output data/output/normalized_2025-01.xlsx
+adn run --input data/input/AIM_2025-01-01_ТІМ.xlsx --yes
+# запише data/output/<проєкт>/<вхід>__run_<дата-час>.xlsx
+# явний --output на існуючий файл — лише з --yes
 ```
 
-**Результат:** за кілька секунд — xlsx із чотирьох аркушів і зведення на екрані.
+**Результат:** робочий xlsx (без `normalized`) і зведення на екрані. Здача: `adn run --full`.
 
 | Аркуш | Що там |
 |---|---|
-| `normalized` | готові рядки, один рядок = одна товарна позиція |
-| `review_queue` | підмножина `normalized`, яку система не впевнена, що зробила правильно |
+| `як_працювати` | що відкривати і яку колонку заповнювати |
+| `preview` | топ лінійок і невпізнаних; те саме в `*__preview.xlsx` |
+| `review_queue` | унікальні формулювання з `_occurrences` / `_cum_share` |
 | `dropped` | усе відсіяне префільтром, з причиною відсіву |
 | `run_summary` | метрики прогону |
+| `normalized` | лише з `--full` — здача, один рядок = позиція |
 
 ### Крок 3. Прочитати `run_summary` — це світлофор
 
@@ -94,8 +97,8 @@ python3 run.py --input data/input/AIM_2025-01-01_ТІМ.xlsx \
 Зберегти файл і згодувати його системі:
 
 ```bash
-python3 tools/ingest_review.py --project projects/<ринок> \
-        --reviewed data/output/normalized_2025-01.xlsx --author anton --dry-run
+adn apply --project projects/<ринок> \
+        --workbook data/output/<ринок>/<файл-прогону>.xlsx --dry-run
 ```
 
 **Результат** (`--dry-run` показує, нічого не пишучи):
@@ -181,7 +184,7 @@ python3 tools/profile_input.py --input <файл> --description-col <колон�
 
 ```bash
 python3 tools/profile_input.py --project projects/<новий-ринок> --input <файл> \
-        --export-clusters data/output/labeling_queue.xlsx --clusters 300
+        --export-clusters data/output/<ринок>/<файл>__labeling-queue.xlsx --clusters 300
 ```
 
 **Результат:** головні цифри для рішення про бюджет:
@@ -218,7 +221,7 @@ python3 tools/build_taxonomy.py --source <історичний xlsx> --sheet <а
 
 **Результат:** `dict/taxonomy.csv`, `dict/aliases.csv`, `dict/product_index.csv`.
 
-> Це найслабше місце сценарію Б: **перенесення розмітки у словники поки ручне.** Інструмента, який читає заповнений `labeling_queue.xlsx` і робить із нього словники, немає.
+`adn apply --workbook <labeling_queue.xlsx>` пише `taxonomy_manual.csv` і `aliases_manual.csv`. Matcher читає manual-шар одразу, `dict build` тут не потрібен.
 
 ### Крок 8. Налаштувати правила — `rules.yaml`
 
@@ -229,14 +232,14 @@ python3 tools/build_taxonomy.py --source <історичний xlsx> --sheet <а
 ### Крок 9. Перший прогін і вимірювання
 
 ```bash
-python3 run.py --project projects/<новий-ринок> --input <файл> --output data/output/<ринок>_перший.xlsx
+adn run --project projects/<новий-ринок> --input <файл> --yes
 ```
 
-Якщо є історичний еталон — одразу виміряти точність:
+Якщо є історичний еталон — одразу виміряти точність (`--pred` — шлях, який надрукував `adn run`):
 
 ```bash
-python3 tools/evaluate.py --gold <історичний xlsx> --gold-sheet <аркуш> \
-                          --pred data/output/<ринок>_перший.xlsx --month <N>
+adn eval --gold <історичний xlsx> --gold-sheet <аркуш> \
+         --pred data/output/<ринок>/<файл>__run_<дата-час>.xlsx --month <N>
 ```
 
 **Результат:** чесні цифри — recall фільтра, F1 назви продукту, точність по кожному полю окремо. Без цього неможливо зрозуміти, чи наступна правка щось покращила.
@@ -314,7 +317,7 @@ python3 tools/mine_aliases.py --project projects/<новий-ринок> --input
 # Що поки робиться руками
 
 1. **Новий суббренд не додається вручну.** Тільки аліас до існуючого. Потрібні `taxonomy_manual.csv` і `product_index_manual.csv` з тим самим принципом пріоритету.
-2. **Перенесення розмітки нового ринку у словники** (крок 7 кейсу Б) — інструмента, який читає заповнений `labeling_queue.xlsx` і робить із нього таксономію, немає.
+2. **Схема виводу для ЄРПН** усе ще колонки теплоізоляції (`Thickness`). Product name на Триплексі = Subbrand (`rules.yaml` template).
 
 # Коли результат можна здавати
 

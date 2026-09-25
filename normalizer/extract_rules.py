@@ -124,6 +124,8 @@ class SubbrandMatcher:
             return None, None, 0.0
         best = None
         for k in self.keys:
+            if k[0] not in f:
+                continue
             i = f.find(k)
             if i < 0:
                 continue

@@ -2,3 +2,6 @@
 hs_whitelist: []
 require_any: []
 exclude_any: []
+# Якщо в сирому вже є мітка аналітика (hint_columns):
+# require_hint:
+#   Type: Корм для тварин

@@ -35,6 +35,10 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            echo "Реліз $GITHUB_REF_NAME уже є — не створюємо повторно."
+            exit 0
+          fi
           extra=()
           if [ "${{ steps.meta.outputs.pre }}" = "true" ]; then
             extra+=(--prerelease)

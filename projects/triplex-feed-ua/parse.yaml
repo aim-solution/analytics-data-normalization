@@ -1,0 +1,3 @@
+# ЄРПН: один рядок = одна позиція.
+mode: single
+footer_cut: ";\\s*GTIN|;\\s*IDBY"

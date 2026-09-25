@@ -8,6 +8,12 @@ class Prefilter:
         self.hs = set(str(x) for x in cfg.get("hs_whitelist", []))
         self.req = [re.compile(p, re.I) for p in cfg.get("require_any", [])]
         self.exc = [re.compile(p, re.I) for p in cfg.get("exclude_any", [])]
+        # Канон hint_columns → точне значення (напр. Type: Корм для тварин).
+        self.require_hint = {
+            str(k): str(v).strip()
+            for k, v in (cfg.get("require_hint") or {}).items()
+            if v not in (None, "")
+        }
 
     @staticmethod
     def _hs(v):
@@ -25,6 +31,14 @@ class Prefilter:
             hs = self._hs(r.get("hs_code"))
             if self.hs and hs not in self.hs:
                 r["_drop_reason"] = f"HS {hs} поза білим списком"
+                dropped.append(r); continue
+            miss = next(
+                (k for k, expect in self.require_hint.items()
+                 if str(r.get(f"_hint_{k}") or "").strip().casefold() != expect.casefold()),
+                None,
+            )
+            if miss:
+                r["_drop_reason"] = f"підказка {miss} не «{self.require_hint[miss]}»"
                 dropped.append(r); continue
             if self.req and not any(p.search(text) for p in self.req):
                 r["_drop_reason"] = "немає ключових слів матеріалу"

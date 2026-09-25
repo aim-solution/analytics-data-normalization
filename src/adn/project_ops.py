@@ -73,6 +73,37 @@ def peek_xlsx_headers(path: str, sheet=0) -> tuple[list[str], list[str]]:
     return names, [str(h) for h in hdr if h]
 
 
+def describe_input(project_path: str, input_path: str) -> dict:
+    """Аркуш, шапка і два приклади опису — щоб не відкривати 500к рядків."""
+    from normalizer.config import Project
+    import openpyxl
+    p = Project(project_path)
+    sheet = (p.source or {}).get("sheet", 0)
+    desc_col = ((p.source or {}).get("columns") or {}).get("description")
+    wb = openpyxl.load_workbook(input_path, read_only=True, data_only=True)
+    names = list(wb.sheetnames)
+    ws = wb.worksheets[sheet] if isinstance(sheet, int) else wb[sheet]
+    it = ws.iter_rows(values_only=True)
+    hdr = list(next(it))
+    pos = {h: i for i, h in enumerate(hdr) if h is not None}
+    samples = []
+    if desc_col and desc_col in pos:
+        for r in it:
+            text = str(r[pos[desc_col]] or "").strip()
+            if text:
+                samples.append(text[:180])
+            if len(samples) >= 2:
+                break
+    wb.close()
+    return {
+        "sheet": ws.title,
+        "sheets": names,
+        "n_columns": len(pos),
+        "description_col": desc_col,
+        "samples": samples,
+    }
+
+
 def check_project(project_path: str, input_path: str | None = None) -> list[str]:
     from normalizer.config import Project
     errors = []

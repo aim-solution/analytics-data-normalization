@@ -54,3 +54,117 @@ def test_import_labels_new_subbrand(tmp_path):
     wb.save(xlsx)
     n = import_labels(str(proj), str(xlsx), dry_run=True)
     assert n == 1
+
+
+def test_import_labels_alias_from_fragment(tmp_path):
+    proj = _mini_project(tmp_path)
+    xlsx = tmp_path / "labels.xlsx"
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "labeling_queue"
+    ws.append(["Фрагмент (представник)", "Subbrand", "Type", "Brand", "Form type", "Alias"])
+    ws.append(["Наповнювач АнімАлл деревний 2 кг", "AnimAll деревний",
+               "наповнювач", "AnimAll", "деревний", ""])
+    wb.save(xlsx)
+    import_labels(str(proj), str(xlsx), dry_run=False)
+    aliases = list(csv.DictReader((proj / "dict" / "aliases_manual.csv").open(encoding="utf-8")))
+    assert aliases
+    assert aliases[0]["subbrand"] == "AnimAll деревний"
+    assert "деревний" in aliases[0]["alias"]
+    assert aliases[0]["alias"] == "Наповнювач АнімАлл деревний"
+
+
+def test_suggest_alias_stops_at_first_digit():
+    from tools.import_labels import suggest_alias
+    from normalizer.textnorm import fold
+
+    alias = suggest_alias("НЕКСГАРД СПЕКТРА 7,5-15 кг")
+    assert alias == "НЕКСГАРД СПЕКТРА"
+    assert fold(alias) in fold("НЕКСГАРД СПЕКТРА 7,5-15 кг")
+    assert suggest_alias("наповнювач 2 кг") == ""
+    assert suggest_alias("New Наповнювач АнімАлл деревний 2 кг") == "Наповнювач АнімАлл деревний"
+
+
+def test_suggest_alias_after_article_code():
+    from tools.import_labels import suggest_alias
+    from normalizer.textnorm import fold
+
+    frag = "AnimAll 0466 миска металева 420 мл на підставці"
+    alias = suggest_alias(frag)
+    assert alias == "миска металева"
+    assert fold(alias) in fold(frag)
+    assert "0466" not in alias
+    assert suggest_alias("AnimAll 0167 нашийник LED-S 40 см червоний") == "нашийник LED-S"
+    assert suggest_alias("AGrizZzly 9994 Іграшка Колючий м'яч") == "AGrizZzly"
+    assert "мл" not in (suggest_alias(
+        "Анімалл Шампунь 250мл. для собак породи Йоркширський тер'єр, арт. 8523") or "")
+    assert suggest_alias('МП СІНО Лугове ВІДБІРНЕ 200г "Мій Пухнастик"') == "МП СІНО Лугове ВІДБІРНЕ"
+    assert suggest_alias(
+        "AGrizZzly 0112 Плюшева іграшка Черепаха з кулькою, (20х26х9 см)"
+    ) == "Плюшева іграшка Черепаха з кулькою"
+
+
+def test_import_labels_skips_alias_that_hits_two_lines(tmp_path, capsys):
+    proj = _mini_project(tmp_path)
+    xlsx = tmp_path / "labels.xlsx"
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "labeling_queue"
+    ws.append(["Фрагмент (представник)", "Subbrand", "Type", "Brand", "Form type", "Alias"])
+    ws.append(["Наповнювач АнімАлл деревний 2 кг", "AnimAll деревний",
+               "наповнювач", "AnimAll", "деревний", "Наповнювач АнімАлл"])
+    ws.append(["Наповнювач АнімАлл силікагель 3,8 л", "AnimAll силікагель",
+               "наповнювач", "AnimAll", "силікагель", ""])
+    wb.save(xlsx)
+    import_labels(str(proj), str(xlsx), dry_run=True)
+    out = capsys.readouterr().out
+    assert "кілька лінійок" in out
+
+
+def test_import_labels_skips_alias_that_breaks_fold(tmp_path, capsys):
+    proj = _mini_project(tmp_path)
+    xlsx = tmp_path / "labels.xlsx"
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "labeling_queue"
+    ws.append(["Фрагмент (представник)", "Subbrand", "Type", "Brand", "Form type", "Alias"])
+    ws.append(["НЕКСГАРД СПЕКТРА 7,5-15 кг", "NexGard Spectra",
+               "ветпрепарат", "NexGard", "таблетки", "НЕКСГАРД СПЕКТРА кг"])
+    wb.save(xlsx)
+    import_labels(str(proj), str(xlsx), dry_run=True)
+    out = capsys.readouterr().out
+    assert "Нових аліасів   : 0" in out
+    assert "підрядком" in out
+
+
+def test_build_preview_lists_subbrands_and_unmatched():
+    from normalizer.output import build_preview
+
+    preview = build_preview(
+        [{"Subbrand": "NexGard", "_item_text": "НЕКСГАРД 4-10кг", "Brand": "NexGard", "Type": "ветпрепарат"},
+         {"Subbrand": "NexGard", "_item_text": "НЕКСГАРД 10-25кг"},
+         {"Subbrand": "", "_item_text": "xxx"}],
+        [{"Subbrand": "", "_item_text": "xxx", "_occurrences": 3},
+         {"Subbrand": "NexGard", "_item_text": "fuzzy", "_occurrences": 1}],
+    )
+    assert preview["n_subbrands"] == 1
+    assert preview["top_subbrands"][0] == ("NexGard", 2)
+    assert preview["unmatched"][0]["_item_text"] == "xxx"
+
+
+def test_collapse_review_unique_by_key_and_frequency():
+    from normalizer.output import collapse_review
+
+    review = [
+        {"_item_text": "НЕКСГАРД СПЕКТРА 7,5-15 кг", "Subbrand": ""},
+        {"_item_text": "НЕКСГАРД СПЕКТРА 7,5-15 кг", "Subbrand": ""},
+        {"_item_text": "Наповнювач АнімАлл деревний 2 кг", "Subbrand": ""},
+        {"_item_text": "нексгард спектра 7,5-15 кг", "Subbrand": ""},
+    ]
+    out = collapse_review(review)
+    assert len(out) == 2
+    assert out[0]["_occurrences"] == 3
+    assert out[0]["_cum_share"] == 0.75
+    assert out[1]["_occurrences"] == 1
+    assert out[0]["_suggest_alias"] == "НЕКСГАРД СПЕКТРА"
+    assert out[1]["_suggest_alias"] == "Наповнювач АнімАлл деревний"

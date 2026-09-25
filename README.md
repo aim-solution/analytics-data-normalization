@@ -8,8 +8,8 @@
     src/adn/            ->  CLI аналітика (`adn`)
     tools/              ->  тонкі скрипти під тими самими командами
 
-Версія пакета: **0.2.0a1**. ТЗ — у **`docs/tz/`**. Покрокова інструкція —
-у **`OPERATIONS.md`** і `docs/tz/02-jak-pracjuvaty.md`.
+Версія пакета: **0.2.0a1**. ТЗ — у **`docs/tz/`**. Сценарії — `docs/tz/02-jak-pracjuvaty.md`.
+Триплекс з нуля — `projects/triplex-pet-ua/README.md`.
 
 ## Конфігурація
 
@@ -61,12 +61,14 @@ adn dict build \
     --sheet AIM_market_monitoring_2024
 
 # 2. Прогнати місяць (завжди офлайн, без LLM)
+# пише новий файл: data/output/<проєкт>/<вхід>__run_<дата-час>.xlsx
 adn run --input data/input/AIM_2025-01-12_01_ТІМ.xlsx --yes
 
 # 3. Виміряти якість проти еталону аналітиків
+# --pred — шлях, який надрукував adn run
 adn eval \
     --gold data/input/AIM_Data_TIM_2024_01-12.xlsx --gold-sheet AIM_market_monitoring_2024 \
-    --pred data/output/thermal-insulation-ua_AIM_2025-01-12_01_ТІМ.xlsx --month 12
+    --pred data/output/thermal-insulation-ua/AIM_2025-01-12_01_ТІМ__run_2026-09-24_1000.xlsx --month 12
 ```
 
 Навчання треком Б — окремо: `adn learn --input … --provider vertex`.
@@ -105,7 +107,7 @@ adn eval \
 | 4 | `resolve.py` | таксономія, канонічна назва, країна за напрямком, об'єми |
 | 5 | `validate.py` | діапазони, перехресні звірки, впевненість, черга на перегляд |
 | 6 | `dedupe.py` | кеш рішень за точним текстом позиції; прив'язаний до відбитка словника і скидається сам |
-| 7 | `output.py` | xlsx: `normalized`, `review_queue`, `dropped`, `run_summary` |
+| 7 | `output.py` | xlsx: `normalized`, `review_queue` (унікальні формулювання), `dropped`, `run_summary` |
 
 Кожен рядок виводу несе і сам фрагмент позиції (`_item_text`), і **повний оригінальний
 опис декларації** (`_source_description`) — перевіряти правильність розбору можна прямо
@@ -157,7 +159,7 @@ adn eval \
 ```bash
 python3 tools/profile_input.py --project projects/thermal-insulation-ua \
     --input AIM_2025-01-12_01_ТІМ.xlsx \
-    --export-clusters data/output/labeling_queue.xlsx --clusters 300
+    --export-clusters data/output/thermal-insulation-ua/AIM_2025-01-12_01_ТІМ__labeling-queue.xlsx --clusters 300
 ```
 
 На грудні 2024 після префільтра: 1 520 фрагментів -> 447 унікальних патернів
@@ -250,7 +252,7 @@ python3 tools/mine_aliases.py --project projects/thermal-insulation-ua \
 
 ```bash
 python3 tools/ingest_review.py --project projects/thermal-insulation-ua \
-    --reviewed data/output/normalized_2025-01.xlsx --dry-run
+    --reviewed data/output/<проєкт>/<файл-прогону>.xlsx --dry-run
 ```
 
 ## Що далі

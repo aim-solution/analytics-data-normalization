@@ -13,12 +13,12 @@ from rich.table import Table
 
 from adn import __version__
 from adn import ctx
-from adn.project_ops import CANON, check_project, init_project, peek_xlsx_headers
+from adn.project_ops import CANON, check_project, describe_input, init_project, peek_xlsx_headers
 
 app = typer.Typer(
     help="Нормалізатор товарних описів — інструмент аналітика.\n\n"
-         "A) звичайний місяць:  adn run\n"
-         "B) новий ринок:       adn project init\n"
+         "A) звичайний місяць:  adn run → xlsx → adn apply\n"
+         "B) новий ринок:       adn project init → adn profile → xlsx → adn apply\n"
          "C) словник з еталону: adn dict build / adn eval\n\n"
          "Сценарії: docs/tz/02-jak-pracjuvaty.md",
     no_args_is_help=False,
@@ -92,6 +92,35 @@ def _gold_error(src: str, project_path: str) -> None:
     raise SystemExit("\n".join(lines))
 
 
+def _call_pipeline(pipe, *args, show_progress: bool = True, **kwargs):
+    """Прогін з рядком прогресу, якщо термінал інтерактивний і не --json."""
+    if not show_progress or not sys.stderr.isatty():
+        return pipe(*args, **kwargs)
+    from rich.progress import (BarColumn, MofNCompleteColumn, Progress,
+                               SpinnerColumn, TextColumn, TimeElapsedColumn)
+    with Progress(
+        SpinnerColumn(),
+        TextColumn("[bold]{task.description}"),
+        BarColumn(),
+        MofNCompleteColumn(),
+        TimeElapsedColumn(),
+        console=console,
+        transient=True,
+    ) as bar:
+        task = bar.add_task("Прогін", total=None)
+
+        def hook(ev):
+            phase = ev.get("phase") or "Прогін"
+            total = ev.get("total")
+            done = ev.get("done") or 0
+            if total:
+                bar.update(task, description=phase, total=total, completed=done)
+            else:
+                bar.update(task, description=phase, total=None)
+
+        return pipe(*args, **kwargs, progress=hook)
+
+
 def _traffic(summary: dict) -> None:
     track_a = _as_float(summary.get("Закрито треком А (словник+правила)"))
     positions = _as_float(summary.get("Позицій на виході (рядок = позиція)"))
@@ -99,16 +128,20 @@ def _traffic(summary: dict) -> None:
     kept = _as_float(summary.get("Пройшли префільтр"))
     raw = _as_float(summary.get("Сирих рядків"))
     track_share = (track_a / positions) if track_a is not None and positions else None
+    first = str(summary.get("Перший прогін профілю") or "") == "так"
+    uniq = summary.get("Унікальних формулювань у черзі")
     rows = [
         ("Сирих рядків", summary.get("Сирих рядків"), "—", "—"),
         ("Пройшли префільтр", summary.get("Пройшли префільтр"),
-         "близько минулого місяця",
-         "увага" if kept == 0 else "норма"),
+         "перший прогін — орієнтир далі" if first else "близько минулого місяця",
+         "увага" if kept == 0 else ("—" if first else "норма")),
         ("Трек А", f"{int(track_a)}/{int(positions)}" if track_share is not None else "—",
          "≥ 70%", "увага" if track_share is not None and track_share < 0.70 else "норма"),
         ("Частка в черзі", summary.get("Частка на перегляд"),
          "≤ 35%", "увага" if review_share is not None and review_share > 0.35 else "норма"),
     ]
+    if uniq is not None:
+        rows.append(("Формулювань у черзі", uniq, "аркуш, не всі рядки", "—"))
     table = Table(title="Світлофор прогону")
     table.add_column("Показник")
     table.add_column("Значення")
@@ -122,6 +155,22 @@ def _traffic(summary: dict) -> None:
     warn = summary.get("УВАГА: трек Б не відпрацював")
     if warn:
         console.print(f"[yellow]Трек Б не відпрацював:[/] {warn}")
+    tops = summary.get("_top_subbrands") or []
+    if tops:
+        table = Table(title="Що впізнано (топ лінійок)")
+        table.add_column("Рядків", justify="right")
+        table.add_column("Subbrand")
+        for name, n in tops:
+            table.add_row(str(n), str(name))
+        console.print(table)
+    leftover = summary.get("_top_unmatched") or []
+    if leftover:
+        table = Table(title="Що лишилось (топ невпізнаних)")
+        table.add_column("Входжень", justify="right")
+        table.add_column("Фрагмент")
+        for n, text in leftover:
+            table.add_row(str(n), str(text))
+        console.print(table)
 
 
 @app.callback(invoke_without_command=True)
@@ -168,8 +217,13 @@ def run(
     project: Optional[str] = typer.Option(None, "--project"),
     no_cache: bool = typer.Option(False, "--no-cache"),
     yes: bool = typer.Option(False, "--yes"),
+    full: bool = typer.Option(False, "--full", help="додати аркуш normalized (здача)"),
 ):
-    """Прогін місяця. Без мережі, без запису в словник LLM."""
+    """Прогін місяця. Без мережі, без запису в словник LLM.
+
+    Типово пише робочий xlsx (як_працювати, preview, черга) без 70 МБ normalized.
+    Здача: adn run --full
+    """
     from normalizer.pipeline import run as pipe
     proj = ctx.resolve_project(project)
     src = str(input) if input else _pick_xlsx(ctx.ROOT / "data" / "input", "Який сирий файл?", yes)
@@ -177,14 +231,18 @@ def run(
         raise SystemExit("тимчасовий файл Excel (~$...) ігнорується")
     if ctx.looks_like_gold(src):
         _gold_error(src, proj)
-    out = Path(output) if output else ctx.default_output(proj, src)
+    out, _ignored = ctx.pick_output(output, proj, src, yes=yes, kind="run")
     if not yes and output is None and sys.stdin.isatty():
         import questionary
         if not questionary.confirm(f"Записати у {out}?", default=True).ask():
             raise SystemExit(130)
     try:
-        summary = pipe(proj, src, str(out), llm_provider="none",
-                       use_cache=ctx.use_cache() and not no_cache)
+        summary = _call_pipeline(
+            pipe, proj, src, str(out), llm_provider="none",
+            use_cache=ctx.use_cache() and not no_cache,
+            write_normalized=full,
+            show_progress=not _want_json(typer_ctx),
+        )
     except ValueError as e:
         raise SystemExit(
             f"Помилка контракту файлу: {e}\n"
@@ -195,8 +253,24 @@ def run(
     else:
         _traffic(summary)
         console.print(f"\nЗаписано: {out}")
-        console.print("Далі: відкрий review_queue")
-        console.print(f"      або  adn review apply --reviewed {out} --dry-run")
+        preview = Path(out).with_name(Path(out).stem + "__preview.xlsx")
+        if preview.is_file():
+            console.print(f"Перегляд (відкривай цей файл): {preview}")
+        latest = Path(out).parent / "LATEST.txt"
+        if latest.is_file():
+            console.print(f"Вказівник: {latest}")
+        if str(summary.get("Аркуш normalized") or "").startswith("пропущено: порожній"):
+            console.print(f"[yellow]{summary['Аркуш normalized']}[/]")
+            console.print("Далі: adn profile → розмітити labeling_queue → adn apply → adn run")
+        else:
+            if summary.get("Аркуш normalized"):
+                console.print(summary["Аркуш normalized"])
+            if full:
+                console.print("Здача: аркуш normalized у цьому файлі. Спочатку відкрий *__preview.xlsx.")
+            else:
+                console.print("Далі: аркуш як_працювати → preview → за потреби review_queue")
+                console.print(f"      потім  adn apply --workbook {out}")
+                console.print("      здача:  adn run --full")
 
 
 @app.command("learn")
@@ -207,17 +281,22 @@ def learn(
     project: Optional[str] = typer.Option(None, "--project"),
     provider: str = typer.Option("vertex", "--provider", help="vertex | mock"),
     no_cache: bool = typer.Option(False, "--no-cache"),
+    yes: bool = typer.Option(False, "--yes"),
 ):
     """Окреме навчання (LLM). Не для здачі місяця. Пише aliases_llm.csv."""
     from normalizer.pipeline import run as pipe
     proj = ctx.resolve_project(project)
-    out = Path(output) if output else ctx.default_output(proj, str(input))
-    summary = pipe(proj, str(input), str(out), llm_provider=provider,
-                   use_cache=ctx.use_cache() and not no_cache)
+    out, _ignored = ctx.pick_output(output, proj, str(input), yes=yes, kind="learn")
+    summary = _call_pipeline(
+        pipe, proj, str(input), str(out), llm_provider=provider,
+        use_cache=ctx.use_cache() and not no_cache,
+        show_progress=not _want_json(typer_ctx),
+    )
     if _want_json(typer_ctx):
         console.print(json.dumps(summary, ensure_ascii=False, default=str))
         return
     _traffic(summary)
+    console.print(f"\nЗаписано: {out}")
     console.print("Далі: перегляньте dict/aliases_llm.csv, потім adn dict build")
 
 
@@ -279,18 +358,25 @@ def profile_cmd(
     hs_col: Optional[str] = typer.Option(None, "--hs-col"),
     export_clusters: Optional[Path] = typer.Option(None, "--export-clusters"),
     clusters: int = typer.Option(300, "--clusters"),
+    yes: bool = typer.Option(False, "--yes"),
 ):
     """Розвідка масиву: скільки унікальних формулювань."""
     argv = ["--input", str(input), "--clusters", str(clusters)]
     pid = project or ctx.default_project()
-    if pid:
-        argv += ["--project", ctx.resolve_project(project) if project else pid]
+    proj_path = ctx.resolve_project(project) if project else (ctx.resolve_project(None) if pid else None)
+    if proj_path:
+        argv += ["--project", proj_path]
     if description_col:
         argv += ["--description-col", description_col]
     if hs_col:
         argv += ["--hs-col", hs_col]
     if export_clusters:
-        argv += ["--export-clusters", str(export_clusters)]
+        dest, _ignored = ctx.pick_output(
+            export_clusters, proj_path or "projects/_unscoped", str(input),
+            yes=yes, kind="labeling-queue",
+        )
+        argv += ["--export-clusters", str(dest)]
+        console.print(f"Черга розмітки: {dest}")
     from tools import profile_input
     profile_input.main(argv)
 
@@ -316,6 +402,27 @@ def doctor(project: Optional[str] = typer.Option(None, "--project")):
         console.print("  перевірка yaml: OK")
 
 
+@app.command("apply")
+def apply_cmd(
+    workbook: Optional[Path] = typer.Option(None, "--workbook", "-w",
+                                            help="xlsx з labeling_queue і/або review_queue"),
+    reviewed: Optional[Path] = typer.Option(None, "--reviewed", hidden=True),
+    labeled: Optional[Path] = typer.Option(None, "--labeled", hidden=True),
+    project: Optional[str] = typer.Option(None, "--project"),
+    dry_run: bool = typer.Option(False, "--dry-run"),
+    yes: bool = typer.Option(False, "--yes"),
+    author: Optional[str] = typer.Option(None, "--author"),
+):
+    """Рішення з одного xlsx → словник. CSV аналітик не редагує."""
+    from tools.import_labels import apply_workbook
+    proj = ctx.resolve_project(project)
+    path = workbook or reviewed or labeled
+    dest = str(path) if path else _pick_xlsx(
+        ctx.ROOT / "data" / "output", "Який робочий xlsx?", yes)
+    apply_workbook(proj, dest, dry_run=dry_run,
+                   author=author or os.environ.get("USER", "analyst"))
+
+
 @review_app.command("apply")
 def review_apply(
     reviewed: Optional[Path] = typer.Option(None, "--reviewed"),
@@ -324,13 +431,13 @@ def review_apply(
     yes: bool = typer.Option(False, "--yes"),
     author: Optional[str] = typer.Option(None, "--author"),
 ):
-    """Рішення з review_queue → словник."""
-    from tools.ingest_review import apply_review
+    """Те саме, що adn apply (сумісність)."""
+    from tools.import_labels import apply_workbook
     proj = ctx.resolve_project(project)
-    path = str(reviewed) if reviewed else _pick_xlsx(
-        ctx.ROOT / "data" / "output", "Який файл з чергою?", yes)
-    apply_review(proj, path, author=author or os.environ.get("USER", "analyst"),
-                 dry_run=dry_run)
+    dest = str(reviewed) if reviewed else _pick_xlsx(
+        ctx.ROOT / "data" / "output", "Який робочий xlsx?", yes)
+    apply_workbook(proj, dest, dry_run=dry_run,
+                   author=author or os.environ.get("USER", "analyst"))
 
 
 @dict_app.command("build")
@@ -390,9 +497,9 @@ def dict_import_labels(
     project: Optional[str] = typer.Option(None, "--project"),
     dry_run: bool = typer.Option(False, "--dry-run"),
 ):
-    """Розмічена labeling_queue → taxonomy_manual.csv."""
-    from tools.import_labels import import_labels
-    import_labels(ctx.resolve_project(project), str(labeled), dry_run=dry_run)
+    """Те саме, що adn apply на labeling_queue (сумісність)."""
+    from tools.import_labels import apply_workbook
+    apply_workbook(ctx.resolve_project(project), str(labeled), dry_run=dry_run)
 
 
 @project_app.command("init")
@@ -468,6 +575,15 @@ def project_check(
             console.print(f"[red]• {e}[/]")
         raise SystemExit(1)
     console.print("OK")
+    if input:
+        info = describe_input(path, str(input))
+        others = [s for s in info["sheets"] if s != info["sheet"]]
+        console.print(f"Аркуш даних: {info['sheet']}")
+        if others:
+            console.print(f"Інші аркуші (не читаємо): {', '.join(others[:4])}")
+        console.print(f"Колонок: {info['n_columns']}; опис: {info['description_col']}")
+        for i, sample in enumerate(info["samples"], start=1):
+            console.print(f"  приклад {i}: {sample}")
 
 
 @project_app.command("migrate")

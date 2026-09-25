@@ -48,6 +48,7 @@
 | [09-dorozhnia-karta.md](09-dorozhnia-karta.md) | 0.2.0 і заділ (0.3.0, локальне ML) |
 | [10-hlosarii.md](10-hlosarii.md) | Терміни |
 | [11-pryimannia.md](11-pryimannia.md) | Чекліст приймання 0.2.0 |
+| [Триплекс з нуля](../../projects/triplex-pet-ua/README.md) | Операційний гайд ЄРПН (`Триплекс_1.xlsx`) |
 | [releases/](../releases/) | Журнал релізів і протоколи приймання |
 
 ## Одне речення

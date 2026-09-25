@@ -14,3 +14,7 @@ columns:
 direction_map:
   Імпорт: Import
   Експорт: Export
+# Уже заповнені в ЄРПН колонки — підказка в labeling_queue, не рішення matcher.
+hint_columns:
+  Type: Type
+  Brand: ТМ
