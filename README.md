@@ -8,8 +8,9 @@
     src/adn/            ->  CLI аналітика (`adn`)
     tools/              ->  тонкі скрипти під тими самими командами
 
-Версія пакета: **0.2.0a1**. Карта документів — **`docs/README.md`**.
-Гайд аналітика — `docs/analyst-workflow.md`. План на два тижні — `docs/mvp-0.3.0.md`.
+Версія пакета: **0.2.0a1**. Опис поточної реалізації — `docs/mvp-zaraz.md`.
+Карта документів — **`docs/README.md`**. Гайд аналітика — `docs/analyst-workflow.md`.
+План наступного релізу — `docs/mvp-0.3.0.md`.
 ТЗ — `docs/tz/`. Триплекс з нуля — `projects/triplex-pet-ua/README.md`.
 
 ## Конфігурація
