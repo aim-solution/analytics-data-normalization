@@ -1,0 +1,12 @@
+name: source
+sheet: 20244069_ПЗ_1
+columns:
+  date: Дата виписки
+  month: Місяць
+  year: Рік
+  hs_code: Код УКТЗЕД
+  description: Номенклатура товарів/послуг
+  qty1: Кількість (об’єм , обсяг)
+direction_map:
+  Імпорт: Import
+  Експорт: Export
