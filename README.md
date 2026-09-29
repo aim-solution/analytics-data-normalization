@@ -8,8 +8,9 @@
     src/adn/            ->  CLI аналітика (`adn`)
     tools/              ->  тонкі скрипти під тими самими командами
 
-Версія пакета: **0.2.0a1**. ТЗ — у **`docs/tz/`**. Сценарії — `docs/tz/02-jak-pracjuvaty.md`.
-Триплекс з нуля — `projects/triplex-pet-ua/README.md`.
+Версія пакета: **0.2.0a1**. Карта документів — **`docs/README.md`**.
+Гайд аналітика — `docs/analyst-workflow.md`. План на два тижні — `docs/mvp-0.3.0.md`.
+ТЗ — `docs/tz/`. Триплекс з нуля — `projects/triplex-pet-ua/README.md`.
 
 ## Конфігурація
 
