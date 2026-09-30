@@ -1,4 +1,19 @@
 columns:
+  - Рядок
+  - Місяць
+  - Рік
+  - Код УКТЗЕД
+  - Type
+  - Appointment
+  - Type of feed
+  - ТМ
+  - Номенклатура
+  - Вага за штуку, кг
+  - Кількість
+  - Вага, кг
+  - Вага, тонн
+enums: {}
+audit_columns:
   - KD
   - UA Company
   - Foreign partner
@@ -7,7 +22,6 @@ columns:
   - Year
   - prod(sales)/ imp/exp
   - HS Code
-  - Type
   - Country of Producer/ Destination
   - Producer holding
   - Brand group
@@ -21,8 +35,6 @@ columns:
   - Quantity
   - Quantity unit
   - Declared density, kg/m3
-enums: {}
-audit_columns:
   - _ok
   - _fix_subbrand
   - _fix_alias

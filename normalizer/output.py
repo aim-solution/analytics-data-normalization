@@ -101,7 +101,7 @@ def _howto_rows(omit_normalized):
     extra = (
         ("normalized", "Немає тут. Повний рядок-у-рядок: adn run --full")
         if omit_normalized else
-        ("normalized", "Здача в аналітику: Subbrand + Product name. Тут не розмічати.")
+        ("normalized", "Здача. Лише колонки профілю, без службових полів. Тут не розмічати.")
     )
     tail = (
         ("Далі", "adn apply --workbook цей-файл   потім знову   adn run")
@@ -210,9 +210,18 @@ def write_latest_pointer(output_path: str, summary: dict, preview_path: str | No
     pointer.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def _clean_dropped(dropped):
+    return [{
+        "Код": d.get("hs_code"),
+        "Причина": d.get("_drop_reason"),
+        "Опис": str(d.get("description") or "")[:500],
+    } for d in dropped]
+
+
 def write(path, schema, normalized, review, dropped, summary, omit_normalized=False,
           preview=None):
-    cols = schema["columns"] + schema["audit_columns"]
+    face = list(schema["columns"])
+    cols = face + list(schema["audit_columns"])
     full_review = _with_review_meta(schema.get("review_columns") or cols, review)
     extra_ok = ("_occurrences", "_cum_share", "_suggest_alias")
     missing = [c for c in full_review if c not in cols and c not in extra_ok]
@@ -236,13 +245,8 @@ def write(path, schema, normalized, review, dropped, summary, omit_normalized=Fa
         if preview:
             ws = wb.create_sheet("preview")
             _fill_preview(ws, public, preview)
-        _sheet_stream(wb, "normalized", cols, normalized)
-        _sheet_stream(wb, "review_queue", review_cols, review)
-        _sheet_stream(wb, "dropped",
-                      ["_row_uid", "hs_code", "company", "_drop_reason", "description"],
-                      [{"_row_uid": d.get("_row_uid"), "hs_code": d.get("hs_code"),
-                        "company": d.get("company"), "_drop_reason": d.get("_drop_reason"),
-                        "description": str(d.get("description") or "")[:32000]} for d in dropped])
+        _sheet_stream(wb, "normalized", face, normalized)
+        _sheet_stream(wb, "dropped", ["Код", "Причина", "Опис"], _clean_dropped(dropped))
         ws = wb.create_sheet("run_summary")
         ws.append(["Показник", "Значення"])
         for k, v in public.items():
@@ -261,13 +265,15 @@ def write(path, schema, normalized, review, dropped, summary, omit_normalized=Fa
         ws.column_dimensions["C"].width = 16
         ws.column_dimensions["D"].width = 80
     if not omit_normalized:
-        _sheet_regular(wb, "normalized", cols, normalized)
-    _sheet_regular(wb, "review_queue", review_cols, review)
-    _sheet_regular(wb, "dropped",
-                   ["_row_uid", "hs_code", "company", "_drop_reason", "description"],
-                   [{"_row_uid": d.get("_row_uid"), "hs_code": d.get("hs_code"),
-                     "company": d.get("company"), "_drop_reason": d.get("_drop_reason"),
-                     "description": str(d.get("description") or "")[:32000]} for d in dropped])
+        _sheet_regular(wb, "normalized", face, normalized)
+        _sheet_regular(wb, "dropped", ["Код", "Причина", "Опис"], _clean_dropped(dropped))
+    else:
+        _sheet_regular(wb, "review_queue", review_cols, review)
+        _sheet_regular(wb, "dropped",
+                       ["_row_uid", "hs_code", "company", "_drop_reason", "description"],
+                       [{"_row_uid": d.get("_row_uid"), "hs_code": d.get("hs_code"),
+                         "company": d.get("company"), "_drop_reason": d.get("_drop_reason"),
+                         "description": str(d.get("description") or "")[:32000]} for d in dropped])
     ws = wb.create_sheet("run_summary")
     ws.append(["Показник", "Значення"])
     ws.cell(row=1, column=1).font = HEAD

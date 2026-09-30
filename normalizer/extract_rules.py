@@ -149,3 +149,39 @@ class SubbrandMatcher:
                     return self.exact[hit[0]], "fuzzy_alias", difflib.SequenceMatcher(
                         None, head, hit[0]).ratio()
         return None, None, 0.0
+
+
+_MASS_AFTER = re.compile(
+    r"(\d+(?:[.,]\d+)?)\s*(кг|kg|грамм|грам|гр|gr|г|g)\b", re.I)
+_MASS_BEFORE = re.compile(r"(?:кг|kg)\s*\.\s*(\d+(?:[.,]\d+)?)", re.I)
+_GRAMS = {"г", "g", "гр", "gr", "грам", "грамм"}
+
+
+def text_fields(fragment, rules):
+    """Перше правило, що збіглося. Порядок у yaml — пріоритет."""
+    out = {}
+    for column, options in (rules.get("from_description") or {}).items():
+        for opt in options or []:
+            if re.search(opt.get("pattern") or "", fragment or "", re.I):
+                out[column] = opt.get("value") or ""
+                break
+    return out
+
+
+def pack_weight_kg(fragment, rules):
+    """Остання маса в описі. Грами переводяться в кілограми."""
+    if "pack_weight" not in rules:
+        return None
+    text = fragment or ""
+    found = []
+    for match in _MASS_AFTER.finditer(text):
+        found.append((match.start(), match.group(1), match.group(2)))
+    for match in _MASS_BEFORE.finditer(text):
+        found.append((match.start(), match.group(1), "kg"))
+    if not found:
+        return None
+    _, number, unit = max(found, key=lambda item: item[0])
+    value = float(number.replace(",", "."))
+    if unit.lower() in _GRAMS:
+        value /= 1000
+    return round(value, 4)

@@ -127,6 +127,49 @@ def _write_new_entities(project_path, entities):
             w.writerow([k, v["positions"], v["sample"], ""])
 
 
+def _num(value):
+    if value in (None, ""):
+        return None
+    try:
+        return float(str(value).replace(",", ".").replace(" ", ""))
+    except ValueError:
+        return None
+
+
+def _apply_delivery(row, rec, fragment, rules):
+    """Колонки здачі з номенклатури. Жовті клітинки джерела не читаються."""
+    from .extract_rules import pack_weight_kg, text_fields
+
+    delivery = rules.get("delivery") or {}
+    if not delivery and not rules.get("from_description") and not rules.get("pack_weight"):
+        return
+    row.update(text_fields(fragment, rules))
+    if row.get("Type of feed") and not row.get("Form type"):
+        row["Form type"] = row["Type of feed"]
+    for out_name, src_key in (delivery.get("copy") or {}).items():
+        if src_key == "description":
+            row[out_name] = str(rec.get("description") or "")
+        elif src_key in row and row.get(src_key) not in (None, ""):
+            row[out_name] = row.get(src_key)
+        else:
+            row[out_name] = rec.get(src_key)
+    weight_cfg = delivery.get("pack_weight") or {}
+    piece = pack_weight_kg(fragment, rules)
+    piece_col = weight_cfg.get("column")
+    if piece_col and piece is not None:
+        row[piece_col] = piece
+    qty = _num(rec.get(weight_cfg.get("quantity_field") or ""))
+    if weight_cfg.get("quantity_column") and qty is not None:
+        row[weight_cfg["quantity_column"]] = qty
+    if piece is None or qty is None:
+        return
+    total = piece * qty
+    if weight_cfg.get("total_kg"):
+        row[weight_cfg["total_kg"]] = round(total, 4)
+    if weight_cfg.get("total_t"):
+        row[weight_cfg["total_t"]] = round(total / 1000, 6)
+
+
 def run(project_path, input_path, output_path, llm_provider="none", use_cache=True,
         progress=None, write_normalized=False, confirm_llm=None,
         llm_max_input_tokens=None):
@@ -238,6 +281,7 @@ def run(project_path, input_path, output_path, llm_provider="none", use_cache=Tr
         qty, unit = segment.quantity(fr)
         dd = density(fr, str(rec.get("description") or ""))
         row = R.resolve(rec, it["foot"], it["subbrand"] or "", dims, qty, unit, dd, p)
+        _apply_delivery(row, rec, fr, p.rules)
         row.update({"_row_uid": rec["_row_uid"], "_source_file": rec["_source_file"],
                     "_source_row": rec["_source_row"], "_item_index": it["index"],
                     "_item_text": fr[:2000],

@@ -27,3 +27,29 @@ llm:
   concurrency: 8
 density:
   report_declared: true
+pack_weight: {}
+from_description:
+  Appointment:
+    - value: Коти
+      pattern: 'кіш|кош|кіт|кот|кет|\bcat\b|kitten'
+    - value: Собаки
+      pattern: 'собак|дог|\bdog\b|puppy|цуцен'
+  Type of feed:
+    - value: Вологий
+      pattern: 'волог|wet|пауч|желе|підлив'
+    - value: Сухий
+      pattern: 'сух|dry|snack|печив|crunch|хруст|повнораціон'
+delivery:
+  copy:
+    Рядок: _source_row
+    Місяць: month
+    Рік: year
+    Код УКТЗЕД: hs_code_n
+    ТМ: Subbrand
+    Номенклатура: description
+  pack_weight:
+    column: "Вага за штуку, кг"
+    quantity_field: qty1
+    quantity_column: Кількість
+    total_kg: "Вага, кг"
+    total_t: "Вага, тонн"
