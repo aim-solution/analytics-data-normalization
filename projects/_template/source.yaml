@@ -20,6 +20,9 @@ columns:
 direction_map:
   "Імпорт": Import
   "Експорт": Export
+# Оригінальні колонки сирого файла в здачі як є (ціна, кількість, кеш формул).
+# Не розбираються з опису і не замінюють колонки schema.yaml з тим самим ім'ям.
+carry_columns: []
 # Підказка в labeling_queue (не рішення matcher). Приклад:
 # hint_columns:
 #   Type: Type

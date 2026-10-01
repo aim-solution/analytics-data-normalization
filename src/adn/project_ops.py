@@ -139,7 +139,10 @@ def check_project(project_path: str, input_path: str | None = None) -> list[str]
             errors.append(f"не прочитати файл: {e}")
             return errors
         have = set(hdr)
-        miss = [v for v in mapping.values() if v and v != "CHANGE_ME" and v not in have]
+        from normalizer.ingest import carry_columns
+        wanted = [v for v in mapping.values() if v and v != "CHANGE_ME"]
+        wanted += carry_columns(p.source)
+        miss = [v for v in wanted if v not in have]
         if miss:
             errors.append(f"у файлі немає колонок {miss}. Є: {sorted(have)[:20]}")
         if not names:

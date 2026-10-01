@@ -232,8 +232,11 @@ def _iter_dropped(dropped):
 
 
 def write(path, schema, normalized, review, dropped, summary, omit_normalized=False,
-          preview=None):
+          preview=None, carry_columns=None):
     face = list(schema["columns"])
+    for name in carry_columns or []:
+        if name not in face:
+            face.append(name)
     cols = face + list(schema["audit_columns"])
     full_review = _with_review_meta(schema.get("review_columns") or cols, review)
     extra_ok = ("_occurrences", "_cum_share", "_suggest_alias")

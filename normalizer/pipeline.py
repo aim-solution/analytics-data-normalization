@@ -6,6 +6,7 @@
 import collections, csv, os, time
 
 from . import ingest, resolve as R, segment, validate as V
+from .ingest import carry_columns
 from .config import Project
 from .dedupe import PatternCache
 from .extract_llm import get as get_llm
@@ -278,6 +279,10 @@ def run(project_path, input_path, output_path, llm_provider="none", use_cache=Tr
         dd = density(fr, str(rec.get("description") or ""))
         row = R.resolve(rec, it["foot"], it["subbrand"] or "", dims, qty, unit, dd, p)
         _apply_delivery(row, rec, fr, p.rules)
+        parsed = set(p.schema.get("columns") or [])
+        for name in carry_columns(p.source):
+            if name not in parsed:
+                row[name] = rec.get(name)
         row.update({"_row_uid": rec["_row_uid"], "_source_file": rec["_source_file"],
                     "_source_row": rec["_source_row"], "_item_index": it["index"],
                     "_item_text": fr[:2000],
@@ -363,7 +368,8 @@ def run(project_path, input_path, output_path, llm_provider="none", use_cache=Tr
         summary["Де всі рядки з лінійкою"] = "аркуш normalized у цьому файлі (один рядок = позиція)"
     report.phase("Запис xlsx")
     write(output_path, p.schema, normalized, review, dropped, summary,
-          omit_normalized=omit_normalized, preview=preview)
+          omit_normalized=omit_normalized, preview=preview,
+          carry_columns=carry_columns(p.source))
     # Здача (--full) самодостатня: preview усередині книги. Sidecar — лише робочий прогін.
     if omit_normalized:
         sidecar = write_preview_sidecar(output_path, summary, preview)

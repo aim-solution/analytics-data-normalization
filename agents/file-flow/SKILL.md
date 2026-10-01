@@ -25,6 +25,7 @@ Relevant keys in `projects/<id>/rules.yaml`:
 - `from_description` — parse attributes out of the description
 - `delivery.copy` / `delivery.pack_weight` — delivery columns and pack mass from text
 - `delivery` — which columns land on the delivery sheet
+- `source.yaml` `carry_columns` — original raw headers copied as-is (price, quantity, cached formula values). They do not replace columns parsed from the description.
 
 Technical `_` columns stay off the delivery (`normalized`) sheet.
 
