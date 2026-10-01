@@ -1,3 +1,0 @@
-# ЄРПН: один рядок накладної = одна позиція. Хвіст ;GTIN / ;IDBY — не товар.
-mode: single
-footer_cut: ";\\s*GTIN|;\\s*IDBY"

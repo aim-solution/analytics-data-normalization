@@ -2,7 +2,6 @@ from normalizer.extract_rules import pack_weight_kg, text_fields
 from normalizer.pipeline import _apply_delivery
 
 RULES = {
-    "pack_weight": {},
     "from_description": {
         "Appointment": [
             {"value": "Коти", "pattern": r"кіш|кош|кіт|кот|кет|\bcat\b|kitten"},
@@ -14,7 +13,12 @@ RULES = {
         ],
     },
     "delivery": {
-        "copy": {"ТМ": "Subbrand", "Номенклатура": "description", "Рядок": "_source_row"},
+        "copy": {
+            "ТМ": "Subbrand",
+            "Номенклатура": "description",
+            "Рядок": "_source_row",
+            "Form type": "Type of feed",
+        },
         "pack_weight": {
             "column": "Вага за штуку, кг",
             "quantity_field": "qty1",
@@ -43,6 +47,22 @@ def test_pack_weight_is_the_last_mass_in_kg():
     assert text_fields(salutis, RULES)["Appointment"] == "Коти"
 
 
+def test_pack_weight_off_without_delivery_config():
+    assert pack_weight_kg("корм 20 кг", {"from_description": {}}) is None
+
+
+def test_empty_from_description_pattern_is_skipped():
+    rules = {
+        "from_description": {
+            "Appointment": [
+                {"value": "skip", "pattern": ""},
+                {"value": "Коти", "pattern": r"кіт"},
+            ],
+        },
+    }
+    assert text_fields("корм для кіт", rules)["Appointment"] == "Коти"
+
+
 def test_delivery_multiplies_pack_by_invoice_quantity():
     row = {"Subbrand": "Фармина", "Type": "Корм для тварин"}
     rec = {
@@ -53,8 +73,18 @@ def test_delivery_multiplies_pack_by_invoice_quantity():
     _apply_delivery(row, rec, rec["description"], RULES)
     assert row["ТМ"] == "Фармина"
     assert row["Appointment"] == "Собаки"
+    assert row["Type of feed"] == "Сухий"
+    assert row["Form type"] == "Сухий"
     assert row["Вага за штуку, кг"] == 20
     assert row["Кількість"] == 3
     assert row["Вага, кг"] == 60
     assert row["Вага, тонн"] == 0.06
     assert row["Рядок"] == 10
+
+
+def test_delivery_copy_does_not_overwrite_form_type():
+    row = {"Subbrand": "X", "Form type": "Already", "Type": "Корм"}
+    rec = {"description": "сух корм для собак 5 kg", "qty1": 1, "_source_row": 1}
+    _apply_delivery(row, rec, rec["description"], RULES)
+    assert row["Form type"] == "Already"
+    assert row["Type of feed"] == "Сухий"

@@ -1,0 +1,55 @@
+country_field:
+  Import: producer
+  Export: destination
+country_codes: {}
+country_names_uk: {}
+product_name:
+  template: "{subbrand}"
+contextual_match:
+  grade_markers: ["марка", "марки", "тип"]
+product_index:
+  extend: true
+dimensions:
+  heuristic: min_is_thickness
+  thickness_range: [10, 400]
+  width_range: [100, 2000]
+  length_range: [200, 20000]
+llm:
+  blocked_subbrands: []
+  max_alias_len: 40
+  max_alias_document_frequency: 0.30
+  max_digit_share: 0.7
+  enum_shortlist: 40
+  stop_after_barren_iterations: 2
+  min_support: 1
+  max_iterations: 5
+  batch: 20
+  concurrency: 8
+density:
+  report_declared: true
+from_description:
+  Appointment:
+    - value: Коти
+      pattern: 'кіш|кош|кіт|кот|кет|\bcat\b|kitten'
+    - value: Собаки
+      pattern: 'собак|дог|\bdog\b|puppy|цуцен'
+  Type of feed:
+    - value: Вологий
+      pattern: 'волог|wet|пауч|желе|підлив'
+    - value: Сухий
+      pattern: 'сух|dry|snack|печив|crunch|хруст|повнораціон'
+delivery:
+  copy:
+    Рядок: _source_row
+    Місяць: month
+    Рік: year
+    Код УКТЗЕД: hs_code_n
+    ТМ: Subbrand
+    Form type: Type of feed
+    Номенклатура: description
+  pack_weight:
+    column: "Вага за штуку, кг"
+    quantity_field: qty1
+    quantity_column: Кількість
+    total_kg: "Вага, кг"
+    total_t: "Вага, тонн"

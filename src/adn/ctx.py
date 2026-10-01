@@ -71,6 +71,70 @@ def output_dir(project_path: str, *, create: bool = True) -> Path:
     return folder
 
 
+def preview_sidecar_path(run_xlsx: str | Path) -> Path:
+    """Сусідній легкий *__preview.xlsx біля робочого прогону (не здачі)."""
+    dest = Path(run_xlsx)
+    return dest.with_name(f"{dest.stem}__preview.xlsx")
+
+
+def latest_pointer_path(run_xlsx_or_dir: str | Path) -> Path:
+    """LATEST.txt у теці прогону."""
+    return _pointer_path(run_xlsx_or_dir, "LATEST.txt")
+
+
+def final_pointer_path(run_xlsx_or_dir: str | Path) -> Path:
+    """FINAL.txt — остання здача adn run --full. Робочий прогін його не затирає."""
+    return _pointer_path(run_xlsx_or_dir, "FINAL.txt")
+
+
+def _pointer_path(run_xlsx_or_dir: str | Path, name: str) -> Path:
+    path = Path(run_xlsx_or_dir)
+    folder = path if path.suffix == "" else path.parent
+    return folder / name
+
+
+def is_preview_sidecar(path: Path) -> bool:
+    return Path(path).stem.endswith("__preview")
+
+
+def _path_from_pointer(folder: Path, pointer: Path) -> Path | None:
+    if not pointer.is_file():
+        return None
+    lines = [ln.strip() for ln in pointer.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    candidates: list[Path] = []
+    if len(lines) >= 2:
+        candidates.append(Path(lines[1]))
+    if lines:
+        candidates.append(folder / lines[0])
+    for cand in candidates:
+        if cand.is_file() and not is_preview_sidecar(cand):
+            return cand
+    return None
+
+
+def latest_run_xlsx(project_path: str, *, final: bool = False) -> Path | None:
+    """Останній прогін (LATEST.txt) або остання здача (FINAL.txt).
+
+    Без вказівника: найновіший *__run_*.xlsx. Для здачі — лише файл без сусіднього
+    *__preview.xlsx (його пише робочий прогін, не adn run --full).
+    """
+    folder = output_dir(project_path, create=False)
+    if not folder.is_dir():
+        return None
+    pointer = final_pointer_path(folder) if final else latest_pointer_path(folder)
+    hit = _path_from_pointer(folder, pointer)
+    if hit is not None:
+        return hit
+    runs = [
+        p for p in folder.glob("*__run_*.xlsx")
+        if not p.name.startswith("~$") and not is_preview_sidecar(p)
+        and (not final or not preview_sidecar_path(p).is_file())
+    ]
+    if not runs:
+        return None
+    return max(runs, key=lambda p: p.stat().st_mtime)
+
+
 def default_output(project_path: str, input_path: str, *, kind: str = "run",
                    create: bool = True) -> Path:
     """Новий файл на кожен прогін: data/output/<проєкт>/<вхід>__<kind>_<дата-час>.xlsx

@@ -56,3 +56,78 @@ def test_xlsx_list_recurses_newest_first(tmp_path):
     listed = ctx.xlsx_list(tmp_path)
     assert listed[0] == newer
     assert older in listed
+
+
+def test_latest_run_xlsx_prefers_latest_txt(monkeypatch, tmp_path):
+    monkeypatch.setattr(ctx, "ROOT", tmp_path)
+    proj = tmp_path / "projects" / "demo"
+    out = tmp_path / "data" / "output" / "demo"
+    out.mkdir(parents=True)
+    run = out / "file__run_2026-09-30_1200.xlsx"
+    preview = out / "file__run_2026-09-30_1200__preview.xlsx"
+    older = out / "file__run_2026-09-29_1000.xlsx"
+    run.write_bytes(b"run")
+    preview.write_bytes(b"prev")
+    older.write_bytes(b"old")
+    os.utime(older, (3, 3))  # newer mtime — але LATEST має виграти
+    (out / "LATEST.txt").write_text(
+        f"{run.name}\n{run.resolve()}\n", encoding="utf-8")
+    assert ctx.latest_run_xlsx(str(proj)) == run
+
+
+def test_latest_run_xlsx_skips_preview_sidecar(monkeypatch, tmp_path):
+    monkeypatch.setattr(ctx, "ROOT", tmp_path)
+    proj = tmp_path / "projects" / "demo"
+    out = tmp_path / "data" / "output" / "demo"
+    out.mkdir(parents=True)
+    run = out / "file__run_2026-09-30_1200.xlsx"
+    preview = out / "file__run_2026-09-30_1200__preview.xlsx"
+    run.write_bytes(b"run")
+    preview.write_bytes(b"prev")
+    os.utime(preview, (9, 9))
+    os.utime(run, (1, 1))
+    assert ctx.latest_run_xlsx(str(proj)) == run
+
+
+def test_latest_run_xlsx_final_skips_working_sidecar(monkeypatch, tmp_path):
+    monkeypatch.setattr(ctx, "ROOT", tmp_path)
+    proj = tmp_path / "projects" / "demo"
+    out = tmp_path / "data" / "output" / "demo"
+    out.mkdir(parents=True)
+    working = out / "file__run_2026-09-30_1300.xlsx"
+    delivery = out / "file__run_2026-09-30_1200.xlsx"
+    working.write_bytes(b"work")
+    delivery.write_bytes(b"full")
+    (out / f"{working.stem}__preview.xlsx").write_bytes(b"preview")
+    (out / "LATEST.txt").write_text(f"{working.name}\n{working.resolve()}\n", encoding="utf-8")
+    (out / "FINAL.txt").write_text(f"{delivery.name}\n{delivery.resolve()}\n", encoding="utf-8")
+    assert ctx.latest_run_xlsx(str(proj)) == working
+    assert ctx.latest_run_xlsx(str(proj), final=True) == delivery
+
+
+def test_latest_run_xlsx_empty(monkeypatch, tmp_path):
+    monkeypatch.setattr(ctx, "ROOT", tmp_path)
+    proj = tmp_path / "projects" / "demo"
+    (tmp_path / "data" / "output" / "demo").mkdir(parents=True)
+    assert ctx.latest_run_xlsx(str(proj)) is None
+
+
+def test_preview_sidecar_and_latest_pointer_paths(tmp_path):
+    run = tmp_path / "file__run_2026-09-30.xlsx"
+    assert ctx.preview_sidecar_path(run) == tmp_path / "file__run_2026-09-30__preview.xlsx"
+    assert ctx.latest_pointer_path(run) == tmp_path / "LATEST.txt"
+    assert ctx.latest_pointer_path(tmp_path) == tmp_path / "LATEST.txt"
+
+
+def test_delivery_howto_points_at_preview_sheet_not_sidecar():
+    from normalizer.output import _howto_rows
+
+    rows = {a: b for a, b in _howto_rows(omit_normalized=False)}
+    assert "__preview" not in rows["Цей файл"]
+    assert "preview" in rows["Цей файл"].lower()
+    assert "__preview" not in rows["preview"]
+    assert "review_queue" not in rows
+    assert "_ok" not in rows
+    work = {a: b for a, b in _howto_rows(omit_normalized=True)}
+    assert "__preview" not in work["preview"]
+    assert "review_queue" in work

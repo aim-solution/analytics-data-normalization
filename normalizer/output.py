@@ -7,6 +7,8 @@ from openpyxl.styles import Font, PatternFill
 from openpyxl.utils import get_column_letter
 from openpyxl.workbook import Workbook
 
+from adn import ctx
+
 from .alias_draft import suggest_alias
 from .textnorm import key_exact
 
@@ -18,9 +20,10 @@ WIDE = {"_item_text": 70, "_source_description": 110, "description": 110,
         "_occurrences": 12, "_cum_share": 12}
 
 WRITE_ONLY_AFTER = 3_000
+DROPPED_COLS = ["Код", "Причина", "Опис"]
 HOWTO = [
     ("Цей файл", ""),  # підставляє _howto_rows
-    ("preview", "Світлофор, топ лінійок, топ невпізнаних, зразки. Його ж пишемо окремим *__preview.xlsx — відкривай його першим."),
+    ("preview", "Світлофор, топ лінійок, топ невпізнаних, зразки. Аркуш у цьому файлі — відкривай його першим."),
     ("review_queue", "Формулювання, де система не впевнена. Одна дія на рядок."),
     ("_ok", "Усе вірно — це формулювання більше не питають."),
     ("_fix_subbrand", "Не та лінійка. Виправляє лише цей текст."),
@@ -81,33 +84,34 @@ def _sheet_regular(wb, title, columns, rows):
     for c in range(1, len(columns) + 1):
         ws.cell(row=1, column=c).font = HEAD
         ws.cell(row=1, column=c).fill = FILL
+    n = 0
     for r in rows:
         ws.append([r.get(c) for c in columns])
+        n += 1
     ws.freeze_panes = "A2"
     for i, c in enumerate(columns, start=1):
         ws.column_dimensions[get_column_letter(i)].width = WIDE.get(
             c, min(max(12, len(str(c)) + 2), 40))
-    if rows:
-        ws.auto_filter.ref = f"A1:{get_column_letter(len(columns))}{len(rows) + 1}"
+    if n:
+        ws.auto_filter.ref = f"A1:{get_column_letter(len(columns))}{n + 1}"
     return ws
 
 
 def _howto_rows(omit_normalized):
-    head = (
-        ("Цей файл", "Робочий прогін: зведення і черга. Усіх рядків тут немає.")
-        if omit_normalized else
-        ("Цей файл", "Здача. Аркуш normalized — один рядок = позиція (~70 МБ). Спочатку відкрий *__preview.xlsx.")
-    )
-    extra = (
-        ("normalized", "Немає тут. Повний рядок-у-рядок: adn run --full")
-        if omit_normalized else
-        ("normalized", "Здача. Лише колонки профілю, без службових полів. Тут не розмічати.")
-    )
-    tail = (
-        ("Далі", "adn apply --workbook цей-файл   потім знову   adn run")
-        if omit_normalized else
-        ("Далі", "Файл зданий. Ще цикл словника: apply цього xlsx, потім adn run --full")
-    )
+    if not omit_normalized:
+        return [
+            ("Цей файл",
+             "Здача. Аркуш normalized — один рядок = позиція. "
+             "Спочатку відкрий аркуш preview у цьому файлі."),
+            ("preview", HOWTO[1][1]),
+            ("normalized", "Здача. Лише колонки профілю, без службових полів. Тут не розмічати."),
+            ("dropped", "Відсіяне префільтром. Випадкові ~50: чи немає «нашого» товару."),
+            ("run_summary", "Лічильник того самого файла, не окремий результат."),
+            ("Далі", "Файл зданий. Ще цикл словника: apply цього xlsx, потім adn run --full"),
+        ]
+    head = ("Цей файл", "Робочий прогін: зведення і черга. Усіх рядків тут немає.")
+    extra = ("normalized", "Немає тут. Повний рядок-у-рядок: adn run --full")
+    tail = ("Далі", "adn apply --workbook цей-файл   потім знову   adn run")
     return [head] + HOWTO[1:-1] + [extra, tail]
 
 
@@ -180,8 +184,7 @@ def _fill_preview(ws, summary, preview):
 
 
 def write_preview_sidecar(output_path: str, summary: dict, preview: dict) -> Path:
-    dest = Path(output_path)
-    path = dest.with_name(dest.stem + "__preview.xlsx")
+    path = ctx.preview_sidecar_path(output_path)
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = "preview"
@@ -194,9 +197,10 @@ def write_preview_sidecar(output_path: str, summary: dict, preview: dict) -> Pat
     return path
 
 
-def write_latest_pointer(output_path: str, summary: dict, preview_path: str | None = None) -> None:
+def write_latest_pointer(output_path: str, summary: dict, preview_path: str | None = None,
+                         *, delivery: bool = False) -> str:
     dest = Path(output_path)
-    pointer = dest.parent / "LATEST.txt"
+    pointer = ctx.latest_pointer_path(dest)
     lines = [
         dest.name,
         str(dest.resolve()),
@@ -207,15 +211,24 @@ def write_latest_pointer(output_path: str, summary: dict, preview_path: str | No
     ]
     if preview_path:
         lines.append(str(Path(preview_path).resolve()))
-    pointer.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    text = "\n".join(lines) + "\n"
+    pointer.write_text(text, encoding="utf-8")
+    if delivery:
+        ctx.final_pointer_path(dest).write_text(text, encoding="utf-8")
+    return text
 
 
-def _clean_dropped(dropped):
-    return [{
+def _dropped_row(d):
+    return {
         "Код": d.get("hs_code"),
         "Причина": d.get("_drop_reason"),
         "Опис": str(d.get("description") or "")[:500],
-    } for d in dropped]
+    }
+
+
+def _iter_dropped(dropped):
+    for d in dropped:
+        yield _dropped_row(d)
 
 
 def write(path, schema, normalized, review, dropped, summary, omit_normalized=False,
@@ -246,7 +259,7 @@ def write(path, schema, normalized, review, dropped, summary, omit_normalized=Fa
             ws = wb.create_sheet("preview")
             _fill_preview(ws, public, preview)
         _sheet_stream(wb, "normalized", face, normalized)
-        _sheet_stream(wb, "dropped", ["Код", "Причина", "Опис"], _clean_dropped(dropped))
+        _sheet_stream(wb, "dropped", DROPPED_COLS, _iter_dropped(dropped))
         ws = wb.create_sheet("run_summary")
         ws.append(["Показник", "Значення"])
         for k, v in public.items():
@@ -266,14 +279,10 @@ def write(path, schema, normalized, review, dropped, summary, omit_normalized=Fa
         ws.column_dimensions["D"].width = 80
     if not omit_normalized:
         _sheet_regular(wb, "normalized", face, normalized)
-        _sheet_regular(wb, "dropped", ["Код", "Причина", "Опис"], _clean_dropped(dropped))
+        _sheet_regular(wb, "dropped", DROPPED_COLS, _iter_dropped(dropped))
     else:
         _sheet_regular(wb, "review_queue", review_cols, review)
-        _sheet_regular(wb, "dropped",
-                       ["_row_uid", "hs_code", "company", "_drop_reason", "description"],
-                       [{"_row_uid": d.get("_row_uid"), "hs_code": d.get("hs_code"),
-                         "company": d.get("company"), "_drop_reason": d.get("_drop_reason"),
-                         "description": str(d.get("description") or "")[:32000]} for d in dropped])
+        _sheet_regular(wb, "dropped", DROPPED_COLS, _iter_dropped(dropped))
     ws = wb.create_sheet("run_summary")
     ws.append(["Показник", "Значення"])
     ws.cell(row=1, column=1).font = HEAD

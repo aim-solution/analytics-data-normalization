@@ -155,22 +155,157 @@ _MASS_AFTER = re.compile(
     r"(\d+(?:[.,]\d+)?)\s*(кг|kg|грамм|грам|гр|gr|г|g)\b", re.I)
 _MASS_BEFORE = re.compile(r"(?:кг|kg)\s*\.\s*(\d+(?:[.,]\d+)?)", re.I)
 _GRAMS = {"г", "g", "гр", "gr", "грам", "грамм"}
+_FROM_DESC_CACHE: dict[int, list] = {}
+
+
+def _compiled_from_description(rules):
+    """Як Prefilter: скомпілювати regex один раз; порожні pattern пропускаємо.
+    Шукаємо в сирому фрагменті, без fold."""
+    cfg = rules.get("from_description") or {}
+    key = id(cfg)
+    hit = _FROM_DESC_CACHE.get(key)
+    if hit is not None:
+        return hit
+    compiled = []
+    for column, options in cfg.items():
+        pats = []
+        for opt in options or []:
+            raw = opt.get("pattern") or ""
+            if not raw:
+                continue
+            pats.append((re.compile(raw, re.I), opt.get("value") or ""))
+        if pats:
+            compiled.append((column, pats))
+    _FROM_DESC_CACHE[key] = compiled
+    return compiled
 
 
 def text_fields(fragment, rules):
     """Перше правило, що збіглося. Порядок у yaml — пріоритет."""
     out = {}
-    for column, options in (rules.get("from_description") or {}).items():
-        for opt in options or []:
-            if re.search(opt.get("pattern") or "", fragment or "", re.I):
-                out[column] = opt.get("value") or ""
+    text = fragment or ""
+    for column, pats in _compiled_from_description(rules):
+        for rx, value in pats:
+            if rx.search(text):
+                out[column] = value
                 break
     return out
 
 
+_SECTION_LEN = re.compile(r"(\d+(?:[.,]\d+)?)\s*м(?!м)", re.I)
+_SECTION_CHAIN = re.compile(
+    r"\d+(?:[.,]\d+)?(?:\s*/\s*\d+(?:[.,]\d+)?)*"
+    r"(?:\s*[xх×]\s*\d+(?:[.,]\d+)?(?:\s*/\s*\d+(?:[.,]\d+)?)*)+",
+    re.I,
+)
+_SECTION_MM = re.compile(r"(\d+(?:[.,]\d+)?)\s*мм", re.I)
+
+
+def _section_num(raw):
+    return float(str(raw).replace(",", "."))
+
+
+def _section_groups(chain):
+    groups = []
+    for part in re.split(r"\s*[xх×]\s*", chain, flags=re.I):
+        nums = [_section_num(x) for x in part.split("/") if x.strip()]
+        if nums:
+            groups.append(nums)
+    return groups
+
+
+def _section_slots(groups, length_first):
+    """Повертає п'ять розмірів у мм: стінка і чотири полиці. Немає полиці — 0."""
+    if any(len(g) > 1 for g in groups):
+        web = groups[0][0]
+        pair = sorted(groups[1], reverse=True)
+        lip = groups[-1][0]
+        return [web, pair[0], pair[-1], lip, lip]
+    nums = [g[0] for g in groups]
+    n = len(nums)
+    if n == 5:
+        inner = sorted((nums[1], nums[3]), reverse=True)
+        outer = sorted((nums[0], nums[4]), reverse=True)
+        return [nums[2], inner[0], inner[1], outer[0], outer[1]]
+    if n == 4 and length_first:
+        ordered = sorted(nums, reverse=True)
+        ordered.append(ordered[-1])
+        return ordered
+    if n == 4:
+        sides = sorted((nums[1], nums[2]), reverse=True)
+        return [nums[0], sides[0], sides[1], nums[3], nums[3]]
+    if n == 3 and length_first and nums[0] != nums[2]:
+        web = max(nums)
+        others = [x for x in nums if x != web]
+        if not others:
+            others = [web]
+        bigger, smaller = max(others), min(others)
+        return [web, bigger, bigger, smaller, smaller]
+    if n == 3 and (nums[0] == nums[2] or nums[1] == max(nums)):
+        sides = sorted((nums[0], nums[2]), reverse=True)
+        return [nums[1], sides[0], sides[1], 0, 0]
+    if n == 3 and nums[0] == max(nums):
+        return [nums[0], nums[1], nums[1], nums[2], nums[2]]
+    return None
+
+
+def section_fields(fragment, rules):
+    """Розміри перерізу з дужок номенклатури. Увімкнено блоком rules.section.
+
+    Товщина в мм перед дужками → метри. Ланцюжок aхbхc у дужках — міліметри.
+    Довжина — число перед «м» у тих самих дужках. Формули аркуша сюди не входять.
+    """
+    cfg = rules.get("section") or {}
+    if not cfg:
+        return {}
+    text = fragment or ""
+    shape = ""
+    for opt in cfg.get("shapes") or []:
+        if re.search(opt.get("pattern") or "", text, re.I):
+            shape = opt.get("value") or ""
+            break
+    if not shape:
+        return {}
+    paren = re.search(r"\(([^)]*)\)", text)
+    body = paren.group(1) if paren else ""
+    length_m = None
+    length_at = None
+    len_m = _SECTION_LEN.search(body)
+    if len_m:
+        length_m = _section_num(len_m.group(1))
+        length_at = len_m.start()
+    chain_m = _SECTION_CHAIN.search(body)
+    length_first = (
+        length_at is not None and chain_m is not None and length_at < chain_m.start()
+    )
+    slots = _section_slots(_section_groups(chain_m.group(0)), length_first) if chain_m else None
+    thick_m = None
+    head = text[: paren.start()] if paren else text
+    mm = _SECTION_MM.search(head)
+    if mm:
+        thick_m = round(_section_num(mm.group(1)) / 1000, 6)
+    out = {}
+    type_col = cfg.get("type_column")
+    if type_col:
+        out[type_col] = cfg.get("type_value") or ""
+    shape_col = cfg.get("shape_column")
+    if shape_col:
+        out[shape_col] = shape
+    if length_m is not None and cfg.get("length_column"):
+        out[cfg["length_column"]] = round(length_m, 4)
+    if thick_m is not None and cfg.get("thickness_column"):
+        out[cfg["thickness_column"]] = thick_m
+    dim_cols = cfg.get("dims") or []
+    if slots:
+        for col, mm_val in zip(dim_cols, slots):
+            out[col] = round(mm_val / 1000, 6)
+    return out
+
+
 def pack_weight_kg(fragment, rules):
-    """Остання маса в описі. Грами переводяться в кілограми."""
-    if "pack_weight" not in rules:
+    """Остання маса в описі. Грами → кг. Увімкнено, коли delivery.pack_weight заданий."""
+    weight_cfg = ((rules.get("delivery") or {}).get("pack_weight") or {})
+    if not weight_cfg:
         return None
     text = fragment or ""
     found = []

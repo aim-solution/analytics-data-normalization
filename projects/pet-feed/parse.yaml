@@ -1,0 +1,3 @@
+# Один рядок накладної = одна позиція. Хвіст GTIN/IDBY не частина назви.
+mode: single
+footer_cut: ";\\s*GTIN|;\\s*IDBY"

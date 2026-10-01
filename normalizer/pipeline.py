@@ -10,7 +10,8 @@ from .config import Project
 from .dedupe import PatternCache
 from .extract_llm import get as get_llm
 from .extract_rules import (SubbrandMatcher, brand_of_declaration, contextual_match,
-                            density, dimensions)
+                            density, dimensions, pack_weight_kg, section_fields,
+                            text_fields)
 from .learn import LearningLoop, LlmCancelled
 from .output import (build_preview, collapse_review, write, write_latest_pointer,
                      write_preview_sidecar)
@@ -127,30 +128,20 @@ def _write_new_entities(project_path, entities):
             w.writerow([k, v["positions"], v["sample"], ""])
 
 
-def _num(value):
-    if value in (None, ""):
-        return None
-    try:
-        return float(str(value).replace(",", ".").replace(" ", ""))
-    except ValueError:
-        return None
-
-
 def _apply_delivery(row, rec, fragment, rules):
     """Колонки здачі з номенклатури. Жовті клітинки джерела не читаються."""
-    from .extract_rules import pack_weight_kg, text_fields
-
     delivery = rules.get("delivery") or {}
-    if not delivery and not rules.get("from_description") and not rules.get("pack_weight"):
+    if not delivery and not rules.get("from_description") and not rules.get("section"):
         return
     row.update(text_fields(fragment, rules))
-    if row.get("Type of feed") and not row.get("Form type"):
-        row["Form type"] = row["Type of feed"]
+    row.update(section_fields(fragment, rules))
     for out_name, src_key in (delivery.get("copy") or {}).items():
         if src_key == "description":
             row[out_name] = str(rec.get("description") or "")
         elif src_key in row and row.get(src_key) not in (None, ""):
-            row[out_name] = row.get(src_key)
+            # не затираємо вже заповнене (напр. Form type зі словника)
+            if row.get(out_name) in (None, ""):
+                row[out_name] = row.get(src_key)
         else:
             row[out_name] = rec.get(src_key)
     weight_cfg = delivery.get("pack_weight") or {}
@@ -158,7 +149,12 @@ def _apply_delivery(row, rec, fragment, rules):
     piece_col = weight_cfg.get("column")
     if piece_col and piece is not None:
         row[piece_col] = piece
-    qty = _num(rec.get(weight_cfg.get("quantity_field") or ""))
+    raw_qty = rec.get(weight_cfg.get("quantity_field") or "")
+    try:
+        qty = (None if raw_qty in (None, "")
+               else float(str(raw_qty).replace(",", ".").replace(" ", "")))
+    except ValueError:
+        qty = None
     if weight_cfg.get("quantity_column") and qty is not None:
         row[weight_cfg["quantity_column"]] = qty
     if piece is None or qty is None:
@@ -368,7 +364,11 @@ def run(project_path, input_path, output_path, llm_provider="none", use_cache=Tr
     report.phase("Запис xlsx")
     write(output_path, p.schema, normalized, review, dropped, summary,
           omit_normalized=omit_normalized, preview=preview)
-    sidecar = write_preview_sidecar(output_path, summary, preview)
-    summary["Файл перегляду"] = sidecar.name
-    write_latest_pointer(output_path, summary, preview_path=str(sidecar))
+    # Здача (--full) самодостатня: preview усередині книги. Sidecar — лише робочий прогін.
+    if omit_normalized:
+        sidecar = write_preview_sidecar(output_path, summary, preview)
+        summary["Файл перегляду"] = sidecar.name
+        write_latest_pointer(output_path, summary, preview_path=str(sidecar))
+    else:
+        write_latest_pointer(output_path, summary, delivery=True)
     return summary

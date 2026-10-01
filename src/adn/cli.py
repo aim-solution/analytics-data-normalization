@@ -293,9 +293,6 @@ def run(
     else:
         _traffic(summary)
         console.print(f"\nЗаписано: {out}")
-        preview = Path(out).with_name(Path(out).stem + "__preview.xlsx")
-        if preview.is_file():
-            console.print(f"Перегляд (відкривай цей файл): {preview}")
         latest = Path(out).parent / "LATEST.txt"
         if latest.is_file():
             console.print(f"Вказівник: {latest}")
@@ -306,8 +303,12 @@ def run(
             if summary.get("Аркуш normalized"):
                 console.print(summary["Аркуш normalized"])
             if full:
-                console.print("Здача: аркуш normalized у цьому файлі. Спочатку відкрий *__preview.xlsx.")
+                console.print("Здача: аркуш normalized у цьому файлі. Спочатку відкрий аркуш preview.")
+                console.print(f"      відкрити:  adn open --project {proj}")
             else:
+                preview = ctx.preview_sidecar_path(out)
+                if preview.is_file():
+                    console.print(f"Перегляд (легкий файл): {preview}")
                 console.print("Далі: аркуш як_працювати → preview → за потреби review_queue")
                 console.print(f"      потім  adn apply --workbook {out}")
                 console.print("      здача:  adn run --full")
@@ -449,6 +450,40 @@ def llm_check(provider: str = typer.Option("vertex", "--provider")):
     console.print("Результат :", "OK" if not err else f"ПОМИЛКА\n{err}")
     if err:
         raise SystemExit(1)
+
+
+@app.command("open")
+def open_cmd(
+    project: Optional[str] = typer.Option(None, "--project"),
+    path: Optional[Path] = typer.Option(None, "--path", help="явний xlsx"),
+    final: bool = typer.Option(
+        False, "--final",
+        help="остання здача adn run --full (FINAL.txt), не робочий прогін",
+    ),
+):
+    """Відкрити останній xlsx прогону в програмі ОС за замовчуванням."""
+    import platform
+    import subprocess
+
+    if path is not None:
+        dest = Path(path)
+        if not dest.is_file():
+            raise SystemExit(f"Немає файла: {dest}")
+    else:
+        proj = ctx.resolve_project(project)
+        dest = ctx.latest_run_xlsx(proj, final=final)
+        if dest is None:
+            folder = ctx.output_dir(proj, create=False)
+            kind = "здачі (--full)" if final else "xlsx прогону"
+            raise SystemExit(f"Немає {kind} в {folder}")
+    system = platform.system()
+    if system == "Darwin":
+        subprocess.run(["open", str(dest)], check=False)
+    elif system == "Windows":
+        os.startfile(str(dest))  # type: ignore[attr-defined]
+    else:
+        subprocess.run(["xdg-open", str(dest)], check=False)
+    console.print(str(dest.resolve()))
 
 
 @app.command("eval")
