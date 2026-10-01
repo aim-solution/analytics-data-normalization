@@ -19,7 +19,7 @@ __pycache__/
 .idea/
 ~$*.xlsx
 
-./data/input/*
-./data/output/*
+data/input/*
+data/output/*
 
 AIM_Data_TIM_2024_01-12.xlsx
