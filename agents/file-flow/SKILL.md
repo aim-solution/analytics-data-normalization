@@ -42,6 +42,20 @@ Technical `_` columns stay off the delivery (`normalized`) sheet.
    the same file; no need to open a sibling `__preview.xlsx`. Open via `adn open`
    or the path in `data/output/<id>/LATEST.txt`.
 
+## Effort log
+
+Development measurement only. Not an analyst command and not part of `adn` daily use.
+
+On a file-processing task, mark human actions (what a person did, not the shell command) from the first look at the file until delivery:
+
+```bash
+python tools/effort.py mark --project projects/<id> --human "Дивлюсь шапку і шукаю поле опису"
+python tools/effort.py mark --project projects/<id> --human "Здача готова" --done
+python tools/effort.py report --project projects/<id> --rows N --uniques N --decisions N
+```
+
+Add `--measures` when dimensions are parsed from the text. The report shows agent wall time and a rough human estimate (with the tool vs Excel). The Excel side is an assumption, error about ×2, not a timed analyst.
+
 ## How to extend
 
 Add or adjust a rule in the project profile (`rules.yaml` / `schema.yaml` /

@@ -21,3 +21,5 @@ Narrate each phase in three short lines (see Step log in that skill):
 - Запис — where it is written
 
 No row dumps. Example: «Бачимо одну колонку номенклатури. Аналітик: вид і масу беремо з тексту. Технічно: rules.yaml from_description. Запис: профіль, не рушій.»
+
+While processing a file, mark human steps with `python tools/effort.py mark` (see Effort log in the skill). Do not put this in the adn CLI.
