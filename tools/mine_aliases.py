@@ -13,9 +13,10 @@ import argparse, collections, csv, os, re, sys
 import openpyxl
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from adn.ctx import rel
 from normalizer import ingest, segment
 from normalizer.config import Project
-from normalizer.env import load_env, get
+from normalizer.env import load_env
 from normalizer.extract_rules import SubbrandMatcher, dimensions
 from normalizer.prefilter import Prefilter
 from normalizer.textnorm import fold
@@ -81,8 +82,7 @@ def gold_index(path, sheet, month):
 def main(argv=None):
     ap = argparse.ArgumentParser()
     load_env()
-    ap.add_argument("--project", default=get("NORMALIZER_PROJECT") or get("ADN_PROJECT"),
-                    required=not (get("NORMALIZER_PROJECT") or get("ADN_PROJECT")))
+    ap.add_argument("--project", required=True, help="папка профілю")
     ap.add_argument("--input", required=True)
     ap.add_argument("--gold", required=True)
     ap.add_argument("--gold-sheet", required=True)
@@ -144,7 +144,7 @@ def main(argv=None):
     with open(out, "w", newline="", encoding="utf-8") as fh:
         w = csv.writer(fh); w.writerow(["alias", "subbrand", "n_occurrences"])
         w.writerows(proposals)
-    print(f"Пропозицій аліасів: {len(proposals)} -> {out}")
+    print(f"Пропозицій аліасів: {len(proposals)} -> {rel(out)}")
     for c, sb, n in proposals[:15]:
         print(f"  {n:4d}  {c!r:40s} -> {sb}")
 

@@ -5,7 +5,7 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-from normalizer.env import get, get_bool, load_env
+from normalizer.env import get_bool, load_env
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -13,11 +13,59 @@ ROOT = Path(__file__).resolve().parents[2]
 def boot():
     if str(ROOT) not in sys.path:
         sys.path.insert(0, str(ROOT))
+    utf8_streams()
     load_env(str(ROOT / ".env"))
 
 
-def default_project() -> str | None:
-    return get("ADN_PROJECT") or get("NORMALIZER_PROJECT")
+def utf8_streams() -> None:
+    """Windows без справжньої консолі (пайп, IDE) пише в cp1252 і падає на кирилиці."""
+    for stream in (sys.stdout, sys.stderr):
+        enc = (getattr(stream, "encoding", "") or "").lower().replace("-", "")
+        if enc == "utf8" or not hasattr(stream, "reconfigure"):
+            continue
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (ValueError, OSError):
+            pass
+
+
+def rel(path: str | Path) -> str:
+    """Шлях для людини: від кореня репозиторію, поза ним — від ~, інакше як є."""
+    p = Path(path).resolve()
+    for base, prefix in ((ROOT, ""), (Path.home(), "~/")):
+        try:
+            return prefix + p.relative_to(base).as_posix()
+        except ValueError:
+            continue
+    return str(p)
+
+
+def shell_arg(path: str | Path) -> str:
+    """rel() у лапках, якщо в шляху є пробіл чи дужки — щоб команду можна було скопіювати."""
+    s = rel(path)
+    return f'"{s}"' if any(c in s for c in " ()&;") else s
+
+
+def project_title(path: str | Path) -> str:
+    import yaml
+    path = Path(path)
+    try:
+        meta = yaml.safe_load((path / "project.yaml").read_text(encoding="utf-8")) or {}
+    except (OSError, yaml.YAMLError):
+        return path.name
+    return str(meta.get("title") or path.name)
+
+
+def list_projects() -> list[tuple[str, str]]:
+    """(projects/<id>, назва) для кожного профілю, крім службових _template тощо."""
+    root = ROOT / "projects"
+    if not root.is_dir():
+        return []
+    return [
+        (f"projects/{p.name}", project_title(p))
+        for p in sorted(root.iterdir())
+        if p.is_dir() and not p.name.startswith((".", "_"))
+    ]
 
 
 def use_cache() -> bool:
@@ -25,14 +73,13 @@ def use_cache() -> bool:
 
 
 def resolve_project(explicit: str | None) -> str:
-    path = explicit or default_project()
-    if not path:
-        raise SystemExit("Не задано --project і немає ADN_PROJECT / NORMALIZER_PROJECT")
-    p = Path(path)
+    if not explicit:
+        raise SystemExit("потрібен --project")
+    p = Path(explicit)
     if not p.is_absolute():
         p = (ROOT / p).resolve()
     if not p.is_dir():
-        raise SystemExit(f"Немає профілю: {p}")
+        raise SystemExit(f"Немає профілю: {rel(p)}")
     return str(p)
 
 
@@ -170,9 +217,9 @@ def pick_output(explicit: Path | None, project_path: str, input_path: str, *,
         if dest.exists() and not yes:
             suggested = default_output(project_path, input_path, kind=kind, create=False)
             raise SystemExit(
-                f"Файл уже є: {dest}\n"
+                f"Файл уже є: {rel(dest)}\n"
                 f"Не перезаписую старий прогін (дата файла — попередній запуск).\n"
-                f"Новий шлях: {suggested}\n"
+                f"Новий шлях: {rel(suggested)}\n"
                 f"Або повторіть з --yes, щоб перезаписати."
             )
         dest.parent.mkdir(parents=True, exist_ok=True)

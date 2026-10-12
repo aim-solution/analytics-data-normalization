@@ -23,13 +23,13 @@ WRITE_ONLY_AFTER = 3_000
 DROPPED_COLS = ["Код", "Причина", "Опис"]
 HOWTO = [
     ("Цей файл", ""),  # підставляє _howto_rows
-    ("preview", "Світлофор, топ лінійок, топ невпізнаних, зразки. Аркуш у цьому файлі — відкривай його першим."),
+    ("preview", "Підсумок, топ Subbrand, топ невпізнаних, зразки. Аркуш у цьому файлі — відкривай його першим."),
     ("review_queue", "Формулювання, де система не впевнена. Одна дія на рядок."),
     ("_ok", "Усе вірно — це формулювання більше не питають."),
-    ("_fix_subbrand", "Не та лінійка. Виправляє лише цей текст."),
+    ("_fix_subbrand", "Не той Subbrand. Виправляє лише цей текст."),
     ("_fix_subbrand + _fix_alias", "Є коротка ознака в тексті. Виправляє всі рядки з нею."),
     ("_suggest_alias", "Чернетка з тексту. Не пишеться в словник, поки не скопіюєш у _fix_alias."),
-    ("dropped", "Відсіяне префільтром. Випадкові ~50: чи немає «нашого» товару."),
+    ("dropped", "Відсіяне префільтром. Випадкові ~50: чи немає потрібного товару."),
     ("run_summary", "Лічильник того самого файла, не окремий результат. Рядок «Простими словами»."),
     ("Далі", ""),
 ]
@@ -101,17 +101,17 @@ def _howto_rows(omit_normalized):
     if not omit_normalized:
         return [
             ("Цей файл",
-             "Здача. Аркуш normalized — один рядок = позиція. "
+             "Фінальний файл. Аркуш normalized — один рядок = позиція. "
              "Спочатку відкрий аркуш preview у цьому файлі."),
             ("preview", HOWTO[1][1]),
-            ("normalized", "Здача. Лише колонки профілю, без службових полів. Тут не розмічати."),
-            ("dropped", "Відсіяне префільтром. Випадкові ~50: чи немає «нашого» товару."),
+            ("normalized", "Результат. Лише колонки профілю, без службових полів. Тут не розмічати."),
+            ("dropped", "Відсіяне префільтром. Випадкові ~50: чи немає потрібного товару."),
             ("run_summary", "Лічильник того самого файла, не окремий результат."),
-            ("Далі", "Файл зданий. Ще цикл словника: apply цього xlsx, потім adn run --full"),
+            ("Далі", "Ще цикл словника: adn apply --project … цей xlsx, потім adn run --project … --full"),
         ]
-    head = ("Цей файл", "Робочий прогін: зведення і черга. Усіх рядків тут немає.")
-    extra = ("normalized", "Немає тут. Повний рядок-у-рядок: adn run --full")
-    tail = ("Далі", "adn apply --workbook цей-файл   потім знову   adn run")
+    head = ("Цей файл", "Робочий файл: зведення і черга. Усіх рядків тут немає.")
+    extra = ("normalized", "Немає тут. Повний рядок-у-рядок: adn run --project … --full")
+    tail = ("Далі", "adn apply --project … --workbook цей-файл   потім знову   adn run --project …")
     return [head] + HOWTO[1:-1] + [extra, tail]
 
 
@@ -140,7 +140,7 @@ def _sheet_stream(wb, title, columns, rows):
 
 
 def build_preview(normalized: list, review: list, limit: int = 30) -> dict:
-    """Те, що можна відкрити й прочитати: топ лінійок, хвіст, зразки."""
+    """Те, що можна відкрити й прочитати: топ Subbrand, хвіст, зразки."""
     sb = Counter()
     samples = []
     for r in normalized:
@@ -167,7 +167,7 @@ def _fill_preview(ws, summary, preview):
             continue
         ws.append([k, v, "", ""])
     ws.append([])
-    ws.append(["Лінійка (топ)", "Рядків", "", ""])
+    ws.append(["Subbrand (топ)", "Рядків", "", ""])
     for name, n in preview.get("top_subbrands") or []:
         ws.append([name, n, "", ""])
     ws.append([])
@@ -204,10 +204,10 @@ def write_latest_pointer(output_path: str, summary: dict, preview_path: str | No
     lines = [
         dest.name,
         str(dest.resolve()),
-        f"трек А: {summary.get('Закрито треком А (словник+правила)', '')}",
+        f"словник і правила: {summary.get('Закрито словником і правилами', '')}",
         f"черга (позиції): {summary.get('У черзі на перегляд', '')}",
         f"черга (формулювання): {summary.get('Унікальних формулювань у черзі', '')}",
-        f"лінійок: {summary.get('Унікальних лінійок', '')}",
+        f"Subbrand: {summary.get('Унікальних Subbrand', '')}",
     ]
     if preview_path:
         lines.append(str(Path(preview_path).resolve()))

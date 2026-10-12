@@ -154,7 +154,8 @@ def main(argv=None):
             ws.cell(row=r, column=4).number_format = "0.0%"
         os.makedirs(os.path.dirname(a.export_clusters) or ".", exist_ok=True)
         wb.save(a.export_clusters)
-        print(f"\nЧергу на розмітку записано: {a.export_clusters} "
+        from adn.ctx import rel
+        print(f"\nЧергу на розмітку записано: {rel(a.export_clusters)} "
               f"({len(rep)} представників, {run/total:.1%} обсягу)")
     return 0
 

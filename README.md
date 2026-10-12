@@ -19,9 +19,10 @@
 cp .env.example .env     # і заповнити під себе
 ```
 
+Профіль ринку задається прапорцем `--project` на кожній команді, яка читає або пише профіль. `.env` його не підставляє.
+
 | Змінна | Типове значення | Навіщо |
 |---|---|---|
-| `ADN_PROJECT` | `projects/thermal-insulation-ua` | профіль за замовчуванням (`NORMALIZER_PROJECT` ще читається) |
 | `ADN_USE_CACHE` | `true` | кеш рішень за патернами; **вимикати після зміни словників** |
 | `LLM_PROVIDER` | `none` | `none` або `vertex` — трек Б |
 | `GOOGLE_CLOUD_PROJECT` | — | проєкт GCP з увімкненим Vertex AI API (обов'язково для `vertex`) |
@@ -52,19 +53,55 @@ Default Credentials середовища: `gcloud auth application-default login
 
 `.env` у git не потрапляє — див. `.gitignore`. У репозиторії живе тільки `.env.example`.
 
-## Швидкий старт
+## Встановлення
+
+Потрібен Python 3.11 або новіший. Один раз у корені репозиторію. Після активації в цьому терміналі є команда `adn`. Кожне нове вікно терміналу активують знову.
+
+### macOS
 
 ```bash
+python3 -m venv .venv
+source .venv/bin/activate
 pip install -e ".[dev]"
+```
 
+### Windows
+
+Середовище створює лаунчер `py -3`. У Git Bash команда `python3` часто вказує на ярлик Microsoft Store і завершується повідомленням `Python was not found`. Скрипт активації лежить у `.venv/Scripts`.
+
+Git Bash:
+
+```bash
+py -3 -m venv .venv
+source .venv/Scripts/activate
+pip install -e ".[dev]"
+```
+
+PowerShell:
+
+```powershell
+py -3 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -e ".[dev]"
+```
+
+Якщо `py` немає в `PATH`, а `python --version` показує 3.11 або новіше, замініть `py -3` на `python`.
+
+## Швидкий старт
+
+Найпростіше — `adn` без підкоманди. Відкриється меню: оберіть профіль, і він лишиться вибраним для прогону, `apply`, розвідки й перевірки, доки не зміните його в меню або не вийдете. Ті самі кроки прапорцями:
+
+```bash
 # 1. Побудувати словники з історичних нормалізованих даних
 adn dict build \
+    --project projects/thermal-insulation-ua \
     --gold data/input/AIM_Data_TIM_2024_01-12.xlsx \
     --sheet AIM_market_monitoring_2024
 
 # 2. Прогнати місяць (завжди офлайн, без LLM)
 # пише новий файл: data/output/<проєкт>/<вхід>__run_<дата-час>.xlsx
-adn run --input data/input/AIM_2025-01-12_01_ТІМ.xlsx --yes
+adn run --project projects/thermal-insulation-ua \
+    --input data/input/AIM_2025-01-12_01_ТІМ.xlsx --yes
 
 # 3. Виміряти якість проти еталону аналітиків
 # --pred — шлях, який надрукував adn run
@@ -73,7 +110,7 @@ adn eval \
     --pred data/output/thermal-insulation-ua/AIM_2025-01-12_01_ТІМ__run_2026-09-24_1000.xlsx --month 12
 ```
 
-Навчання треком Б — окремо: `adn learn --input … --provider vertex`.
+Пропозиції аліасів від LLM — окремо: `adn learn --project projects/<id> --input … --provider vertex`.
 `adn run` мережу не викликає. Старі `run.py` / `tools/*.py` лишаються обгортками.
 
 ## Результат на грудні 2024

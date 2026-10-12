@@ -34,7 +34,7 @@ Technical `_` columns stay off the delivery (`normalized`) sheet.
 1. **Profile** — `projects/<id>/` (`project.yaml`, `source.yaml`, `schema.yaml`,
    `filters.yaml`, `rules.yaml`, dict). New market: `adn project init`, then fill yaml.
 2. **Filters** — keep / drop rows (`filters.yaml`). Spot-check `dropped` after a run.
-3. **Profile / label / apply** — `adn profile` → labeling workbook → `adn apply`
+3. **Explore / label / apply** — `adn explore` → labeling workbook → `adn apply`
    (or review_queue → `adn apply`). Rebuild / refresh dict as needed.
 4. **Working run** — `adn run` (offline). Inspect terminal traffic light + sheets
    `preview` / `review_queue`. Iterate apply → run until queue is acceptable.

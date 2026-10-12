@@ -8,7 +8,9 @@
 
 ## Встановлення
 
-Один раз, Python 3.11+:
+Один раз, Python 3.11+. Повні кроки — у [README](../README.md). Далі в цьому терміналі є `adn`.
+
+macOS:
 
 ```bash
 python3 -m venv .venv
@@ -16,7 +18,21 @@ source .venv/bin/activate
 pip install -e ".[dev]"
 ```
 
-Далі в цьому терміналі є `adn`.
+Windows, Git Bash (`python3` тут часто ярлик Microsoft Store; активація в `.venv/Scripts`):
+
+```bash
+py -3 -m venv .venv
+source .venv/Scripts/activate
+pip install -e ".[dev]"
+```
+
+Windows, PowerShell:
+
+```powershell
+py -3 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -e ".[dev]"
+```
 
 ## Команди
 
@@ -27,8 +43,8 @@ pip install -e ".[dev]"
 | `adn project init --id … --title … --input …` | новий ринок | питає аркуш і колонки, пише `projects/<id>/` |
 | `adn doctor --project …` | після правок yaml | версія, Python, чи профіль читається |
 | `adn project check --project … --input …` | перед прогоном | аркуш, колонка опису, два приклади з файла |
-| `adn profile --project … --input …` | розвідка | скільки патернів після фільтра, нічого не пише |
-| `adn profile … --export-clusters <xlsx> --clusters N` | перша розмітка | те саме плюс книга `labeling_queue` |
+| `adn explore --project … --input …` | аналіз файла | скільки патернів після фільтра, нічого не пише |
+| `adn explore … --export-clusters <xlsx> --clusters N` | перша розмітка | те саме плюс книга `labeling_queue` |
 | `adn apply --workbook … --dry-run` | перед записом словника | рахує назви й аліаси, csv не чіпає |
 | `adn apply --workbook …` | після Excel | дописує `dict/taxonomy_manual.csv` і `dict/aliases_manual.csv` |
 | `adn run --project … --input …` | черга | робочий xlsx без аркуша здачі |
@@ -39,7 +55,9 @@ pip install -e ".[dev]"
 
 ## Кейси прапорців
 
-`--project` обирає папку на цю команду. `adn doctor` на сесії показав у оточенні інший профіль, `projects/triplex-feed-ua`, і водночас перевірив саме session, бо прапорець був заданий.
+`--project` обирає папку на цю команду. Іншого профілю за замовчуванням немає. Без прапорця `adn doctor` перевіряє лише оточення, а `run`, `apply`, `learn` і `project check` у терміналі пропонують список профілів; з `--yes` зупиняються і друкують цей список.
+
+`adn` без підкоманди — сесія: профіль обирається раз, далі всі пункти меню працюють з ним. «Змінити профіль» перемикає, «Вихід» закриває. Помилка команди повертає в меню.
 
 `--yes` знімає питання термінала. На `run` це «записати в цей файл?». На `learn` відправку в модель не замінює: Enter або Space надсилає, Esc скасовує. На `project init` пропускає зіставлення колонок, тому на першому створенні його не ставлять.
 
@@ -75,7 +93,7 @@ Check відповів `OK`, аркуш `20244069_ПЗ_1`, опис «Номен
 ## 3. Розвідка
 
 ```bash
-adn profile --project projects/triplex-feed-session \
+adn explore --project projects/triplex-feed-session \
   --input "data/input/Триплекс_1.xlsx" \
   --export-clusters "data/output/triplex-feed-session/labeling.xlsx" \
   --clusters 40

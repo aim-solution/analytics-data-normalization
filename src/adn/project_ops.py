@@ -25,7 +25,7 @@ def init_project(project_id: str, title: str, *,
                  keywords: list[str] | None = None) -> Path:
     dest = ROOT / "projects" / project_id
     if dest.exists():
-        raise SystemExit(f"Профіль уже є: {dest}")
+        raise SystemExit(f"Профіль уже є: projects/{project_id}")
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", project_id):
         raise SystemExit("id профілю: лише [a-z0-9-], починається з літери/цифри")
     shutil.copytree(TEMPLATE, dest)

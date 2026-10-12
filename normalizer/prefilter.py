@@ -41,7 +41,7 @@ class Prefilter:
                 r["_drop_reason"] = f"підказка {miss} не «{self.require_hint[miss]}»"
                 dropped.append(r); continue
             if self.req and not any(p.search(text) for p in self.req):
-                r["_drop_reason"] = "немає ключових слів матеріалу"
+                r["_drop_reason"] = "немає жодного ключового слова з filters.yaml (require_any)"
                 dropped.append(r); continue
             hit = next((p.pattern for p in self.exc if p.search(text)), None)
             if hit:

@@ -118,7 +118,7 @@ def test_import_labels_skips_alias_that_hits_two_lines(tmp_path, capsys):
     wb.save(xlsx)
     import_labels(str(proj), str(xlsx), dry_run=True)
     out = capsys.readouterr().out
-    assert "кілька лінійок" in out
+    assert "кількох Subbrand" in out
 
 
 def test_import_labels_skips_alias_that_breaks_fold(tmp_path, capsys):

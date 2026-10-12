@@ -6,8 +6,7 @@
 Без ``--output`` пише новий файл у ``data/output/<проєкт>/<вхід>__run_<дата-час>.xlsx``.
 Старий шлях на кшталт ``normalized_2024-12.xlsx`` не перезаписує без ``--yes``.
 
-Значення за замовчуванням беруться з .env (див. .env.example).
-Прапорець командного рядка завжди перекриває .env.
+Профіль задається лише прапорцем --project. Решта типових значень — з .env.
 """
 import argparse, os, sys
 from pathlib import Path
@@ -19,8 +18,7 @@ from normalizer.pipeline import run
 def main():
     load_env()
     ap = argparse.ArgumentParser()
-    ap.add_argument("--project", default=get("NORMALIZER_PROJECT"),
-                    help="профіль проєкту (типово з NORMALIZER_PROJECT)")
+    ap.add_argument("--project", required=True, help="папка профілю")
     ap.add_argument("--input", nargs="+",
                     help="xlsx (можна маскою; тимчасові файли Excel ~$... ігноруються)")
     ap.add_argument("--output")
@@ -53,8 +51,6 @@ def main():
         print("\nРезультат :", "OK" if not err else f"ПОМИЛКА\n{err}")
         return 0 if not err else 1
 
-    if not a.project:
-        ap.error("не задано --project і немає NORMALIZER_PROJECT у .env")
     if not a.input:
         ap.error("потрібен --input")
     # Excel тримає відкритий файл заблокованим двійником ~$<ім'я>.xlsx — маска його ловить

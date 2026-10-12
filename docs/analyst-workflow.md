@@ -16,13 +16,27 @@
 
 ## Перед командами
 
-У корені репозиторію:
+У корені репозиторію активуйте середовище (встановлення — у [README](../README.md)).
+
+macOS:
 
 ```bash
 source .venv/bin/activate
 ```
 
-Далі скрізь `--project projects/triplex-feed-session`. Без цього візьметься профіль із `.env`.
+Windows, Git Bash:
+
+```bash
+source .venv/Scripts/activate
+```
+
+Windows, PowerShell:
+
+```powershell
+.\.venv\Scripts\Activate.ps1
+```
+
+Далі скрізь `--project projects/triplex-feed-session`. Без прапорця команда, яка читає або пише профіль, зупиняється.
 
 Оригінал у `data/input/` не сортувати і не чистити. Рядки — аркуш `20244069_ПЗ_1`. `Лист1` — зведення тонн, його відкривають у кінці для звірки підсумку. Колонки Type, Appointment, Type of feed, ТМ у профіль не підключати: це вже відповідь.
 
@@ -91,7 +105,7 @@ Csv у `projects/.../dict/` аналітик не відкриває і не з�
 ### Перша розмітка
 
 ```bash
-adn profile --project projects/triplex-feed-session \
+adn explore --project projects/triplex-feed-session \
   --input "data/input/Триплекс_1.xlsx" \
   --export-clusters "data/output/triplex-feed-session/labeling.xlsx" \
   --clusters 100

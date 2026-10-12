@@ -19,7 +19,7 @@
 
 - [ ] `adn project init` створює профіль не копією кодів теплоізоляції
 - [ ] `adn project check` ловить відсутню колонку
-- [ ] `adn profile --export-clusters` дає чергу представників
+- [ ] `adn explore --export-clusters` дає чергу представників
 - [ ] `adn dict import-labels` створює/доповнює таксономію
 - [ ] Новий суббренд через `taxonomy_manual.csv` підхоплюється без перегенерації історії
 

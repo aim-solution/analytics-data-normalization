@@ -328,8 +328,8 @@ def run(project_path, input_path, output_path, llm_provider="none", use_cache=Tr
         "Пройшли префільтр": len(kept),
         "Відсіяно префільтром": len(dropped),
         "Позицій на виході (рядок = позиція)": n_out,
-        "Закрито треком А (словник+правила)": track_a,
-        "Закрито треком Б (LLM)": stats["track_b"],
+        "Закрито словником і правилами": track_a,
+        "Закрито LLM": stats["track_b"],
         "Не розпізнано": stats["residual"] - stats["track_b"],
         "У черзі на перегляд": len(review_positions),
         "Унікальних формулювань у черзі": len(review),
@@ -345,11 +345,11 @@ def run(project_path, input_path, output_path, llm_provider="none", use_cache=Tr
             summary["Викликів LLM на 100 нерозпізнаних позицій"] = round(
                 loop.llm_calls / stats["residual"] * 100, 1)
     if llm_error:
-        summary["УВАГА: трек Б не відпрацював"] = llm_error[:200]
+        summary["УВАГА: LLM не відпрацював"] = llm_error[:200]
     summary["Час виконання, с"] = round(time.time() - t0, 1)
 
     preview = build_preview(normalized, review)
-    summary["Унікальних лінійок"] = preview["n_subbrands"]
+    summary["Унікальних Subbrand"] = preview["n_subbrands"]
     summary["_top_subbrands"] = preview["top_subbrands"][:12]
     summary["_top_unmatched"] = [
         (r.get("_occurrences"), (r.get("_item_text") or "")[:120])
@@ -358,14 +358,14 @@ def run(project_path, input_path, output_path, llm_provider="none", use_cache=Tr
     omit_normalized = (not write_normalized) or (first_run and track_a == 0)
     if first_run and track_a == 0:
         summary["Аркуш normalized"] = "пропущено: порожній словник — спочатку labeling_queue"
-        summary["Де всі рядки з лінійкою"] = "ще немає — спочатку розмітка labeling_queue"
+        summary["Де всі впізнані рядки"] = "ще немає — спочатку розмітка labeling_queue"
     elif omit_normalized:
-        summary["Аркуш normalized"] = "робочий файл — для здачі adn run --full"
-        summary["Де всі рядки з лінійкою"] = (
-            "немає в цьому файлі. Повний рядок-у-рядок: adn run --full (~70 МБ)"
+        summary["Аркуш normalized"] = "робочий файл — фінальний: adn run --full"
+        summary["Де всі впізнані рядки"] = (
+            "немає в цьому файлі. Повний рядок-у-рядок: adn run --full"
         )
     else:
-        summary["Де всі рядки з лінійкою"] = "аркуш normalized у цьому файлі (один рядок = позиція)"
+        summary["Де всі впізнані рядки"] = "аркуш normalized у цьому файлі (один рядок = позиція)"
     report.phase("Запис xlsx")
     write(output_path, p.schema, normalized, review, dropped, summary,
           omit_normalized=omit_normalized, preview=preview,

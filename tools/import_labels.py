@@ -7,6 +7,7 @@ import argparse, csv, os, sys
 import openpyxl
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from adn.ctx import rel
 from normalizer.alias_draft import GENERIC, suggest_alias  # noqa: F401
 from normalizer.config import Project
 from normalizer.textnorm import fold
@@ -83,7 +84,7 @@ def import_labels(project_path, labeled_path, sheet="labeling_queue", dry_run=Fa
         hits = sum(occ for ff, occ in folded_frags if key in ff)
         hit_lines = {sb2 for ff, sb2 in labeled_frags if key in ff}
         if len(hit_lines) > 1:
-            skipped.append((alias, "аліас б'є кілька лінійок у черзі"))
+            skipped.append((alias, "аліас веде до кількох Subbrand у черзі"))
             continue
         seen_alias.add(key)
         alias_rows.append([alias, sb, "labeling_queue", frag[:200], hits])
@@ -116,7 +117,7 @@ def import_labels(project_path, labeled_path, sheet="labeling_queue", dry_run=Fa
     n_al = _append(os.path.join(d, "aliases_manual.csv"),
                    ["alias", "subbrand", "approved_by", "note"],
                    [row[:4] for row in alias_rows])
-    print(f"Дописано {n_tax} суббрендів і {n_al} аліасів у {d}")
+    print(f"Дописано {n_tax} суббрендів і {n_al} аліасів у {rel(d)}")
     print("Далі: adn run — matcher читає aliases_manual одразу, dict build не потрібен.")
     return n_tax
 

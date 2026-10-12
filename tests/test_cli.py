@@ -8,8 +8,10 @@ runner = CliRunner()
 def test_root_help_ukrainian_scenarios():
     result = runner.invoke(app, ["--help"])
     assert result.exit_code == 0
-    assert "звичайний місяць" in result.stdout
-    assert "новий ринок" in result.stdout
+    assert "новий файл профілю" in result.stdout
+    assert "новий профіль" in result.stdout
+    assert "місяць" not in result.stdout
+    assert "ринок" not in result.stdout
     assert "словник з еталону" in result.stdout
 
 
@@ -31,6 +33,99 @@ def test_doctor_no_token():
     assert "token" not in result.stdout.lower()
     assert "ya29" not in result.stdout
     assert "BEGIN" not in result.stdout
+
+
+def test_menu_doctor_resolves_options():
+    """Меню doctor не підставляє профіль з оточення."""
+    from adn.cli import _invoke_menu
+    try:
+        _invoke_menu(["doctor"])
+    except SystemExit as exc:
+        assert exc.code in (0, None)
+
+
+def test_run_requires_project_flag(monkeypatch):
+    monkeypatch.setenv("ADN_PROJECT", "projects/thermal-insulation-ua")
+    monkeypatch.setenv("NORMALIZER_PROJECT", "projects/thermal-insulation-ua")
+    result = runner.invoke(app, ["run", "--yes"])
+    assert result.exit_code != 0
+    text = (result.stdout or "") + (result.stderr or "")
+    assert "--project" in text
+
+
+def test_doctor_ignores_env_project(monkeypatch):
+    monkeypatch.setenv("ADN_PROJECT", "projects/thermal-insulation-ua")
+    result = runner.invoke(app, ["doctor"])
+    assert result.exit_code == 0
+    assert "перевірка yaml" not in result.stdout
+    assert "thermal-insulation" not in result.stdout
+
+
+def test_run_without_terminal_lists_projects():
+    result = runner.invoke(app, ["run", "--yes"])
+    assert result.exit_code != 0
+    text = (result.stdout or "") + (result.stderr or "") + str(result.exception or "")
+    assert "projects/thermal-insulation-ua" in text
+
+
+def test_session_keeps_project_and_survives_errors(monkeypatch):
+    from adn import cli
+
+    menu = iter(["check", "open", "switch", "check", "exit"])
+    picks = iter(["projects/a", "projects/b"])
+    asked, calls = [], []
+
+    def fake_ask(current=None):
+        asked.append(current)
+        return next(picks)
+
+    def fake_invoke(argv):
+        calls.append(argv)
+        raise SystemExit("помилка команди")
+
+    monkeypatch.setattr(cli, "_session_menu", lambda project: next(menu))
+    monkeypatch.setattr(cli, "_ask_project", fake_ask)
+    monkeypatch.setattr(cli, "_invoke_menu", fake_invoke)
+    monkeypatch.setattr(cli.ctx, "project_title", lambda path: "t")
+    cli._session(None)
+    assert calls == [
+        ["project", "check", "--project", "projects/a"],
+        ["open", "--project", "projects/a"],
+        ["project", "check", "--project", "projects/b"],
+    ]
+    assert asked == [None, "projects/a"]
+
+
+def test_explore_replaces_profile_but_old_name_works():
+    help_text = runner.invoke(app, ["--help"]).stdout
+    assert "explore" in help_text
+    assert " profile " not in help_text
+    assert runner.invoke(app, ["explore", "--help"]).exit_code == 0
+    assert runner.invoke(app, ["profile", "--help"]).exit_code == 0
+
+
+def test_paths_shown_short_and_linked():
+    from adn import cli, ctx
+    out = ctx.ROOT / "data" / "output" / "demo" / "Мій файл (1).xlsx"
+    assert ctx.rel(out) == "data/output/demo/Мій файл (1).xlsx"
+    assert ctx.shell_arg(out) == '"data/output/demo/Мій файл (1).xlsx"'
+    link = cli._link(out)
+    assert link.startswith("[link=file:")
+    assert "data/output/demo/" in link
+    assert str(ctx.ROOT) not in link.split("]", 1)[1]
+
+
+def test_list_projects_skips_template():
+    from adn import ctx
+    rels = [rel for rel, _ in ctx.list_projects()]
+    assert "projects/thermal-insulation-ua" in rels
+    assert not any(r.startswith("projects/_") for r in rels)
+
+
+def test_doctor_checks_given_project(pilot):
+    result = runner.invoke(app, ["doctor", "--project", str(pilot)])
+    assert result.exit_code == 0
+    assert "перевірка yaml: OK" in result.stdout
 
 
 def test_run_rejects_gold_file(tmp_path, pilot):
@@ -78,7 +173,8 @@ def test_open_resolves_path_without_launching(monkeypatch, tmp_path):
     result = runner.invoke(app, ["open", "--project", str(proj)])
     assert result.exit_code == 0
     printed = "".join((result.stdout or "").split())
-    assert str(run.resolve()) in printed
+    assert "data/output/demo/file__run_2026-09-30_1200.xlsx" in printed
+    assert str(tmp_path) not in printed
     assert launched and launched[0][0] == "open"
     assert launched[0][1] == str(run)
 
@@ -116,4 +212,4 @@ def test_open_missing_exits(monkeypatch, tmp_path):
     result = runner.invoke(app, ["open", "--project", str(proj)])
     assert result.exit_code != 0
     text = (result.stdout or "") + (result.stderr or "") + str(result.exception or "")
-    assert "Немає xlsx" in text
+    assert "Немає результату обробки" in text
