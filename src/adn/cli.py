@@ -2,12 +2,18 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import typer
 from rich.console import Console
 
 from adn import __version__
 from adn.env import load_env
+from adn.init_market import (
+    dump_market_yaml,
+    propose_schema_with_llm,
+    scan_gold_dataset,
+)
 from adn.market import MarketError, draft_yaml, load_market
 from adn.parse import load_fixes, run
 from adn.read import guess_description, guess_hs, peek_headers
@@ -56,9 +62,14 @@ def parse_cmd(
 
     if not market.exists():
         try:
-            sheet_name, headers, sample_rows = peek_headers(input, 0)
-        except Exception as e:  # noqa: BLE001
-            _fail(f"не вдалося прочитати шапку файла: {e}")
+            from adn.read import find_largest_sheet
+            best_sheet, _ = find_largest_sheet(input)
+            sheet_name, headers, sample_rows = peek_headers(input, best_sheet)
+        except Exception:  # noqa: BLE001
+            try:
+                sheet_name, headers, sample_rows = peek_headers(input, 0)
+            except Exception as e:  # noqa: BLE001
+                _fail(f"не вдалося прочитати шапку файла: {e}")
         desc = guess_description(headers, sample_rows) or (headers[0] if headers else "Опис")
         hs = guess_hs(headers)
         market.parent.mkdir(parents=True, exist_ok=True)
@@ -66,7 +77,7 @@ def parse_cmd(
             draft_yaml(title=market.stem, sheet=sheet_name, description=str(desc), hs_code=hs),
             encoding="utf-8",
         )
-        console.print(f"Чернетка ринку: {market}")
+        console.print(f"Чернетка ринку: {market} (аркуш: {sheet_name})")
         console.print("Заповніть market.hs_codes / include і fields, тоді повторіть команду.")
         raise typer.Exit(0)
 
@@ -149,6 +160,98 @@ def parse_cmd(
     phases = "  ".join(f"{k} {v:.1f}с" for k, v in summary.phases.items())
     console.print(f"час      : {phases}")
     console.print(f"запис    : {summary.output}  ({summary.result_rows} рядків result)")
+
+
+@app.command("init")
+def init_cmd(
+    input: Path = typer.Argument(..., exists=True, readable=True, help="еталонний xlsx з розміткою аналітика"),
+    output: Path = typer.Option(..., "--output", "-o", help="шлях для збереження markets/<id>.yaml"),
+    sheet: str | None = typer.Option(None, "--sheet", "-s", help="назва або індекс аркуша (за замовчуванням 0)"),
+    no_llm: bool = typer.Option(False, "--no-llm", help="не викликати LLM для детекції схеми, використати евристику"),
+):
+    """Створити ринок .yaml з еталонного файлу (з розміткою колонок аналітиком)."""
+    load_env()
+    if not str(input).endswith(".xlsx") and input.suffix.lower() != ".xlsx":
+        _fail("потрібен файл .xlsx")
+    if input.name.startswith("~$"):
+        _fail("це тимчасовий файл Excel, закрийте книгу і вкажіть оригінал")
+
+    sheet_arg: Any = 0
+    auto_sheet = False
+    sheet_total_rows = 0
+    if sheet is not None:
+        try:
+            sheet_arg = int(sheet)
+        except ValueError:
+            sheet_arg = sheet
+    else:
+        try:
+            from adn.read import find_largest_sheet
+            largest_sheet, total_rows = find_largest_sheet(input)
+            sheet_arg = largest_sheet
+            auto_sheet = True
+            sheet_total_rows = total_rows
+        except Exception:  # noqa: BLE001
+            sheet_arg = 0
+
+    try:
+        sheet_name, headers, sample = peek_headers(input, sheet=sheet_arg, sample_rows=20)
+    except Exception as e:  # noqa: BLE001
+        _fail(f"не вдалося прочитати шапку файла: {e}")
+
+    if auto_sheet:
+        console.print(
+            f"[yellow]Аркуш не вказано: автоматично обрано аркуш з найбільшим обсягом даних "
+            f"'{sheet_name}' ({sheet_total_rows:,} рядків).[/yellow]\n"
+            f"[dim](Щоб обрати інший аркуш, передайте: --sheet \"{sheet_name}\")[/dim]\n"
+        )
+
+    llm = None
+    if not no_llm:
+        try:
+            from adn.llm import get_llm
+            llm = get_llm()
+        except RuntimeError as e:
+            console.print(f"[yellow]{e} Використовую евристику схеми.[/yellow]")
+
+    console.print(f"[bold]Аналіз еталону:[/bold] {input.name} (аркуш: {sheet_name})")
+    proposal = propose_schema_with_llm(headers, sample, sheet_name, llm=llm)
+
+    console.print(f"  Опис товару : [cyan]{proposal.description}[/cyan]")
+    console.print(f"  Код УКТЗЕД  : [cyan]{proposal.hs_code or 'не знайдено'}[/cyan]")
+    console.print(f"  Сирі колонки: {len(proposal.keep)} полів збережено в keep")
+    console.print(f"  Еталонні поля ({len(proposal.fields)}):")
+    for f in proposal.fields:
+        console.print(f"    • {f.name} → [bold green]{f.kind}[/bold green]")
+
+    console.print("  [dim]Сканування всього датасету для витягу брендів та кодів...[/dim]")
+    try:
+        bootstrap_data = scan_gold_dataset(input, proposal)
+    except Exception as e:  # noqa: BLE001
+        _fail(f"помилка сканування датасету: {e}")
+
+    output.parent.mkdir(parents=True, exist_ok=True)
+    yaml_content = dump_market_yaml(bootstrap_data)
+    output.write_text(yaml_content, encoding="utf-8")
+
+    console.print(
+        f"[green]✓ Згенеровано ринок:[/green] {output} "
+        f"(рядків: {bootstrap_data.rows_scanned:,}, розмічених: {bootstrap_data.positive_rows:,})"
+    )
+    if bootstrap_data.hs_codes:
+        console.print(f"  Коди УКТЗЕД: {', '.join(bootstrap_data.hs_codes)}")
+    for f in bootstrap_data.fields:
+        if f.kind == "brand":
+            console.print(f"  Брендів у '{f.name}': {len(f.known)} торгових марок з аліасами")
+        elif f.kind == "values":
+            console.print(f"  Значень у '{f.name}': {len(f.values)} унікальних варіантів")
+
+    console.print(
+        "\n[bold yellow]Наступні кроки:[/bold yellow]\n"
+        f"1. Відкрийте [bold]{output}[/bold] та перевірте список брендів.\n"
+        "2. Заповніть рядок [bold]market.include[/bold] характерними словами товару (наприклад: 'собак|кіш|дог').\n"
+        f"3. Запустіть розбір: [bold]adn parse <новий_файл.xlsx> -m {output} --no-llm[/bold]"
+    )
 
 
 @app.callback()

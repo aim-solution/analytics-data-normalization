@@ -1,0 +1,577 @@
+"""Ініціалізація ринку (market.yaml) з еталонного файлу (з розміткою аналітика)."""
+from __future__ import annotations
+
+import json
+import re
+from collections import Counter
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from adn.group import fold
+from adn.market import KNOWN_KINDS, MEASURE_KINDS, MarketError
+from adn.sync_yaml import _words, extract_alias
+
+INIT_PROMPT = """Ти допомагаєш ініціалізувати конфігурацію ринку для нормалізації товарних описів.
+Тобі надано назву аркуша, список заголовків колонок та зразок кількох рядків таблиці.
+
+Таблиця містить:
+1. Сирі технічні колонки первинного документа (митна декларація або податкова накладна: контрагенти, ІПН, реєстраційні номери, дати, ставки ПДВ, суми, вартості, загальна вага партії, технічні коди).
+2. Еталонні колонки аналітика (розмітка цільових ознак товару: категорія, підвид, бренд/ТМ, фізичні параметри однієї штуки на кшталт ваги чи товщини).
+
+Твоє завдання — повернути JSON такої структури:
+{{
+  "title": "Коротка назва ринку українською (наприклад: Корм для тварин, Теплоізоляція)",
+  "description": "Точна назва колонки опису/номенклатури",
+  "hs_code": "Точна назва колонки коду УКТЗЕД/TNVED (або null, якщо немає)",
+  "keep": ["Список сирих технічних/бухгалтерських колонок документа, які треба зберегти в результат без змін"],
+  "fields": [
+    {{
+      "name": "Точна назва еталонної колонки аналітика для нормалізації товару",
+      "kind": "brand | values | text | weight_kg | dims | thickness_mm | quantity"
+    }}
+  ]
+}}
+
+КРИТИЧНІ ПРАВИЛА:
+- У "fields" мають потрапити ТІЛЬКИ колонки нормалізації товару (ТМ, бренд, вид, тип, призначення, вага за штуку, товщина).
+- У "fields" НЕ ПОВИННІ потрапляти технічні реквізити документа (області, райони, ІПН продавця/покупця, реєстраційні номери, дати реєстрації, ставки податків, суми ПДВ, загальна вартість або вага партії) — вони мають іти в "keep".
+
+Правила визначення kind для полів аналітика:
+- "brand": колонка торгової марки / виробника (ТМ, Бренд, Brand, Subbrand, Виробник).
+- "values": категоріальна ознака з обмеженим набором значень (Type, Вид, Призначення, Сегмент).
+- "weight_kg": вага чи маса однієї штуки (Вага за штуку кг).
+- "thickness_mm": товщина в мм.
+- "dims": лінійні розміри.
+- "quantity": фасовка або кількість в упаковці.
+- "text": інший вільний текст аналітика.
+
+Поверни виключно валідний JSON. Без коментарів і без markdown backticks.
+
+Аркуш: {sheet}
+Заголовки:
+{headers}
+
+Зразок рядків:
+{sample}
+"""
+
+
+@dataclass
+class ColumnSpec:
+    name: str
+    kind: str
+
+
+@dataclass
+class MarketSchemaProposal:
+    title: str
+    sheet: Any
+    description: str
+    hs_code: str | None
+    keep: list[str]
+    fields: list[ColumnSpec]
+
+
+def _format_sample(headers: list[Any], sample: list[list[Any]]) -> str:
+    lines = []
+    for row_idx, r in enumerate(sample[:5], start=1):
+        pairs = []
+        for h, val in zip(headers, r):
+            if val is not None and str(val).strip() != "":
+                val_str = str(val).strip().replace("\n", " ")
+                if len(val_str) > 50:
+                    val_str = val_str[:47] + "…"
+                pairs.append(f"{h}: {val_str}")
+        lines.append(f"Рядок {row_idx}: " + "; ".join(pairs[:45]))
+    return "\n".join(lines)
+
+
+def propose_schema_with_llm(
+    headers: list[Any],
+    sample: list[list[Any]],
+    sheet_name: Any,
+    llm: Any = None,
+) -> MarketSchemaProposal:
+    """Викликає LLM (або евристику за відсутності) для визначення семантики колонок."""
+    header_strs = [str(h) for h in headers if h is not None and str(h).strip()]
+    sample_text = _format_sample(header_strs, sample)
+    headers_json = json.dumps(header_strs, ensure_ascii=False, indent=2)
+
+    # Якщо LLM доступний і це не NoopLLM
+    if llm and getattr(llm, "name", None) not in {"none", "noop", None}:
+        prompt = INIT_PROMPT.format(
+            sheet=sheet_name,
+            headers=headers_json,
+            sample=sample_text,
+        )
+        resp_text = None
+        if hasattr(llm, "_token") and hasattr(llm, "project"):
+            # Прямий виклик VertexLLM для генерації конфігурації
+            import requests
+
+            url = (
+                f"{llm.endpoint}/v1/projects/{llm.project}/locations/{llm.location}"
+                f"/publishers/google/models/{llm.model}:generateContent"
+            )
+            token = llm._token()
+            headers_http = {
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/json",
+            }
+            body = {
+                "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                "generationConfig": {
+                    "temperature": 0.0,
+                    "responseMimeType": "application/json",
+                },
+            }
+            r = requests.post(
+                url, headers=headers_http, json=body, timeout=llm.timeout
+            )
+            r.raise_for_status()
+            resp_text = r.json()["candidates"][0]["content"]["parts"][0]["text"]
+        elif hasattr(llm, "fill"):
+            # MockLLM або інший тестовий провайдер
+            res = llm.fill([(prompt, [])])
+            if res and isinstance(res[0], dict) and "description" in res[0]:
+                resp_text = json.dumps(res[0])
+
+        if resp_text:
+            try:
+                data = json.loads(resp_text)
+                return _parse_proposal_dict(data, sheet_name, header_strs)
+            except (json.JSONDecodeError, ValueError):
+                pass
+
+    return _heuristic_schema_proposal(header_strs, sample, sheet_name)
+
+
+def _parse_proposal_dict(
+    data: dict, sheet_name: Any, valid_headers: list[str]
+) -> MarketSchemaProposal:
+    valid_set = set(valid_headers)
+    desc = data.get("description")
+    if desc not in valid_set:
+        desc = _find_best_match(desc, valid_headers) or valid_headers[0]
+
+    hs = data.get("hs_code")
+    if hs and hs not in valid_set:
+        hs = _find_best_match(hs, valid_headers)
+
+    keep = [c for c in (data.get("keep") or []) if c in valid_set]
+
+    fields = []
+    for f in data.get("fields") or []:
+        if not isinstance(f, dict):
+            continue
+        fname = f.get("name")
+        if fname not in valid_set:
+            fname = _find_best_match(fname, valid_headers)
+        if not fname or fname in {desc, hs} or fname in keep:
+            continue
+        kind = str(f.get("kind") or "text").strip().lower()
+        if kind not in KNOWN_KINDS:
+            kind = "text"
+        fields.append(ColumnSpec(name=fname, kind=kind))
+
+    return MarketSchemaProposal(
+        title=str(data.get("title") or "Новий ринок"),
+        sheet=sheet_name,
+        description=str(desc),
+        hs_code=str(hs) if hs else None,
+        keep=keep,
+        fields=fields,
+    )
+
+
+def _find_best_match(target: Any, headers: list[str]) -> str | None:
+    if not target:
+        return None
+    t_clean = str(target).strip().casefold()
+    for h in headers:
+        if h.casefold() == t_clean:
+            return h
+    return None
+
+
+_CYR_TO_LAT = {
+    "а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "є": "ye", "ж": "zh",
+    "з": "z", "и": "y", "і": "i", "ї": "yi", "й": "y", "к": "k", "л": "l", "м": "m",
+    "н": "n", "о": "o", "п": "p", "р": "r", "с": "s", "т": "t", "у": "u", "ф": "f",
+    "х": "kh", "ц": "ts", "ч": "ch", "ш": "sh", "щ": "shch", "ю": "yu", "я": "ya",
+    "ё": "yo", "ы": "y", "э": "e",
+}
+
+
+def _translit(s: str) -> str:
+    res = []
+    for ch in s.lower():
+        res.append(_CYR_TO_LAT.get(ch, ch))
+    return "".join(res)
+
+
+def _words_match_brand(word: str, brand: str) -> bool:
+    """Перевіряє, чи слово в тексті є варіантом або транслітерацією бренду."""
+    wf = fold(word)
+    bf = fold(brand)
+    if wf == bf:
+        return True
+    try:
+        from rapidfuzz import fuzz
+        if fuzz.ratio(wf, bf) >= 80.0:
+            return True
+        w_tr = _translit(word)
+        b_tr = _translit(brand)
+        return fuzz.ratio(w_tr, b_tr) >= 80.0
+    except ImportError:
+        import difflib
+        if difflib.SequenceMatcher(None, wf, bf).ratio() >= 0.80:
+            return True
+        w_tr = _translit(word)
+        b_tr = _translit(brand)
+        return difflib.SequenceMatcher(None, w_tr, b_tr).ratio() >= 0.80
+
+
+def _is_numeric(val: Any) -> bool:
+    if val is None or isinstance(val, bool):
+        return False
+    if isinstance(val, (int, float)):
+        return True
+    s = str(val).strip().replace(" ", "").replace("\u00a0", "").replace(",", ".")
+    try:
+        float(s)
+        return True
+    except ValueError:
+        return False
+
+
+def _infer_measure_kind(header: str) -> str:
+    """Визначає фізичний вимірник за стандартними одиницями СІ (не залежить від ринку)."""
+    hl = header.lower()
+    if re.search(r"(?:^|[^\wа-яіїєґ])(кг|kg|кілограм\w*|kilogram\w*)(?:[^\wа-яіїєґ]|$)", hl):
+        return "weight_kg"
+    if re.search(r"(?:^|[^\wа-яіїєґ])(мм|mm|міліметр\w*|millimeter\w*)(?:[^\wа-яіїєґ]|$)", hl):
+        return "thickness_mm"
+    if re.search(r"(?:^|[^\wа-яіїєґ])(л|l|літр\w*|liter\w*)(?:[^\wа-яіїєґ]|$)", hl):
+        return "volume_l"
+    if re.search(r"(?:^|[^\wа-яіїєґ])(м|m|метр\w*|meter\w*)(?:[^\wа-яіїєґ]|$)", hl):
+        return "length_m"
+    if re.search(r"(?:^|[^\wа-яіїєґ])(шт|pcs|штук\w*|pieces?)(?:[^\wа-яіїєґ]|$)", hl):
+        return "quantity"
+    return "text"
+
+
+RAW_PATTERNS = [
+    r"продавець|покупець|контрагент|seller|buyer",
+    r"найменування|п[іi]б|стан\s*\(",
+    r"податковий\s*№|іпн|tin|єдрпоу|едрпоу",
+    r"область|район|місто|адреса|region|address|stran",
+    r"реєстраційний|номер\s*пн|номер\s*рк|номер\s*декларац",
+    r"дата\s*виписки|дата\s*реєстрац|статус\s*в\s*єрпн|виключено",
+    r"сума\s*пдв|сума\s*коштів|сума\s*коригуван|обсяг\s*операц|обсяги\s*постачан|база\s*оподаткуван",
+    r"ціна\s*постач",
+    r"кількість\s*рк|кількість\s*\(об’єм",
+    r"одиниця\s*виміру",
+    r"вартість,\s*грн|вартість,\s*тис|вартість,\s*usd",
+    r"^(?:вага,\s*кг|вага,\s*тонн|netto|brutto)$",
+    r"^(?:data|m|y|im_ex|typ_d|kol1|kol2|usd|uah|eur|ukr|part|tv|tnved)$",
+    r"^(?:місяць|рік|month|year|date|дата|кількість)$",
+]
+RAW_RX = re.compile("|".join(RAW_PATTERNS), re.I)
+
+
+def _heuristic_schema_proposal(
+    headers: list[str], sample: list[list[Any]], sheet_name: Any
+) -> MarketSchemaProposal:
+    """Евристичний фолбек без LLM (на основі структури даних і типів значень, без хардкоду ринків)."""
+    desc = None
+    for h in headers:
+        hl = h.lower()
+        if any(w in hl for w in ("номенклатур", "опис", "ccd_sd", "description")):
+            desc = h
+            break
+    if not desc:
+        desc = headers[0] if headers else "Опис"
+
+    hs = None
+    for h in headers:
+        hl = h.lower()
+        if "уктзед" in hl or hl in {"tv", "hs", "hs_code", "hs code", "tnved"}:
+            hs = h
+            break
+
+    keep = []
+    fields = []
+    for h in headers:
+        if h in {desc, hs}:
+            continue
+        hl = h.lower()
+        if RAW_RX.search(h.strip()):
+            keep.append(h)
+            continue
+
+        # Збираємо непорожні значення з вибірки рядків для аналізу типів даних
+        col_idx = headers.index(h)
+        vals = [
+            row[col_idx]
+            for row in sample
+            if col_idx < len(row) and row[col_idx] is not None and str(row[col_idx]).strip() != ""
+        ]
+
+        # 1. Загальноприйняті позначення торгової марки (міжнародні бізнес-стандарти)
+        if any(b in hl for b in ("тм", "бренд", "brand", "subbrand", "виробник", "trademark", "make")):
+            fields.append(ColumnSpec(name=h, kind="brand"))
+            continue
+
+        # 2. Числові вимірники фізичних величин СІ (маса, розміри, об'єм тощо)
+        numeric_count = sum(1 for v in vals if _is_numeric(v))
+        if vals and (numeric_count / len(vals)) >= 0.75:
+            fields.append(ColumnSpec(name=h, kind=_infer_measure_kind(h)))
+            continue
+
+        # 3. Категоріальні поля (невелика кількість унікальних значень)
+        unique_vals = {str(v).strip() for v in vals}
+        if 0 < len(unique_vals) <= 15:
+            fields.append(ColumnSpec(name=h, kind="values"))
+        else:
+            fields.append(ColumnSpec(name=h, kind="text"))
+
+    return MarketSchemaProposal(
+        title="Новий ринок",
+        sheet=sheet_name,
+        description=desc,
+        hs_code=hs,
+        keep=keep,
+        fields=fields,
+    )
+
+
+@dataclass
+class InitializedField:
+    name: str
+    kind: str
+    values: list[str] = field(default_factory=list)
+    known: dict[str, list[str]] = field(default_factory=dict)
+    extra: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class MarketBootstrapData:
+    proposal: MarketSchemaProposal
+    hs_codes: list[str]
+    fields: list[InitializedField]
+    rows_scanned: int
+    positive_rows: int
+
+
+def scan_gold_dataset(
+    path: Path,
+    proposal: MarketSchemaProposal,
+    min_brand_count: int = 2,
+) -> MarketBootstrapData:
+    """Швидко читає таблицю через calamine та наповнює значеннями (бренди, коди, values)."""
+    from adn.read import _index_headers, _sheet_rows
+
+    _name, data = _sheet_rows(path, proposal.sheet)
+    if not data:
+        raise MarketError(f"Файл {path} порожній або аркуш {proposal.sheet} не містить даних")
+
+    headers = list(data[0])
+    pos = _index_headers(headers)
+
+    desc_idx = pos.get(proposal.description)
+    hs_idx = pos.get(proposal.hs_code) if proposal.hs_code else None
+
+    # Позиції полів
+    field_indices = {f.name: pos[f.name] for f in proposal.fields if f.name in pos}
+
+    # Знаходимо первинну цільову колонку (зазвичай бренд або перше поле) для визначення позитивів
+    primary_field_idx = None
+    for f in proposal.fields:
+        if f.kind == "brand" and f.name in pos:
+            primary_field_idx = pos[f.name]
+            break
+    if primary_field_idx is None and proposal.fields:
+        primary_field_idx = pos.get(proposal.fields[0].name)
+
+    hs_counter: Counter[str] = Counter()
+    brand_texts: dict[str, list[str]] = {}
+    values_sets: dict[str, Counter[str]] = {
+        f.name: Counter() for f in proposal.fields if f.kind == "values"
+    }
+
+    rows_scanned = 0
+    positives = 0
+
+    for raw in data[1:]:
+        if raw is None:
+            continue
+        row = list(raw) if not isinstance(raw, list) else raw
+        rows_scanned += 1
+
+        desc_val = row[desc_idx] if desc_idx is not None and desc_idx < len(row) else None
+        desc_str = str(desc_val or "").strip()
+
+        # Чи вважається рядок розміченим еталоном?
+        is_positive = False
+        if primary_field_idx is not None and primary_field_idx < len(row):
+            val = row[primary_field_idx]
+            if val is not None and str(val).strip() != "":
+                is_positive = True
+
+        if is_positive:
+            positives += 1
+            if hs_idx is not None and hs_idx < len(row):
+                hs_val = row[hs_idx]
+                if hs_val is not None:
+                    hs_clean = re.sub(r"\D", "", str(hs_val).split(".")[0])
+                    if len(hs_clean) >= 4:
+                        # Беремо 6-значний або 4-значний префікс
+                        pref = hs_clean[:6] if len(hs_clean) >= 6 else hs_clean[:4]
+                        hs_counter[pref] += 1
+
+        # Збір брендів
+        for f in proposal.fields:
+            if f.kind == "brand" and f.name in field_indices:
+                idx = field_indices[f.name]
+                if idx < len(row):
+                    b_val = row[idx]
+                    if b_val is not None:
+                        b_str = str(b_val).strip()
+                        if b_str:
+                            brand_texts.setdefault(b_str, [])
+                            if desc_str and len(brand_texts[b_str]) < 30:
+                                brand_texts[b_str].append(desc_str)
+
+        # Збір категорій
+        for f in proposal.fields:
+            if f.kind == "values" and f.name in field_indices:
+                idx = field_indices[f.name]
+                if idx < len(row):
+                    v_val = row[idx]
+                    if v_val is not None:
+                        v_str = str(v_val).strip()
+                        if v_str:
+                            values_sets[f.name][v_str] += 1
+
+    # Відбір префіксів УКТЗЕД з кумулятивним покриттям >= 99%
+    selected_hs = []
+    if hs_counter and positives > 0:
+        total_hs = sum(hs_counter.values())
+        cum = 0
+        for code, cnt in hs_counter.most_common():
+            selected_hs.append(code)
+            cum += cnt
+            if cum / total_hs >= 0.99 or len(selected_hs) >= 10:
+                break
+
+    # Обробка брендів та їхніх аліасів
+    brand_known: dict[str, list[str]] = {}
+    for brand, sample_descs in brand_texts.items():
+        if len(sample_descs) < min_brand_count and len(brand_texts) > 20:
+            continue
+        aliases: set[str] = {brand}
+        # Канонічне написання бренду та слова для пошуку варіантів в описі
+        for desc in sample_descs:
+            alias = extract_alias(desc, brand, cutoff=0.75, known_aliases=list(aliases))
+            if alias:
+                aliases.add(alias)
+            else:
+                # Перевіряємо окремі слова в описі на прямий збіг з токенами
+                for w in _words(desc):
+                    if len(w) >= 3 and _words_match_brand(w, brand):
+                        aliases.add(w)
+        brand_known[brand] = sorted(aliases, key=lambda a: (-len(a), a))
+
+    # Складання наповнених полів
+    initialized_fields = []
+    for f in proposal.fields:
+        if f.kind == "brand":
+            # Сортуємо бренди за частотою
+            sorted_known = {
+                b: brand_known[b]
+                for b in sorted(
+                    brand_known,
+                    key=lambda x: -len(brand_texts.get(x, [])),
+                )
+            }
+            initialized_fields.append(
+                InitializedField(name=f.name, kind=f.kind, known=sorted_known)
+            )
+        elif f.kind == "values":
+            common_vals = [
+                v for v, _cnt in values_sets.get(f.name, Counter()).most_common()
+            ]
+            initialized_fields.append(
+                InitializedField(name=f.name, kind=f.kind, values=common_vals)
+            )
+        else:
+            initialized_fields.append(InitializedField(name=f.name, kind=f.kind))
+
+    return MarketBootstrapData(
+        proposal=proposal,
+        hs_codes=selected_hs,
+        fields=initialized_fields,
+        rows_scanned=rows_scanned,
+        positive_rows=positives,
+    )
+
+
+def dump_market_yaml(data: MarketBootstrapData) -> str:
+    """Генерує чистий, лаконічний YAML ринку з коментарями."""
+    p = data.proposal
+    sheet_val = json.dumps(p.sheet, ensure_ascii=False)
+    desc_val = json.dumps(p.description, ensure_ascii=False)
+    hs_val = json.dumps(p.hs_code, ensure_ascii=False) if p.hs_code else "null"
+
+    lines = [
+        f"title: {p.title}",
+        "input:",
+        f"  sheet: {sheet_val}",
+        f"  description: {desc_val}",
+        f"  hs_code: {hs_val}",
+    ]
+
+    if p.keep:
+        lines.append("  keep:")
+        for k in p.keep:
+            lines.append(f"    - {json.dumps(k, ensure_ascii=False)}")
+    else:
+        lines.append("  keep: []")
+
+    lines.append("market:")
+    if data.hs_codes:
+        lines.append("  hs_codes:")
+        for code in data.hs_codes:
+            lines.append(f'    - "{code}"')
+    else:
+        lines.append("  hs_codes: []")
+
+    lines.append('  include: ""  # обов\'язково додайте ключові слова через | (наприклад: "собак|кіш|дог")')
+    lines.append('  exclude: ""')
+    lines.append("split: false")
+    lines.append("fields:")
+
+    for f in data.fields:
+        lines.append(f"  {json.dumps(f.name, ensure_ascii=False)}:")
+        if f.kind == "brand":
+            lines.append("    kind: brand")
+            if f.known:
+                lines.append("    known:")
+                for b, aliases in f.known.items():
+                    b_str = json.dumps(b, ensure_ascii=False)
+                    al_str = json.dumps(aliases, ensure_ascii=False)
+                    lines.append(f"      {b_str}: {al_str}")
+            else:
+                lines.append("    known: {}")
+        elif f.kind == "values":
+            v_str = json.dumps(f.values, ensure_ascii=False)
+            lines.append(f"    values: {v_str}")
+        elif f.kind in MEASURE_KINDS:
+            lines.append(f"    kind: {f.kind}")
+        else:
+            lines.append("    kind: text")
+
+    lines.append("")
+    return "\n".join(lines)

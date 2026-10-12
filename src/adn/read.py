@@ -101,13 +101,54 @@ def iter_rows(path: str | Path, market: Market) -> Iterator[Row]:
         )
 
 
+def find_largest_sheet(path: str | Path) -> tuple[str, int]:
+    """Знаходить аркуш з найбільшою кількістю рядків."""
+    path = Path(path)
+    try:
+        from python_calamine import CalamineWorkbook
+        wb = CalamineWorkbook.from_path(str(path))
+        best_name = wb.sheet_names[0]
+        max_h = -1
+        for name in wb.sheet_names:
+            s = wb.get_sheet_by_name(name)
+            h = getattr(s, "total_height", 0) or getattr(s, "height", 0) or 0
+            if h > max_h:
+                best_name, max_h = name, h
+        return best_name, max_h
+    except ImportError:
+        pass
+    import openpyxl
+    wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
+    try:
+        best_name = wb.sheetnames[0]
+        max_h = -1
+        for name in wb.sheetnames:
+            ws = wb[name]
+            h = ws.max_row or 0
+            if h > max_h:
+                best_name, max_h = name, h
+        return best_name, max_h
+    finally:
+        wb.close()
+
+
 def peek_headers(path: str | Path, sheet=0, sample_rows: int = 40) -> tuple[Any, list, list[list]]:
-    """(назва аркуша, заголовки, кілька рядків) — для чернетки ринку."""
+    """(назва аркуша, заголовки, репрезентативні рядки) — для чернетки ринку."""
     name, data = _sheet_rows(Path(path), sheet)
     if not data:
         return name, [], []
     headers = list(data[0])
-    sample = [list(r) for r in data[1:sample_rows + 1]]
+    # Вибираємо найбільш заповнені рядки серед перших 500, щоб охопити розмітку аналітика
+    scan_limit = min(len(data), 500)
+    candidates = []
+    for idx, r in enumerate(data[1:scan_limit], start=1):
+        if r is None:
+            continue
+        row_list = list(r) if not isinstance(r, list) else r
+        filled = sum(1 for c in row_list if c is not None and str(c).strip() != "")
+        candidates.append((filled, -idx, row_list))
+    candidates.sort(reverse=True)
+    sample = [row_list for _, _, row_list in candidates[:sample_rows]]
     return name, headers, sample
 
 
