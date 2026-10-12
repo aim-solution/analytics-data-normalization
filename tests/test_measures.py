@@ -1,6 +1,7 @@
 from adn.market import Field
 from adn.measures import (
     apply_measures,
+    color_ral,
     dimensions,
     pack_count,
     quantity,
@@ -142,3 +143,27 @@ def test_apply_measures_weight_field():
     values, sources, _ = apply_measures("AnimAll Snack для собак 500 г", [f])
     assert values["Вага за штуку, кг"] == 0.5
     assert sources["Вага за штуку, кг"] == "rule"
+
+
+def test_color_ral():
+    assert color_ral("Профнастил RAL 7024 0.5мм") == "7024"
+    assert color_ral("Металочерепиця RAL-9005 матова") == "9005"
+    assert color_ral("Лист 8017 коричневий", {"colors": r"коричн|сір"}) == "8017"
+    assert color_ral("Артикул 2024 рік випуску", {"colors": r"коричн|сір"}) is None
+
+
+def test_custom_quantity_units():
+    extra = {"units": {"ampoule": r"ампул\w*", "box": r"короб\w*"}}
+    assert quantity("Ліки 5 мг - 10 ампул", extra) == (10.0, "ampoule")
+    assert quantity("Деталі - 5 коробок", extra) == (5.0, "box")
+
+
+def test_custom_weight_ignore():
+    extra = {"ignore": r"подарун\w*|промо"}
+    w, _ = weight_kg("Товар 10 кг (2 кг в подарунок)", extra)
+    assert w == 10.0
+
+
+def test_custom_pack_count():
+    assert pack_count("Кава в банках (12 банок/ящик)", {"pattern": r"(\d+)\s*банок/ящик"}) == 12
+

@@ -1,9 +1,22 @@
 """Універсальні вимірники з тексту опису. Без прив'язки до ринку."""
 from __future__ import annotations
 
+import functools
 import re
 
 from adn.market import MEASURE_KINDS, Field
+
+DEFAULT_WEIGHT_IGNORE = r"(?:в\s+)?подар"
+DEFAULT_PACK_CONTAINERS = r"/\s*ящ\.?|в\s*ящ\.?|упак|пач|пал|коробк"
+DEFAULT_RAL_COLORS = r"біл|сір|коричн|син|срібл|зелен|червон|чорн|жов|мат"
+DEFAULT_QUANTITY_UNITS: dict[str, str] = {
+    "pack": r"упаков\w*|пач\w*|пал\w*",
+    "roll": r"рул\w*",
+    "pcs": r"шт\.?|штук\w*|плит\w*",
+    "m3": r"м\s*3|м\.?\s*куб\w*",
+    "m2": r"м\s*2|м\.?\s*кв\.?\w*",
+    "m": r"м\.?\s*п\.?|м\b(?!м)",
+}
 
 RE_TRIPLE_X = re.compile(
     r"(?<![\d,.])(\d{2,5})\s*[xх*/]\s*\(?\s*(?:(\d)\s*[xх*]\s*)?(\d{2,5})\s*[xх*/]\s*"
@@ -14,25 +27,11 @@ _MASS_AFTER = re.compile(
     r"(\d+(?:[.,]\d+)?)\s*(кг|kg|грамм|грам|гр|gr|г|g)\b", re.I)
 _MASS_BEFORE = re.compile(r"(?:кг|kg)\s*\.\s*(\d+(?:[.,]\d+)?)", re.I)
 _GRAMS = {"г", "g", "гр", "gr", "грам", "грамм"}
-_GIFT = re.compile(r"^\s*\)?\s*(?:в\s+)?подар", re.I)
 
 _VOL = re.compile(r"(\d+(?:[.,]\d+)?)\s*(?:л|l|літр\w*|литр\w*)\b", re.I)
 
-_PACK = re.compile(
-    r"\(?\s*(\d+)\s*шт\.?\s*(?:/\s*ящ\.?|в\s*ящ\.?|упак)",
-    re.I)
-
-_RAL = re.compile(
-    r"\b(?:RAL\s*)?(\d{4})\s*(?:біл|сір|коричн|син|срібл|зелен|червон|чорн|жов|мат)",
-    re.I)
-
 _MM = re.compile(r"(\d+(?:[.,]\d+)?)\s*мм\b", re.I)
 _LEN_M = re.compile(r"(\d+(?:[.,]\d+)?)\s*м(?!м)", re.I)
-
-_QTY_TAIL = re.compile(
-    r"[-–—]?\s*([\d][\d\s]*[.,]?\d*)\s*"
-    r"(упаков\w*|штук\w*|шт\.?|рул\w*|плит\w*|пач\w*|пал\w*|"
-    r"м\s*3|м\.?\s*куб\w*|м\s*2|м\.?\s*кв\.?\w*|м\.?\s*п\.?)\b", re.I)
 
 _SECTION_LEN = re.compile(r"(\d+(?:[.,]\d+)?)\s*м(?!м)", re.I)
 _SECTION_CHAIN = re.compile(
@@ -71,12 +70,20 @@ def dimensions(fragment: str, extra: dict | None = None) -> dict | None:
     return best
 
 
-def weight_kg(fragment: str) -> tuple[float | None, list[str]]:
-    """Остання маса в описі. Грами → кг. «в подарок» не береться."""
+def weight_kg(fragment: str, extra: dict | None = None) -> tuple[float | None, list[str]]:
+    """Остання маса в описі. Грами → кг.
+
+    extra:
+        ignore: регулярний вираз для ігнорування промо/подарунків біля маси
+    """
+    extra = extra or {}
     text = fragment or ""
+    ignore_pat = extra.get("ignore", DEFAULT_WEIGHT_IGNORE)
+    ignore_re = re.compile(rf"^\s*\)?\s*(?:(?:в|у)\s+)?(?:{ignore_pat})", re.I) if ignore_pat else None
+
     found = []
     for match in _MASS_AFTER.finditer(text):
-        if _GIFT.search(text[match.end():match.end() + 24]):
+        if ignore_re and ignore_re.search(text[match.end():match.end() + 24]):
             continue
         found.append((match.start(), match.group(1), match.group(2)))
     for match in _MASS_BEFORE.finditer(text):
@@ -95,23 +102,48 @@ def weight_kg(fragment: str) -> tuple[float | None, list[str]]:
     return values[-1], checks
 
 
-def volume_l(fragment: str) -> float | None:
+def volume_l(fragment: str, extra: dict | None = None) -> float | None:
     found = list(_VOL.finditer(fragment or ""))
     if not found:
         return None
     return round(_num(found[-1].group(1)), 4)
 
 
-def pack_count(fragment: str) -> int | None:
-    m = _PACK.search(fragment or "")
-    if not m:
-        return None
-    return int(m.group(1))
+def pack_count(fragment: str, extra: dict | None = None) -> int | None:
+    """Кількість штук в упаковці/ящику.
+
+    extra:
+        pattern: повний regex з однією групою захоплення числа
+        containers: regex-список контейнерів ('ящ|упак|коробк')
+    """
+    extra = extra or {}
+    text = fragment or ""
+    custom_pattern = extra.get("pattern")
+    if custom_pattern:
+        m = re.search(custom_pattern, text, re.I)
+        return int(m.group(1)) if m else None
+    containers = extra.get("containers", DEFAULT_PACK_CONTAINERS)
+    pat = rf"\(?\s*(\d+)\s*шт\.?\s*(?:{containers})"
+    m = re.search(pat, text, re.I)
+    return int(m.group(1)) if m else None
 
 
-def color_ral(fragment: str) -> str | None:
-    m = _RAL.search(fragment or "")
-    return m.group(1) if m else None
+def color_ral(fragment: str, extra: dict | None = None) -> str | None:
+    """Код кольору RAL (4 цифри).
+
+    Шукає явний префікс RAL або 4 цифри перед назвою кольору з extra['colors'].
+    """
+    extra = extra or {}
+    text = fragment or ""
+    m = re.search(r"\bRAL[\s-]*(\d{4})\b", text, re.I)
+    if m:
+        return m.group(1)
+    colors = extra.get("colors", DEFAULT_RAL_COLORS)
+    if colors:
+        m = re.search(rf"\b(\d{{4}})\s*(?:{colors})", text, re.I)
+        if m:
+            return m.group(1)
+    return None
 
 
 def thickness_mm(fragment: str, extra: dict | None = None) -> float | None:
@@ -124,16 +156,44 @@ def thickness_mm(fragment: str, extra: dict | None = None) -> float | None:
     return float(dims["thickness"]) if dims else None
 
 
-def length_m(fragment: str) -> float | None:
+def length_m(fragment: str, extra: dict | None = None) -> float | None:
     found = list(_LEN_M.finditer(fragment or ""))
     if not found:
         return None
     return round(_num(found[-1].group(1)), 4)
 
 
-def quantity(fragment: str) -> tuple[float | None, str | None]:
+@functools.lru_cache(maxsize=32)
+def _compile_quantity_rules(units_tuple: tuple[tuple[str, str], ...]):
+    units_map = dict(units_tuple)
+    all_pats = [f"(?:{p})" for p in units_map.values()]
+    rx = re.compile(
+        r"[-–—]?\s*([\d][\d\s]*[.,]?\d*)\s*(" + "|".join(all_pats) + r")\b",
+        re.I,
+    )
+    unit_res = [(name, re.compile(f"^(?:{pat})$", re.I)) for name, pat in units_map.items()]
+    return rx, unit_res
+
+
+def quantity(fragment: str, extra: dict | None = None) -> tuple[float | None, str | None]:
+    r"""Кількість та одиниця виміру в кінці опису.
+
+    extra:
+        units: словник назва_одиниці -> regex (наприклад: {"pack": "упаков\w*", "pcs": "шт\.?"})
+    """
+    extra = extra or {}
+    custom_units = extra.get("units")
+    if custom_units and isinstance(custom_units, dict):
+        merged = dict(DEFAULT_QUANTITY_UNITS)
+        merged.update({str(k): str(v) for k, v in custom_units.items()})
+        rules_key = tuple(sorted(merged.items()))
+    else:
+        rules_key = tuple(sorted(DEFAULT_QUANTITY_UNITS.items()))
+
+    rx, unit_res = _compile_quantity_rules(rules_key)
+    text = fragment or ""
     m = None
-    for m in _QTY_TAIL.finditer(fragment or ""):
+    for m in rx.finditer(text):
         pass
     if not m:
         return None, None
@@ -141,20 +201,14 @@ def quantity(fragment: str) -> tuple[float | None, str | None]:
         val = _num(m.group(1))
     except ValueError:
         return None, None
-    u = m.group(2).lower()
-    if u.startswith(("упаков", "пач", "пал")):
-        unit = "pack"
-    elif u.startswith("рул"):
-        unit = "roll"
-    elif u.startswith(("шт", "штук", "плит")):
-        unit = "pcs"
-    elif re.match(r"м\s*3|м\.?\s*куб", u):
-        unit = "m3"
-    elif re.match(r"м\s*2|м\.?\s*кв", u):
-        unit = "m2"
-    else:
-        unit = "m"
-    return val, unit
+
+    raw_unit = m.group(2).strip()
+    matched_unit = None
+    for name, unit_re in unit_res:
+        if unit_re.search(raw_unit):
+            matched_unit = name
+            break
+    return val, matched_unit or "m"
 
 
 def _section_groups(chain: str) -> list[list[float]]:
@@ -253,23 +307,23 @@ def apply_measures(fragment: str, fields: list[Field]) -> tuple[dict, dict, list
         if f.kind not in MEASURE_KINDS:
             continue
         if f.kind == "weight_kg":
-            val, extra_checks = weight_kg(fragment)
+            val, extra_checks = weight_kg(fragment, f.extra)
             checks.extend(extra_checks)
             if val is not None:
                 values[f.name] = val
                 sources[f.name] = "rule"
         elif f.kind == "volume_l":
-            val = volume_l(fragment)
+            val = volume_l(fragment, f.extra)
             if val is not None:
                 values[f.name] = val
                 sources[f.name] = "rule"
         elif f.kind == "pack_count":
-            val = pack_count(fragment)
+            val = pack_count(fragment, f.extra)
             if val is not None:
                 values[f.name] = val
                 sources[f.name] = "rule"
         elif f.kind == "color_ral":
-            val = color_ral(fragment)
+            val = color_ral(fragment, f.extra)
             if val is not None:
                 values[f.name] = val
                 sources[f.name] = "rule"
@@ -279,12 +333,12 @@ def apply_measures(fragment: str, fields: list[Field]) -> tuple[dict, dict, list
                 values[f.name] = val
                 sources[f.name] = "rule"
         elif f.kind == "length_m":
-            val = length_m(fragment)
+            val = length_m(fragment, f.extra)
             if val is not None:
                 values[f.name] = val
                 sources[f.name] = "rule"
         elif f.kind == "quantity":
-            val, unit = quantity(fragment)
+            val, unit = quantity(fragment, f.extra)
             if val is not None:
                 values[f.name] = val
                 sources[f.name] = "rule"

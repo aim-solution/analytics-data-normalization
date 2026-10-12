@@ -27,3 +27,18 @@ fields:
       Назва: [Аліас, Alias]
   "Вага за штуку, кг":
     kind: weight_kg
+    # Необов'язково: ігнорувати промо-вагу (наприклад, 'в подарунок')
+    ignore: 'в\s+подар'
+  # Інші підтримувані фізичні вимірники:
+  # Quantity:
+  #   kind: quantity
+  #   unit_column: Quantity unit
+  #   units:
+  #     pack: 'упаков\w*|пач\w*'
+  #     pcs: 'шт\.?|штук\w*'
+  #     roll: 'рул\w*'
+  # Volume:
+  #   kind: volume_l
+  # RAL:
+  #   kind: color_ral
+  #   colors: 'біл|сір|зелен|червон|мат'

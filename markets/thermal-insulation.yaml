@@ -46,3 +46,7 @@ fields:
   Quantity:
     kind: quantity
     unit_column: Quantity unit
+    units:
+      pack: 'упаков\w*|пач\w*|пал\w*'
+      roll: 'рул\w*'
+      pcs: 'шт\.?|штук\w*|плит\w*'
