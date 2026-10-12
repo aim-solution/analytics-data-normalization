@@ -1,0 +1,48 @@
+title: Теплоізоляція
+input:
+  sheet: 0
+  description: CCD_SD_TXT
+  hs_code: TV
+  keep:
+    - DATA
+    - M
+    - Y
+    - IM_EX
+    - KOL1
+    - USD
+    - UKR
+    - PART
+market:
+  hs_codes:
+    - "6806100000"
+    - "6806900000"
+    - "7019801000"
+    - "7019809000"
+    - "3925908000"
+    - "3921110000"
+  include: 'теплоізол|звукоізол|теплозвукоізол|мінерал\w*\s*ват|мінераловат|базальт|скловат|скловолокн|пінополістирол|екструдован|пінопласт|\bXPS\b|\bEPS\b|ізоляційн'
+  exclude: 'для нігт|субстрат|дек\.?\s*ковп'
+split: true
+fields:
+  Subbrand:
+    kind: brand
+    known:
+      IZOVAT: [IZOVAT, Izovat]
+      IZOVAT 100: [IZOVAT 100, Izovat 100]
+      IZOVAT Roof R70: [IZOVAT Roof R70, Izovat Roof R70]
+      Penoplex General 150: [Penoplex General 150, PNP, Пеноплекс]
+      PAROC WAS 50: [PAROC WAS 50]
+      PAROC: [PAROC, Paroc]
+      THERMOWOOL: [THERMOWOOL, Thermowool]
+      TechnoNICOL: [TechnoNICOL, ТЕХНОНІКОЛЬ, Технониколь]
+  dims:
+    kind: dims
+    thickness: "Thickness, mm"
+    width: "Width, mm"
+    length: "Length, mm"
+    thickness_range: [10, 400]
+    width_range: [100, 2000]
+    length_range: [200, 20000]
+  Quantity:
+    kind: quantity
+    unit_column: Quantity unit

@@ -3,9 +3,8 @@
 *.json.key
 service-account*.json
 
-# Результати прогонів, кеш і журнал review
-projects/*/cache/
-projects/*/var/
+# Результати прогонів і кеш розбору
+markets/*.cache.jsonl
 /var/
 
 # Робочі файли

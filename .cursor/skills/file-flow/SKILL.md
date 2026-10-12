@@ -1,9 +1,9 @@
 ---
 name: file-flow
 description: >-
-  Offline adn xlsx processing: raw file through project profile, description-based
-  fields, dimensions, delivery columns, new market setup. Use when the user
-  mentions adn, xlsx, description field, new market, or delivery run.
+  Offline adn xlsx processing: raw file through one market yaml, description-based
+  fields, clusters, optional LLM. Use when the user mentions adn, xlsx,
+  description field, new market, or parse.
 ---
 
 # File flow
