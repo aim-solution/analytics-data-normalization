@@ -1,0 +1,82 @@
+columns:
+  - Файл
+  - Рядок
+  - Місяць
+  - Рік
+  - Код УКТЗЕД
+  - Type
+  - Appointment
+  - Type of feed
+  - ТМ
+  - Номенклатура
+  - Вага за штуку, кг
+  - Кількість
+  - Вага, кг
+  - Вага, тонн
+enums: {}
+audit_columns:
+  - KD
+  - UA Company
+  - Foreign partner
+  - Date
+  - Month
+  - Year
+  - prod(sales)/ imp/exp
+  - HS Code
+  - Country of Producer/ Destination
+  - Producer holding
+  - Brand group
+  - Brand
+  - Subbrand
+  - Form type
+  - Product name
+  - Thickness, mm
+  - Width, mm
+  - Length, mm
+  - Quantity
+  - Quantity unit
+  - Declared density, kg/m3
+  - _ok
+  - _fix_subbrand
+  - _fix_alias
+  - _note
+  - _row_uid
+  - _source_file
+  - _source_row
+  - _item_index
+  - _item_text
+  - _source_description
+  - _track
+  - _confidence
+  - _flags
+review_columns:
+  - _ok
+  - _fix_subbrand
+  - _fix_alias
+  - _note
+  - _flags
+  - _confidence
+  - Subbrand
+  - Product name
+  - Type
+  - Form type
+  - Thickness, mm
+  - Width, mm
+  - Length, mm
+  - Quantity
+  - Quantity unit
+  - _item_text
+  - _source_description
+  - UA Company
+  - Foreign partner
+  - Date
+  - HS Code
+  - Country of Producer/ Destination
+  - Producer holding
+  - Brand group
+  - Brand
+  - Declared density, kg/m3
+  - _track
+  - _row_uid
+  - _source_row
+  - _item_index
