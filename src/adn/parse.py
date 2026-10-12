@@ -44,6 +44,12 @@ class Summary:
     phases: dict[str, float] = field(default_factory=dict)
 
 
+@dataclass
+class FixRow:
+    fields: dict[str, Any]
+    representative: str = ""
+
+
 def _merge(dst: Parsed, values: dict, sources: dict, checks: list[str] | None = None):
     for k, v in values.items():
         if v in EMPTY:
@@ -89,7 +95,7 @@ def _missing_checks(parsed: Parsed, columns: list[str]):
         parsed.checks.append("порожнє: " + ", ".join(missing))
 
 
-def load_fixes(path: Path, market: Market) -> dict[str, dict[str, Any]]:
+def load_fixes(path: Path, market: Market) -> dict[str, FixRow]:
     """Правки аналітика з аркуша unique попереднього виходу."""
     import openpyxl
     wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
@@ -102,7 +108,8 @@ def load_fixes(path: Path, market: Market) -> dict[str, dict[str, Any]]:
     pos = {h: i for i, h in enumerate(headers) if h}
     cols = [c for c in market.all_output_columns() if c in pos]
     cluster_i = pos.get("_cluster")
-    out: dict[str, dict[str, Any]] = {}
+    repr_i = pos.get("Представник")
+    out: dict[str, FixRow] = {}
     for row in it:
         if cluster_i is None:
             continue
@@ -114,8 +121,11 @@ def load_fixes(path: Path, market: Market) -> dict[str, dict[str, Any]]:
             val = row[pos[c]] if pos[c] < len(row) else None
             if val not in EMPTY:
                 fields[c] = val
+        representative = ""
+        if repr_i is not None and repr_i < len(row) and row[repr_i] not in EMPTY:
+            representative = str(row[repr_i])
         if fields:
-            out[str(key)] = fields
+            out[str(key)] = FixRow(fields=fields, representative=representative)
     wb.close()
     return out
 
@@ -172,7 +182,7 @@ def run(
     clusters: int = 300,
     sample: int | None = None,
     llm=None,
-    fixes: dict[str, dict] | None = None,
+    fixes: dict[str, FixRow] | None = None,
     output: str | Path | None = None,
     use_cache: bool = True,
     root: Path | None = None,
@@ -237,7 +247,7 @@ def run(
             src = {k: "cache" for k in (cached.get("fields") or {})}
             _merge(parsed, cached.get("fields") or {}, {**src, **(cached.get("sources") or {})})
         if fixes and cl.key in fixes:
-            for k, v in fixes[cl.key].items():
+            for k, v in fixes[cl.key].fields.items():
                 if v in EMPTY:
                     continue
                 parsed.fields[k] = v

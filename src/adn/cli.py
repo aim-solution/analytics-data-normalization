@@ -25,6 +25,15 @@ def _fail(msg: str, code: int = 2):
     raise typer.Exit(code)
 
 
+def _alias_word(n: int) -> str:
+    n10, n100 = n % 10, n % 100
+    if n10 == 1 and n100 != 11:
+        return "аліас"
+    if n10 in {2, 3, 4} and n100 not in {12, 13, 14}:
+        return "аліаси"
+    return "аліасів"
+
+
 @app.command("parse")
 def parse_cmd(
     input: Path = typer.Argument(..., exists=True, readable=True, help="сирий xlsx"),
@@ -33,6 +42,9 @@ def parse_cmd(
     sample: int | None = typer.Option(None, "--sample", help="розібрати лише N найбільших кластерів"),
     no_llm: bool = typer.Option(False, "--no-llm", help="тільки правила й ключові слова"),
     fixes: Path | None = typer.Option(None, "--fixes", help="попередній вихід.xlsx, аркуш unique"),
+    sync_yaml: bool = typer.Option(
+        False, "--sync-yaml", help="разом із --fixes: дописати нові аліаси брендів у yaml ринку"
+    ),
     output: Path | None = typer.Option(None, "--output", "-o", help="шлях xlsx"),
 ):
     """Розібрати колонку опису. Результат — один xlsx (result / unique / out_of_market)."""
@@ -63,6 +75,9 @@ def parse_cmd(
     except MarketError as e:
         _fail(str(e))
 
+    if sync_yaml and not fixes:
+        _fail("--sync-yaml потребує --fixes з попереднім виходом.xlsx")
+
     fix_map = None
     if fixes:
         if not fixes.exists():
@@ -71,6 +86,27 @@ def parse_cmd(
             fix_map = load_fixes(fixes, m)
         except Exception as e:  # noqa: BLE001
             _fail(f"не вдалося прочитати правки: {e}")
+
+    if sync_yaml:
+        from adn.sync_yaml import sync_market_yaml
+        try:
+            report = sync_market_yaml(m, fix_map or {})
+        except (OSError, ValueError) as e:
+            _fail(f"не вдалося оновити yaml ринку: {e}")
+        if report.added_count:
+            bits = ", ".join(f"{a.field}: {a.alias}" for a in report.added[:5])
+            extra = "…" if report.added_count > 5 else ""
+            console.print(
+                f"yaml     : +{report.added_count} "
+                f"{_alias_word(report.added_count)} ({bits}{extra}), "
+                f"пропущено {report.skipped_count}"
+            )
+        else:
+            console.print(f"yaml     : без змін, пропущено {report.skipped_count}")
+        try:
+            m = load_market(market)
+        except MarketError as e:
+            _fail(str(e))
 
     llm = None
     if no_llm:

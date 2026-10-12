@@ -17,6 +17,7 @@ def test_parse_help():
     assert "--market" in result.stdout
     assert "--clusters" in result.stdout
     assert "--no-llm" in result.stdout
+    assert "--sync-yaml" in result.stdout
 
 
 def test_parse_offline(tiny_market, pet_xlsx, tmp_path):
@@ -30,6 +31,44 @@ def test_parse_offline(tiny_market, pet_xlsx, tmp_path):
     assert result.exit_code == 0, result.stdout
     assert out.exists()
     assert "кластерів" in result.stdout
+
+
+def test_sync_yaml_requires_fixes(pet_xlsx, tiny_market, tmp_path):
+    result = runner.invoke(app, [
+        "parse", str(pet_xlsx),
+        "--market", str(tiny_market),
+        "--no-llm",
+        "--sync-yaml",
+        "--output", str(tmp_path / "out.xlsx"),
+    ])
+    assert result.exit_code == 2
+    assert "--fixes" in result.stdout
+
+
+def test_parse_sync_yaml_adds_brand(pet_xlsx, tiny_market, tmp_path):
+    from openpyxl import Workbook
+
+    prev = tmp_path / "prev.xlsx"
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "unique"
+    ws.append(["Представник", "ТМ", "_cluster"])
+    ws.append(["Whiskas пауч для котів", "Whiskas", "cl-new"])
+    wb.save(prev)
+    out = tmp_path / "out.xlsx"
+    result = runner.invoke(app, [
+        "parse", str(pet_xlsx),
+        "--market", str(tiny_market),
+        "--no-llm",
+        "--fixes", str(prev),
+        "--sync-yaml",
+        "--output", str(out),
+    ])
+    assert result.exit_code == 0, result.stdout
+    text = tiny_market.read_text(encoding="utf-8")
+    assert "Whiskas: [Whiskas]" in text
+    assert "yaml" in result.stdout
+    assert "Whiskas" in result.stdout
 
 
 def test_draft_when_market_missing(pet_xlsx, tmp_path):
