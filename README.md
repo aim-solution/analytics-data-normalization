@@ -4,7 +4,7 @@
 
 Рядки (сотні тисяч) стискаються до унікальних текстів, ті — до кластерів (той самий опис, інші цифри). Правила знімають вагу, об’єм і розміри з кожного тексту. LLM бачить лише представників найбільших кластерів.
 
-Версія **0.3.0**. Цикл команд (Що / Де / Коли / Як / Чому) — [docs/cli_workflow_guide.md](docs/cli_workflow_guide.md). Сценарій демо — [docs/handover.md](docs/handover.md).
+Версія **0.3.0**. Інструкція за кейсами — [docs/cli_workflow_guide.md](docs/cli_workflow_guide.md). Поточна реалізація — [docs/implementation.md](docs/implementation.md). Сценарій демо — [docs/handover.md](docs/handover.md).
 
 ## Встановлення
 
