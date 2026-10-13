@@ -583,7 +583,14 @@ def init_cmd(
             if f.kind == "brand":
                 console.print(f"  Брендів у '{f.name}': {len(f.known)} торгових марок з аліасами")
             elif f.kind == "values":
-                console.print(f"  Значень у '{f.name}': {len(f.values)} унікальних варіантів")
+                bits = [f"{len(f.values)} унікальних варіантів"]
+                if f.keywords:
+                    bits.append(f"keywords: {len(f.keywords)}")
+                if f.default not in (None, ""):
+                    bits.append(f"default: {f.default}")
+                console.print(f"  Значень у '{f.name}': {', '.join(bits)}")
+                if f.keyword_note:
+                    console.print(f"    [dim]{f.keyword_note}[/dim]")
     else:
         console.print(
             f"[green]✓ Створено конфігурацію ринку:[/green] {_display_path(output)} (режим: сирий файл)",
@@ -608,7 +615,7 @@ def init_cmd(
     console.print(
         "\n[bold yellow]Наступні кроки:[/bold yellow]\n"
         f"1. Відкрийте {_display_path(output)} та перевірте include, hs_codes і keep.\n"
-        "2. За потреби допишіть keywords / known у fields.\n"
+        "2. Перевірте keywords і known у fields; прогалини допишіть вручну.\n"
         f"3. Запустіть розбір: [bold]adn parse <файл> -m {_market_arg(output)}[/bold]",
         soft_wrap=True,
         highlight=False,

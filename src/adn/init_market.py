@@ -12,6 +12,7 @@ from adn.group import fold
 from adn.market import KNOWN_KINDS, MEASURE_KINDS, MarketError
 from adn.source import ResolvedSource, detect_source_kind, resolve_source
 from adn.sync_yaml import _norm_phonetic, _translit_to_lat, _words, extract_alias
+from adn.value_keywords import ValueKeywordResult, induce_value_keywords
 
 INIT_PROMPT = """Ти допомагаєш ініціалізувати конфігурацію ринку для нормалізації товарних описів.
 Тобі надано назву аркуша, список заголовків колонок та зразок кількох рядків таблиці.
@@ -108,6 +109,15 @@ GOLD_ALIAS_PROMPT = """Ти експерт з нормалізації това�
 {data_json}
 """
 
+VALUE_KEYWORD_PROMPT = """Ти допомагаєш зіставити категоріальні мітки еталону з фрагментами товарного опису.
+Для кожної мітки запропонуй короткі основи слів (3–12 літер), які стоять на початку слова в описах цієї мітки і майже не трапляються в описах інших міток того самого поля.
+Не пропонуй торгові марки, власні назви, числа й одиниці виміру.
+Якщо стійкої основи не видно — поверни порожній список.
+Поверни виключно JSON: поле → мітка → список основ. Без пояснень і markdown.
+
+{data_json}
+"""
+
 
 @dataclass
 class ColumnSpec:
@@ -132,6 +142,9 @@ class InitializedField:
     kind: str
     values: list[str] = field(default_factory=list)
     known: dict[str, list[str]] = field(default_factory=dict)
+    keywords: dict[str, str] = field(default_factory=dict)
+    default: Any = None
+    keyword_note: str = ""
     extra: dict[str, Any] = field(default_factory=dict)
 
 
@@ -495,6 +508,87 @@ def refine_gold_aliases_with_llm(
                 out.setdefault(matched_b, []).extend(valid_aliases)
 
     return out
+
+
+def _suggest_value_stems(llm: Any, results: dict[str, ValueKeywordResult]) -> dict[str, dict[str, list[str]]]:
+    """Один виклик: додаткові основи для values. Далі їх перевіряє та сама статистика."""
+    if not results or not llm or getattr(llm, "name", None) in {"none", "noop", None}:
+        return {}
+    payload = []
+    allowed: dict[str, set[str]] = {}
+    for name, res in results.items():
+        if not res.samples:
+            continue
+        allowed[name] = set(res.samples)
+        payload.append({
+            "field": name,
+            "labels": {lab: {"samples": samples} for lab, samples in res.samples.items()},
+        })
+    if not payload:
+        return {}
+    raw = _call_llm_json(llm, VALUE_KEYWORD_PROMPT.format(
+        data_json=json.dumps(payload, ensure_ascii=False),
+    ))
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, dict[str, list[str]]] = {}
+    for field_name, labels in raw.items():
+        if field_name not in allowed or not isinstance(labels, dict):
+            continue
+        cleaned: dict[str, list[str]] = {}
+        for lab, stems in labels.items():
+            if lab not in allowed[field_name] or not isinstance(stems, list):
+                continue
+            vals = [str(item).strip() for item in stems if str(item).strip()]
+            if vals:
+                cleaned[str(lab)] = vals[:8]
+        if cleaned:
+            out[str(field_name)] = cleaned
+    return out
+
+
+def _learn_value_keywords(
+    data: list,
+    proposal: MarketSchemaProposal,
+    desc_idx: int | None,
+    field_indices: dict[str, int],
+    llm: Any = None,
+) -> dict[str, ValueKeywordResult]:
+    if desc_idx is None:
+        return {}
+    brand_idx = next(
+        (field_indices[f.name] for f in proposal.fields
+         if f.kind == "brand" and f.name in field_indices),
+        None,
+    )
+    cached: dict[str, list[tuple[str, str, str]]] = {}
+    results: dict[str, ValueKeywordResult] = {}
+    for f in proposal.fields:
+        if f.kind != "values" or f.name not in field_indices:
+            continue
+        idx = field_indices[f.name]
+        pairs: list[tuple[str, str, str]] = []
+        for raw in data[1:]:
+            if not raw:
+                continue
+            row = list(raw) if not isinstance(raw, list) else raw
+            if idx >= len(row):
+                continue
+            label = str(row[idx] or "").strip()
+            if not label:
+                continue
+            desc = str(row[desc_idx] or "").strip() if desc_idx < len(row) else ""
+            brand = ""
+            if brand_idx is not None and brand_idx < len(row) and row[brand_idx] not in (None, ""):
+                brand = str(row[brand_idx]).strip()
+            pairs.append((desc, label, brand))
+        cached[f.name] = pairs
+        results[f.name] = induce_value_keywords(pairs)
+    suggested = _suggest_value_stems(llm, results)
+    for name, stems in suggested.items():
+        if stems and name in cached:
+            results[name] = induce_value_keywords(cached[name], extra_stems=stems)
+    return results
 
 
 def _format_sample_descriptions(descriptions: list[str]) -> str:
@@ -1270,6 +1364,11 @@ def scan_gold_dataset(
 
         field_brand_known[fname] = brand_known
 
+    learned_values = _learn_value_keywords(data, proposal, desc_idx, field_indices, llm=llm)
+    keyword_warnings = [
+        f"{name}: {res.warning}" for name, res in learned_values.items() if res.warning
+    ]
+
     # Складання наповнених полів
     initialized_fields = []
     for f in proposal.fields:
@@ -1291,8 +1390,16 @@ def scan_gold_dataset(
             common_vals = [
                 v for v, _cnt in values_sets.get(f.name, Counter()).most_common()
             ]
+            learned = learned_values.get(f.name)
             initialized_fields.append(
-                InitializedField(name=f.name, kind=f.kind, values=common_vals)
+                InitializedField(
+                    name=f.name,
+                    kind=f.kind,
+                    values=common_vals,
+                    keywords=dict(learned.keywords) if learned else {},
+                    default=learned.default if learned else None,
+                    keyword_note=learned.note if learned else "",
+                )
             )
         else:
             if f.kind == "section":
@@ -1341,6 +1448,7 @@ def scan_gold_dataset(
         split=is_customs,
         include="",
         mode="gold",
+        warnings=keyword_warnings,
     )
 
 
@@ -1416,6 +1524,14 @@ def dump_market_yaml(data: MarketBootstrapData) -> str:
         elif f.kind == "values":
             v_str = json.dumps(f.values, ensure_ascii=False)
             lines.append(f"    values: {v_str}")
+            if f.default not in (None, ""):
+                lines.append(f"    default: {json.dumps(f.default, ensure_ascii=False)}")
+            if f.keywords:
+                lines.append("    keywords:")
+                for val, pat in f.keywords.items():
+                    val_s = json.dumps(val, ensure_ascii=False)
+                    pat_s = json.dumps(pat, ensure_ascii=False)
+                    lines.append(f"      {val_s}: {pat_s}")
         elif f.kind in MEASURE_KINDS:
             lines.append(f"    kind: {f.kind}")
             if f.extra:
