@@ -14,7 +14,11 @@ Do **not** hardcode market names, brands, or product lists in this skill.
 
 ## Focus: description field
 
-Primary source of truth is the nomenclature / description column from `input.description`.
+Primary source of truth is the nomenclature / description column from
+`input.description`. Raw extracts have stable headers, so `adn init` defaults
+that column from a source template: VAT (`Номенклатура товарів/послуг`) or
+customs (`CCD_SD_TXT`). Templates are not full markets — `fields` / `include`
+stay per product yaml.
 
 Attributes come **from that text** via `fields` in the market yaml — never by
 copying analyst answer columns (gold / highlighted cells).

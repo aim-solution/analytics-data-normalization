@@ -10,6 +10,7 @@ from typing import Any
 
 from adn.group import fold
 from adn.market import KNOWN_KINDS, MEASURE_KINDS, MarketError
+from adn.source import ResolvedSource, detect_source_kind, resolve_source
 from adn.sync_yaml import _words, extract_alias
 
 INIT_PROMPT = """Ти допомагаєш ініціалізувати конфігурацію ринку для нормалізації товарних описів.
@@ -117,6 +118,8 @@ class MarketBootstrapData:
     split: bool = False
     include: str = ""
     mode: str = "gold"
+    keep_omitted: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
 
 
 RAW_PATTERNS = [
@@ -137,6 +140,35 @@ RAW_PATTERNS = [
 ]
 RAW_RX = re.compile("|".join(RAW_PATTERNS), re.I)
 
+# Колонки, які варто лишити в result: дата, кількість, ціна одиниці, вага/вартість партії.
+SHORT_KEEP_RX = re.compile(
+    r"дата\s*виписки"
+    r"|^(?:місяць|рік|month|year|date|дата|data|m|y)$"
+    r"|кількість\s*\("
+    r"|^(?:кількість|kol1)$"
+    r"|ціна\s*постачання\s*одиниці\s*товару"
+    r"|^ціна$"
+    r"|^(?:вага,\s*кг|netto)$"
+    r"|^(?:вартість,\s*грн|usd|uah|ukr|im_ex|part)$",
+    re.I,
+)
+
+_INCLUDE_WORD = re.compile(r"[^\W\d_]{4,}", re.U)
+_INCLUDE_UNIT = re.compile(
+    r"^(?:кг|kg|г|g|мм|mm|см|cm|м|m|л|l|шт|pcs|грн|uah|usd|тонн\w*)$",
+    re.I,
+)
+_INCLUDE_STOP = {
+    "для", "та", "або", "and", "the", "with", "без", "від", "при", "що", "як",
+    "цей", "ця", "ці", "під", "над", "про", "товар", "послуг", "послуга",
+    "назва", "опис", "код", "упаков", "упаковка",
+}
+
+_MONITOR_HEADERS = {
+    "brand", "product name", "hs code", "subbrand", "form type",
+    "ua company", "brand group", "producer holding", "foreign partner",
+}
+
 
 def is_customs_source(headers: list[str], description: str) -> bool:
     """Визначає, чи є файл митною декларацією (ВМД / Імпорт / Експорт)."""
@@ -154,6 +186,114 @@ def is_customs_source(headers: list[str], description: str) -> bool:
         if "ДЕКЛАРАЦ" in h or "ВМД" in h or "МИТН" in h:
             return True
     return False
+
+
+def is_monitoring_source(headers: list[str]) -> bool:
+    """Зібраний моніторинг (Brand / Product name), не накладна і не ВМД."""
+    if is_customs_source(headers, ""):
+        return False
+    joined = " ".join(str(h).lower() for h in headers if h)
+    if any(w in joined for w in ("номенклатур", "уктзед", "продавець", "єрпн", "податков")):
+        return False
+    names = {str(h).strip().lower() for h in headers if h}
+    hits = sum(1 for h in names if h in _MONITOR_HEADERS or h.startswith("volume"))
+    return hits >= 2
+
+
+def overlay_source_template(
+    proposal: MarketSchemaProposal, src: ResolvedSource
+) -> list[str]:
+    """Канонічний опис / код / keep з шаблону ПДВ або митниці. Технічне не стає fields."""
+    if src.kind == "unknown":
+        return []
+    if src.description:
+        proposal.description = src.description
+    if src.hs_code:
+        proposal.hs_code = src.hs_code
+    omitted = [c for c in proposal.keep if c not in src.keep]
+    proposal.keep = list(src.keep)
+    skip = {proposal.description, proposal.hs_code, *src.keep}
+    proposal.fields = [
+        f
+        for f in proposal.fields
+        if f.name not in skip and not RAW_RX.search(str(f.name).strip())
+    ]
+    return omitted
+
+
+def select_keep_columns(keep: list[str]) -> tuple[list[str], list[str]]:
+    """Короткий keep для result; решту технічних колонок відкладає."""
+    short, omitted = [], []
+    for h in keep:
+        if SHORT_KEEP_RX.search(str(h).strip()):
+            short.append(h)
+        else:
+            omitted.append(h)
+    if not short and keep:
+        return list(keep), []
+    return short, omitted
+
+
+def select_hs_prefixes(counter: Counter[str]) -> tuple[list[str], str | None]:
+    """Лишає коди, лише якщо є явний домінант (≥50%). Інакше аналітик впише сам."""
+    if not counter:
+        return [], None
+    total = sum(counter.values())
+    ranked = counter.most_common()
+    top_share = ranked[0][1] / total
+    if top_share < 0.5:
+        preview = ", ".join(f"{c} {n / total:.0%}" for c, n in ranked[:4])
+        return [], f"коди УКТЗЕД неоднорідні ({preview}) — впишіть market.hs_codes вручну"
+    picked: list[str] = []
+    cum = 0
+    for code, n in ranked[:5]:
+        share = n / total
+        if picked and share < 0.15:
+            break
+        picked.append(code)
+        cum += n
+        if cum / total >= 0.9 or len(picked) >= 3:
+            break
+    return picked, None
+
+
+def draft_title_and_include(descriptions: list[str], max_terms: int = 8) -> tuple[str, str]:
+    """Чернетка title/include з частих токенів опису (без прив'язки до ринку)."""
+    if not descriptions:
+        return "Новий ринок", ""
+    df: Counter[str] = Counter()
+    surface: dict[str, Counter[str]] = {}
+    n = len(descriptions)
+    for d in descriptions:
+        seen: set[str] = set()
+        for m in _INCLUDE_WORD.finditer(str(d).lower()):
+            tok = m.group(0)
+            if _INCLUDE_UNIT.match(tok) or tok in _INCLUDE_STOP:
+                continue
+            key = fold(tok)
+            if len(key) < 4:
+                continue
+            if key not in seen:
+                df[key] += 1
+                seen.add(key)
+            surface.setdefault(key, Counter())[tok] += 1
+    terms: list[str] = []
+    for key, c in df.most_common():
+        share = c / n
+        if share < 0.12:
+            continue
+        word = surface[key].most_common(1)[0][0]
+        terms.append(word)
+        if len(terms) >= max_terms:
+            break
+    include = "|".join(re.escape(t) for t in terms)
+    title = "Новий ринок"
+    if df:
+        top_key, top_c = df.most_common(1)[0]
+        if top_c / n >= 0.28:
+            top_word = surface[top_key].most_common(1)[0][0]
+            title = top_word[0].upper() + top_word[1:]
+    return title, include
 
 
 def detect_dataset_mode(
@@ -328,6 +468,10 @@ def propose_raw_fields_with_llm(
                     vals = [str(v) for v in (f.get("values") or []) if str(v).strip()]
                     fields.append(InitializedField(name=fname, kind=kind, values=vals))
                 if fields:
+                    if not include_hint:
+                        _title, include_hint = draft_title_and_include(descriptions)
+                        if title in {"", "Новий ринок"}:
+                            title = _title
                     return title, include_hint, fields
             except (json.JSONDecodeError, ValueError):
                 pass
@@ -337,6 +481,7 @@ def propose_raw_fields_with_llm(
 
 def _heuristic_raw_fields(descriptions: list[str]) -> tuple[str, str, list[InitializedField]]:
     """Евристичний шаблон полів для сирого ринку."""
+    title, include = draft_title_and_include(descriptions)
     fields = [
         InitializedField(name="ТМ", kind="brand", known={}),
         InitializedField(name="Type", kind="values", values=[]),
@@ -347,7 +492,7 @@ def _heuristic_raw_fields(descriptions: list[str]) -> tuple[str, str, list[Initi
         fields.append(InitializedField(name="Вага за штуку, кг", kind="weight_kg"))
     if has_dims:
         fields.append(InitializedField(name="Товщина, мм", kind="thickness_mm"))
-    return "Новий ринок", "", fields
+    return title, include, fields
 
 
 def _parse_proposal_dict(
@@ -468,31 +613,21 @@ def _infer_measure_kind(header: str) -> str:
 def _heuristic_schema_proposal(
     headers: list[str], sample: list[list[Any]], sheet_name: Any
 ) -> MarketSchemaProposal:
-    """Евристичний фолбек без LLM (на основі структури даних і типів значень, без хардкоду ринків)."""
-    desc = None
-    for h in headers:
-        hl = h.lower()
-        if any(w in hl for w in ("номенклатур", "опис", "ccd_sd", "description")):
-            desc = h
-            break
-    if not desc:
-        desc = headers[0] if headers else "Опис"
+    """Евристичний фолбек без LLM. Опис/код/keep — з канонічного шаблону ПДВ або митниці."""
+    from adn.read import guess_description, guess_hs
 
-    hs = None
-    for h in headers:
-        hl = h.lower()
-        if "уктзед" in hl or hl in {"tv", "hs", "hs_code", "hs code", "tnved"}:
-            hs = h
-            break
-
-    keep = []
+    src = resolve_source(headers)
+    desc = src.description or guess_description(headers, sample) or (headers[0] if headers else "Опис")
+    hs = src.hs_code or guess_hs(headers)
+    keep = list(src.keep) if src.kind != "unknown" else []
     fields = []
     for h in headers:
-        if h in {desc, hs}:
+        if h in {desc, hs} or h in keep:
             continue
         hl = h.lower()
         if RAW_RX.search(h.strip()):
-            keep.append(h)
+            if src.kind == "unknown":
+                keep.append(h)
             continue
 
         # Збираємо непорожні значення з вибірки рядків для аналізу типів даних
@@ -539,6 +674,8 @@ def bootstrap_raw_dataset(
     keep: list[str],
     sample_descriptions: list[str],
     llm: Any = None,
+    split: bool | None = None,
+    canonical_keep: bool = False,
 ) -> MarketBootstrapData:
     """Створює конфігурацію ринку для сирого файлу (без розмітки аналітика)."""
     from adn.read import _index_headers, _sheet_rows
@@ -546,11 +683,13 @@ def bootstrap_raw_dataset(
     all_headers = [description, *keep]
     if hs_code:
         all_headers.append(hs_code)
-    is_customs = is_customs_source(all_headers, description)
+    is_customs = is_customs_source(all_headers, description) if split is None else split
+    from_template = canonical_keep or detect_source_kind(all_headers) != "unknown"
 
     title, include_hint, fields = propose_raw_fields_with_llm(sample_descriptions, llm=llm)
 
     selected_hs: list[str] = []
+    warnings: list[str] = []
     rows_scanned = 0
     if hs_code:
         _name, data = _sheet_rows(path, sheet)
@@ -573,20 +712,20 @@ def bootstrap_raw_dataset(
                                 pref = hs_clean[:6] if len(hs_clean) >= 6 else hs_clean[:4]
                                 hs_counter[pref] += 1
                 if hs_counter:
-                    total = sum(hs_counter.values())
-                    cum = 0
-                    for code, cnt in hs_counter.most_common(5):
-                        selected_hs.append(code)
-                        cum += cnt
-                        if cum / total >= 0.75 or len(selected_hs) >= 3:
-                            break
+                    selected_hs, hs_warn = select_hs_prefixes(hs_counter)
+                    if hs_warn:
+                        warnings.append(hs_warn)
 
+    if from_template:
+        short_keep, omitted = list(keep), []
+    else:
+        short_keep, omitted = select_keep_columns(keep)
     proposal = MarketSchemaProposal(
         title=title,
         sheet=sheet,
         description=description,
         hs_code=hs_code,
-        keep=keep,
+        keep=short_keep,
         fields=[ColumnSpec(name=f.name, kind=f.kind) for f in fields],
     )
     return MarketBootstrapData(
@@ -598,6 +737,8 @@ def bootstrap_raw_dataset(
         split=is_customs,
         include=include_hint,
         mode="raw",
+        keep_omitted=omitted,
+        warnings=warnings,
     )
 
 
@@ -616,10 +757,14 @@ def scan_gold_dataset(
     headers = list(data[0])
     pos = _index_headers(headers)
 
-    all_headers = [proposal.description, *proposal.keep]
-    if proposal.hs_code:
-        all_headers.append(proposal.hs_code)
-    is_customs = is_customs_source(all_headers, proposal.description)
+    src = resolve_source(headers)
+    if src.kind != "unknown":
+        is_customs = src.split
+    else:
+        all_headers = [proposal.description, *proposal.keep]
+        if proposal.hs_code:
+            all_headers.append(proposal.hs_code)
+        is_customs = is_customs_source(all_headers, proposal.description)
 
     desc_idx = pos.get(proposal.description)
     hs_idx = pos.get(proposal.hs_code) if proposal.hs_code else None
@@ -776,6 +921,12 @@ def dump_market_yaml(data: MarketBootstrapData) -> str:
             lines.append(f"    - {json.dumps(k, ensure_ascii=False)}")
     else:
         lines.append("  keep: []")
+    if data.keep_omitted:
+        preview = ", ".join(data.keep_omitted[:4])
+        extra = "…" if len(data.keep_omitted) > 4 else ""
+        lines.append(
+            f"  # пропущено з keep ({len(data.keep_omitted)}): {preview}{extra}"
+        )
 
     lines.append("market:")
     if data.hs_codes:
@@ -786,11 +937,12 @@ def dump_market_yaml(data: MarketBootstrapData) -> str:
         lines.append("  hs_codes: []")
 
     inc_val = json.dumps(data.include, ensure_ascii=False) if data.include else '""'
-    comment = (
-        "  # обов'язково додайте ключові слова через | (наприклад: \"собак|кіш|дог\")"
-        if not data.include
-        else "  # ключові слова ринку"
-    )
+    if not data.include:
+        comment = "  # порожній include: parse не відсіє за словами опису"
+    elif data.mode == "raw":
+        comment = "  # чернетка з описів — перевірте перед parse"
+    else:
+        comment = "  # ключові слова ринку"
     lines.append(f"  include: {inc_val}{comment}")
     lines.append('  exclude: ""')
 

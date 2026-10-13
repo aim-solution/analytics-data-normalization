@@ -236,17 +236,33 @@ def load_market(path: str | Path) -> Market:
     )
 
 
-def draft_yaml(*, title: str, sheet: Any, description: str, hs_code: str | None) -> str:
+def draft_yaml(
+    *,
+    title: str,
+    sheet: Any,
+    description: str,
+    hs_code: str | None,
+    keep: list[str] | None = None,
+    split: bool = False,
+) -> str:
     sheet_s = json.dumps(sheet, ensure_ascii=False)
     desc_s = json.dumps(description, ensure_ascii=False)
     hs_s = json.dumps(hs_code, ensure_ascii=False) if hs_code else "null"
+    keep_cols = keep or []
+    if keep_cols:
+        keep_block = "  keep:\n" + "\n".join(
+            f"    - {json.dumps(k, ensure_ascii=False)}" for k in keep_cols
+        )
+    else:
+        keep_block = "  keep: []"
+    split_s = "true" if split else "false"
     return (
         f"title: {title or 'Новий ринок'}\n"
         f"input:\n"
         f"  sheet: {sheet_s}\n"
         f"  description: {desc_s}\n"
         f"  hs_code: {hs_s}\n"
-        f"  keep: []\n"
+        f"{keep_block}\n"
         f"market:\n"
         f"  # префікси коду УКТЗЕД; порожній список — не фільтрувати за кодом\n"
         f"  hs_codes: []\n"
@@ -255,7 +271,7 @@ def draft_yaml(*, title: str, sheet: Any, description: str, hs_code: str | None)
         f"# false — один рядок = одна позиція (накладні).\n"
         f"# true — кілька товарів в одному описі (митні декларації).\n"
         f"# або: {{mode: single, footer_cut: ';\\\\s*GTIN|;\\\\s*IDBY'}}\n"
-        f"split: false\n"
+        f"split: {split_s}\n"
         f"fields:\n"
         f"  # Type:\n"
         f"  #   values: [Приклад]\n"

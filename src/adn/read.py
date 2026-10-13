@@ -153,13 +153,29 @@ def peek_headers(path: str | Path, sheet=0, sample_rows: int = 40) -> tuple[Any,
 
 
 def guess_description(headers: list, sample: list[list]) -> str | None:
-    named = []
-    for h in headers:
+    from adn.source import resolve_source
+
+    src = resolve_source(headers)
+    if src.kind != "unknown":
+        return src.description
+
+    ranked: list[tuple[int, int, Any]] = []
+    for i, h in enumerate(headers):
         s = str(h or "").lower()
-        if any(w in s for w in ("номенклатур", "опис", "ccd_sd", "description", "name_prim")):
-            named.append(h)
-    if named:
-        return named[0]
+        if "номенклатур" in s or "ccd_sd" in s:
+            prio = 0
+        elif "product name" in s or s in {"description"}:
+            prio = 1
+        elif "опис" in s:
+            prio = 2
+        elif "name_prim" in s:
+            prio = 3
+        else:
+            continue
+        ranked.append((prio, i, h))
+    if ranked:
+        ranked.sort()
+        return ranked[0][2]
     best, best_score = None, -1
     for i, h in enumerate(headers):
         if h is None:
@@ -175,6 +191,11 @@ def guess_description(headers: list, sample: list[list]) -> str | None:
 
 
 def guess_hs(headers: list) -> str | None:
+    from adn.source import resolve_source
+
+    src = resolve_source(headers)
+    if src.kind != "unknown":
+        return src.hs_code
     for h in headers:
         s = str(h or "").lower().strip()
         if "уктзед" in s or "тнзед" in s or "тнвэд" in s:

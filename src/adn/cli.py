@@ -14,12 +14,17 @@ from adn.init_market import (
     detect_dataset_mode,
     dump_market_yaml,
     is_customs_source,
+    is_monitoring_source,
+    overlay_source_template,
     propose_schema_with_llm,
     scan_gold_dataset,
+    select_keep_columns,
 )
 from adn.market import MarketError, draft_yaml, load_market
-from adn.parse import load_fixes, run
+from adn.merge import MergeError, merge_workbooks
+from adn.parse import Summary, load_fixes, run
 from adn.read import guess_description, guess_hs, peek_headers
+from adn.source import resolve_source
 
 app = typer.Typer(
     add_completion=False,
@@ -43,9 +48,54 @@ def _alias_word(n: int) -> str:
     return "аліасів"
 
 
+def _validate_xlsx(path: Path) -> None:
+    if path.suffix.lower() != ".xlsx" and not str(path).endswith(".xlsx"):
+        _fail(f"потрібен файл .xlsx: {path.name}")
+    if path.name.startswith("~$"):
+        _fail("це тимчасовий файл Excel, закрийте книгу і вкажіть оригінал")
+
+
+def _print_sync_yaml(report) -> None:
+    from collections import Counter
+
+    reasons = Counter(s.reason for s in report.skipped)
+    skip_bit = ""
+    if reasons:
+        skip_bit = " (" + ", ".join(f"{k}: {v}" for k, v in reasons.most_common()) + ")"
+    if report.added_count:
+        bits = ", ".join(f"{a.field}: {a.alias}" for a in report.added[:5])
+        extra = "…" if report.added_count > 5 else ""
+        console.print(
+            f"yaml     : +{report.added_count} "
+            f"{_alias_word(report.added_count)} ({bits}{extra}), "
+            f"пропущено {report.skipped_count}{skip_bit}"
+        )
+    else:
+        console.print(f"yaml     : без змін, пропущено {report.skipped_count}{skip_bit}")
+
+
+def _print_parse_summary(title: str, market_path: Path, file_name: str, summary: Summary, *, no_llm: bool, llm) -> None:
+    console.print(f"[bold]{title}[/bold]  ({market_path})")
+    console.print(f"файл     : {file_name}")
+    console.print(
+        f"рядків   : {summary.rows}   ринок: {summary.in_market}   поза: {summary.out_of_market}"
+    )
+    console.print(f"текстів  : {summary.texts}   кластерів: {summary.clusters}")
+    if not no_llm and llm and getattr(llm, "name", "none") != "none":
+        console.print(
+            f"LLM      : {summary.llm_clusters} кластерів = "
+            f"{summary.llm_coverage:.1%} рядків, {summary.llm_calls} викликів"
+        )
+    else:
+        console.print("LLM      : вимкнено")
+    phases = "  ".join(f"{k} {v:.1f}с" for k, v in summary.phases.items())
+    console.print(f"час      : {phases}")
+    console.print(f"запис    : {summary.output}  ({summary.result_rows} рядків result)")
+
+
 @app.command("parse")
 def parse_cmd(
-    input: Path = typer.Argument(..., exists=True, readable=True, help="сирий xlsx"),
+    inputs: list[Path] = typer.Argument(..., exists=True, readable=True, help="сирий xlsx (можна кілька файлів)"),
     market: Path = typer.Option(..., "--market", "-m", help="файл ринку yaml"),
     clusters: int = typer.Option(300, "--clusters", help="скільки найбільших кластерів віддати в LLM"),
     sample: int | None = typer.Option(None, "--sample", help="розібрати лише N найбільших кластерів"),
@@ -56,28 +106,39 @@ def parse_cmd(
     ),
     output: Path | None = typer.Option(None, "--output", "-o", help="шлях xlsx"),
 ):
-    """Розібрати колонку опису. Результат — один xlsx (result / unique / out_of_market)."""
+    """Розібрати колонку опису. Кілька файлів — parse кожного і зшити в --output."""
     load_env()
-    if not str(input).endswith(".xlsx") and input.suffix.lower() != ".xlsx":
-        _fail("потрібен файл .xlsx")
-    if input.name.startswith("~$"):
-        _fail("це тимчасовий файл Excel, закрийте книгу і вкажіть оригінал")
+    for path in inputs:
+        _validate_xlsx(path)
+    first = inputs[0]
 
     if not market.exists():
+        if len(inputs) > 1:
+            _fail("спочатку створіть ринок (adn init) — чернетка пишеться лише з одного файла")
         try:
             from adn.read import find_largest_sheet
-            best_sheet, _ = find_largest_sheet(input)
-            sheet_name, headers, sample_rows = peek_headers(input, best_sheet)
+            best_sheet, _ = find_largest_sheet(first)
+            sheet_name, headers, sample_rows = peek_headers(first, best_sheet)
         except Exception:  # noqa: BLE001
             try:
-                sheet_name, headers, sample_rows = peek_headers(input, 0)
+                sheet_name, headers, sample_rows = peek_headers(first, 0)
             except Exception as e:  # noqa: BLE001
                 _fail(f"не вдалося прочитати шапку файла: {e}")
-        desc = guess_description(headers, sample_rows) or (headers[0] if headers else "Опис")
-        hs = guess_hs(headers)
+        src = resolve_source(headers)
+        desc = src.description or guess_description(headers, sample_rows) or (
+            headers[0] if headers else "Опис"
+        )
+        hs = src.hs_code or guess_hs(headers)
         market.parent.mkdir(parents=True, exist_ok=True)
         market.write_text(
-            draft_yaml(title=market.stem, sheet=sheet_name, description=str(desc), hs_code=hs),
+            draft_yaml(
+                title=market.stem,
+                sheet=sheet_name,
+                description=str(desc),
+                hs_code=hs,
+                keep=src.keep,
+                split=src.split,
+            ),
             encoding="utf-8",
         )
         console.print(f"Чернетка ринку: {market} (аркуш: {sheet_name})")
@@ -91,6 +152,8 @@ def parse_cmd(
 
     if sync_yaml and not fixes:
         _fail("--sync-yaml потребує --fixes з попереднім виходом.xlsx")
+    if len(inputs) > 1 and output is None:
+        _fail("кілька вхідних файлів потребують --output")
 
     fix_map = None
     if fixes:
@@ -107,16 +170,7 @@ def parse_cmd(
             report = sync_market_yaml(m, fix_map or {})
         except (OSError, ValueError) as e:
             _fail(f"не вдалося оновити yaml ринку: {e}")
-        if report.added_count:
-            bits = ", ".join(f"{a.field}: {a.alias}" for a in report.added[:5])
-            extra = "…" if report.added_count > 5 else ""
-            console.print(
-                f"yaml     : +{report.added_count} "
-                f"{_alias_word(report.added_count)} ({bits}{extra}), "
-                f"пропущено {report.skipped_count}"
-            )
-        else:
-            console.print(f"yaml     : без змін, пропущено {report.skipped_count}")
+        _print_sync_yaml(report)
         try:
             m = load_market(market)
         except MarketError as e:
@@ -135,34 +189,51 @@ def parse_cmd(
             from adn.llm import NoopLLM
             llm = NoopLLM()
 
-    try:
-        summary = run(
-            input, m,
-            clusters=clusters,
-            sample=sample,
-            llm=llm,
-            fixes=fix_map,
-            output=output,
-        )
-    except (MarketError, RuntimeError, ValueError) as e:
-        _fail(str(e))
+    if len(inputs) == 1:
+        try:
+            summary = run(
+                first, m,
+                clusters=clusters,
+                sample=sample,
+                llm=llm,
+                fixes=fix_map,
+                output=output,
+            )
+        except (MarketError, RuntimeError, ValueError) as e:
+            _fail(str(e))
+        _print_parse_summary(m.title, m.path, first.name, summary, no_llm=no_llm, llm=llm)
+        return
 
-    console.print(f"[bold]{m.title}[/bold]  ({m.path})")
-    console.print(f"файл     : {input.name}")
+    import tempfile
+
+    part_paths: list[Path] = []
+    with tempfile.TemporaryDirectory(prefix="adn-parse-") as tmp:
+        tmp_dir = Path(tmp)
+        for i, path in enumerate(inputs, start=1):
+            part_out = tmp_dir / f"part{i}.xlsx"
+            try:
+                summary = run(
+                    path, m,
+                    clusters=clusters,
+                    sample=sample,
+                    llm=llm,
+                    fixes=fix_map,
+                    output=part_out,
+                )
+            except (MarketError, RuntimeError, ValueError) as e:
+                _fail(f"{path.name}: {e}")
+            _print_parse_summary(m.title, m.path, path.name, summary, no_llm=no_llm, llm=llm)
+            part_paths.append(part_out)
+        try:
+            merged = merge_workbooks(part_paths, output)
+        except MergeError as e:
+            _fail(str(e))
     console.print(
-        f"рядків   : {summary.rows}   ринок: {summary.in_market}   поза: {summary.out_of_market}"
+        f"[green]✓ Зшито {merged.files} файли:[/green] {merged.output}\n"
+        f"  result: {merged.result_rows:,} рядків   "
+        f"unique: {merged.unique_rows:,} кластерів   "
+        f"out_of_market: {merged.dropped_groups:,} груп"
     )
-    console.print(f"текстів  : {summary.texts}   кластерів: {summary.clusters}")
-    if not no_llm and llm and getattr(llm, "name", "none") != "none":
-        console.print(
-            f"LLM      : {summary.llm_clusters} кластерів = "
-            f"{summary.llm_coverage:.1%} рядків, {summary.llm_calls} викликів"
-        )
-    else:
-        console.print("LLM      : вимкнено")
-    phases = "  ".join(f"{k} {v:.1f}с" for k, v in summary.phases.items())
-    console.print(f"час      : {phases}")
-    console.print(f"запис    : {summary.output}  ({summary.result_rows} рядків result)")
 
 
 @app.command("init")
@@ -221,8 +292,19 @@ def init_cmd(
         except RuntimeError as e:
             console.print(f"[yellow]{e} Використовую евристику схеми.[/yellow]")
 
-    desc_guess = guess_description(headers, sample) or (headers[0] if headers else "Опис")
-    hs_guess = guess_hs(headers)
+    src = resolve_source(headers)
+    desc_guess = src.description or guess_description(headers, sample)
+    hs_guess = src.hs_code or guess_hs(headers)
+    if src.kind != "unknown" and src.missing_required:
+        console.print(
+            "[yellow]Попередження: у файлі немає канонічних колонок шаблону: "
+            + ", ".join(src.missing_required)
+            + f" (шаблон: {src.label}).[/yellow]"
+        )
+    if src.kind != "unknown" and not desc_guess:
+        _fail(f"немає колонки опису «{src.template.description if src.template else ''}»")
+    desc_guess = desc_guess or (headers[0] if headers else "Опис")
+    monitoring = is_monitoring_source(headers)
 
     detected_mode, markup_cols = detect_dataset_mode(headers, sample, desc_guess, hs_guess)
     if gold:
@@ -231,6 +313,9 @@ def init_cmd(
     elif raw:
         mode = "raw"
         mode_desc = "--raw (примусово)"
+    elif monitoring:
+        mode = "raw"
+        mode_desc = "автоматично (моніторинговий файл, не накладна/ВМД)"
     else:
         mode = detected_mode
         if mode == "gold":
@@ -240,21 +325,50 @@ def init_cmd(
 
     if gold and not markup_cols:
         console.print("[yellow]Попередження: у файлі не виявлено стандартних колонок розмітки аналітика.[/yellow]")
+    if monitoring:
+        console.print(
+            "[yellow]Попередження: шапка схожа на зібраний моніторинг, не на податкову накладну "
+            "і не на митну декларацію. ADN розрахований на сирий реєстр (опис + код).[/yellow]"
+        )
+    if mode == "raw" and src.kind != "unknown" and src.missing_keep:
+        console.print(
+            "[yellow]Попередження: у файлі немає колонок keep шаблону: "
+            + ", ".join(src.missing_keep)
+            + ".[/yellow]"
+        )
 
-    is_customs = is_customs_source(headers, desc_guess)
-    source_name = "Митні декларації (Імпорт/Експорт)" if is_customs else "Податкові накладні (ПДВ / ЄРПН)"
+    is_customs = src.split if src.kind != "unknown" else is_customs_source(headers, desc_guess)
+    if src.kind != "unknown":
+        source_name = src.label
+    elif monitoring:
+        source_name = "Моніторинговий файл (не ПДВ і не ВМД)"
+    elif is_customs:
+        source_name = "Митні декларації (Імпорт/Експорт)"
+    else:
+        source_name = "Податкові накладні (ПДВ / ЄРПН)"
 
     console.print(f"[bold]Аналіз файлу:[/bold] {input.name} (аркуш: {sheet_name})")
     console.print(f"  Джерело : [cyan]{source_name}[/cyan] (split: {'true' if is_customs else 'false'})")
+    if src.kind != "unknown":
+        console.print(
+            f"  Шаблон  : [cyan]{src.kind}[/cyan] "
+            f"(опис: {src.template.description if src.template else '—'})"
+        )
     console.print(
         f"  Режим   : [bold green]{'Еталон (Gold)' if mode == 'gold' else 'Сирий файл (Raw)'}[/bold green] [{mode_desc}]"
     )
 
     if mode == "gold":
         proposal = propose_schema_with_llm(headers, sample, sheet_name, llm=llm)
+        if src.kind != "unknown":
+            omitted_keep = overlay_source_template(proposal, src)
+        else:
+            short_keep, omitted_keep = select_keep_columns(proposal.keep)
+            proposal.keep = short_keep
         console.print(f"  Опис товару : [cyan]{proposal.description}[/cyan]")
         console.print(f"  Код УКТЗЕД  : [cyan]{proposal.hs_code or 'не знайдено'}[/cyan]")
-        console.print(f"  Сирі колонки: {len(proposal.keep)} полів збережено в keep")
+        console.print(f"  Сирі колонки: {len(proposal.keep)} полів у keep"
+                      + (f" (пропущено {len(omitted_keep)} технічних)" if omitted_keep else ""))
         console.print(f"  Еталонні поля ({len(proposal.fields)}):")
         for f in proposal.fields:
             console.print(f"    • {f.name} → [bold green]{f.kind}[/bold green]")
@@ -264,8 +378,12 @@ def init_cmd(
             bootstrap_data = scan_gold_dataset(input, proposal)
         except Exception as e:  # noqa: BLE001
             _fail(f"помилка сканування датасету: {e}")
+        bootstrap_data.keep_omitted = omitted_keep
     else:
-        keep_cols = [h for h in headers if h not in {desc_guess, hs_guess}]
+        if src.kind != "unknown":
+            keep_cols = list(src.keep)
+        else:
+            keep_cols = [h for h in headers if h not in {desc_guess, hs_guess}]
         sample_descs = []
         if desc_guess in headers:
             d_idx = headers.index(desc_guess)
@@ -277,7 +395,6 @@ def init_cmd(
 
         console.print(f"  Опис товару : [cyan]{desc_guess}[/cyan]")
         console.print(f"  Код УКТЗЕД  : [cyan]{hs_guess or 'не знайдено'}[/cyan]")
-        console.print(f"  Сирі колонки: {len(keep_cols)} полів збережено в keep")
         console.print("  [dim]Формування рекомендованих полів для нормалізації...[/dim]")
 
         try:
@@ -289,10 +406,19 @@ def init_cmd(
                 keep=keep_cols,
                 sample_descriptions=sample_descs,
                 llm=llm,
+                split=is_customs,
+                canonical_keep=src.kind != "unknown",
             )
         except Exception as e:  # noqa: BLE001
             _fail(f"помилка формування схеми: {e}")
 
+        console.print(
+            f"  Сирі колонки: {len(bootstrap_data.proposal.keep)} полів у keep"
+            + (
+                f" (пропущено {len(bootstrap_data.keep_omitted)} технічних)"
+                if bootstrap_data.keep_omitted else ""
+            )
+        )
         console.print(f"  Рекомендовані поля ({len(bootstrap_data.fields)}):")
         for f in bootstrap_data.fields:
             console.print(f"    • {f.name} → [bold green]{f.kind}[/bold green]")
@@ -322,12 +448,55 @@ def init_cmd(
         if bootstrap_data.include:
             console.print(f"  Рекомендований include: [cyan]{bootstrap_data.include}[/cyan]")
 
+    try:
+        load_market(output)
+        console.print("  yaml     : читається, parse зможе стартувати")
+    except MarketError as e:
+        console.print(f"[yellow]  yaml записано, але parse його не прочитає: {e}[/yellow]")
+    if not bootstrap_data.include:
+        console.print("[yellow]  include порожній: parse не відсіє рядки за словами опису.[/yellow]")
+    for warn in bootstrap_data.warnings:
+        console.print(f"[yellow]  {warn}[/yellow]")
+
     console.print(
         "\n[bold yellow]Наступні кроки:[/bold yellow]\n"
-        f"1. Відкрийте [bold]{output}[/bold] та перевірте налаштування полів.\n"
-        "2. Заповніть/перевірте рядок [bold]market.include[/bold] характерними словами товару.\n"
+        f"1. Відкрийте [bold]{output}[/bold] та перевірте include, hs_codes і keep.\n"
+        "2. За потреби допишіть keywords / known у fields.\n"
         f"3. Запустіть розбір: [bold]adn parse <файл.xlsx> -m {output} --no-llm[/bold]"
     )
+
+
+def _run_merge(files: list[Path], output: Path) -> None:
+    if len(files) < 2:
+        _fail("потрібно щонайменше два файли")
+    try:
+        summary = merge_workbooks(files, output)
+    except MergeError as e:
+        _fail(str(e))
+    console.print(
+        f"[green]✓ Зшито {summary.files} файли:[/green] {summary.output}\n"
+        f"  result: {summary.result_rows:,} рядків   "
+        f"unique: {summary.unique_rows:,} кластерів   "
+        f"out_of_market: {summary.dropped_groups:,} груп"
+    )
+
+
+@app.command("merge")
+def merge_cmd(
+    files: list[Path] = typer.Argument(..., exists=True, readable=True, help="виходи adn parse (xlsx)"),
+    output: Path = typer.Option(..., "--output", "-o", help="шлях зібраного xlsx"),
+):
+    """Зшити кілька виходів parse в один файл (result / unique / out_of_market)."""
+    _run_merge(files, output)
+
+
+@app.command("glue", hidden=True)
+def glue_cmd(
+    files: list[Path] = typer.Argument(..., exists=True, readable=True, help="виходи adn parse (xlsx)"),
+    output: Path = typer.Option(..., "--output", "-o", help="шлях зібраного xlsx"),
+):
+    """Аліас merge."""
+    _run_merge(files, output)
 
 
 @app.callback()

@@ -1,8 +1,8 @@
 from openpyxl import load_workbook
 
-from adn.llm import MockLLM
+from adn.llm import MockLLM, NoopLLM
 from adn.market import load_market
-from adn.parse import run
+from adn.parse import load_fixes, run
 
 
 def test_parse_pet_no_llm(tiny_market, pet_xlsx, tmp_path):
@@ -51,3 +51,33 @@ def test_clusters_collapse_weight_variants(tiny_market, pet_xlsx, tmp_path):
         pet_xlsx, m, llm=MockLLM(rules=[]), output=tmp_path / "out.xlsx", use_cache=False,
     )
     assert summary.clusters < summary.texts or summary.texts <= 6
+
+
+def test_fixes_only_mark_changed_fields(tiny_market, pet_xlsx, tmp_path):
+    m = load_market(tiny_market)
+    first = tmp_path / "first.xlsx"
+    run(pet_xlsx, m, llm=NoopLLM(), output=first, use_cache=False)
+
+    wb = load_workbook(first)
+    ws = wb["unique"]
+    headers = [c.value for c in ws[1]]
+    tm_i = headers.index("ТМ") + 1
+    ws.cell(2, tm_i).value = "NewBrand"
+    fixed = tmp_path / "fixes.xlsx"
+    wb.save(fixed)
+    wb.close()
+
+    second = tmp_path / "second.xlsx"
+    run(
+        pet_xlsx, m, llm=NoopLLM(), output=second, use_cache=False,
+        fixes=load_fixes(fixed, m),
+    )
+    wb2 = load_workbook(second, read_only=True, data_only=True)
+    rows = list(wb2["unique"].iter_rows(values_only=True))
+    hdr = list(rows[0])
+    tm_src = [(r[hdr.index("ТМ")], r[hdr.index("_src:ТМ")]) for r in rows[1:]]
+    wb2.close()
+    assert any(tm == "NewBrand" and src == "fix" for tm, src in tm_src)
+    unchanged = [src for tm, src in tm_src if tm != "NewBrand"]
+    assert unchanged
+    assert all(src != "fix" for src in unchanged)

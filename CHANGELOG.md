@@ -16,6 +16,7 @@
 - Вихід: аркуші `result`, `unique`, `out_of_market`.
 - Кеш `markets/<id>.cache.jsonl`.
 - Ринки: `pet-feed`, `steel-profile`, `thermal-insulation`.
+- Два шаблони сирого входу (ПДВ / митниця): канонічні `input.description`, `hs_code`, `keep`, `split`. Поля товару лишаються в yaml ринку.
 
 ### Removed
 

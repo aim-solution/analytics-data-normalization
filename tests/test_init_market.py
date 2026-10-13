@@ -1,4 +1,5 @@
 """Тести для команди ініціалізації ринку з еталону (adn init)."""
+from collections import Counter
 from pathlib import Path
 
 from openpyxl import Workbook
@@ -9,12 +10,17 @@ from adn.init_market import (
     ColumnSpec,
     MarketSchemaProposal,
     detect_dataset_mode,
+    draft_title_and_include,
     dump_market_yaml,
     is_customs_source,
+    is_monitoring_source,
     propose_schema_with_llm,
     scan_gold_dataset,
+    select_hs_prefixes,
+    select_keep_columns,
 )
 from adn.market import load_market
+from adn.read import guess_description
 
 runner = CliRunner()
 
@@ -52,18 +58,20 @@ def _make_gold_xlsx(path: Path) -> Path:
 def test_heuristic_schema_proposal():
     headers = [
         "Дата виписки", "Код УКТЗЕД", "Номенклатура товарів/послуг",
-        "ТМ", "Appointment", "Вага за штуку, кг",
+        "Сума ПДВ", "ТМ", "Appointment", "Вага за штуку, кг",
     ]
-    sample = [["2024-01-01", "230910", "Корм Farmina 10 кг", "Фармина", "Собаки", 10.0]]
+    sample = [["2024-01-01", "230910", "Корм Farmina 10 кг", 20, "Фармина", "Собаки", 10.0]]
     proposal = propose_schema_with_llm(headers, sample, "sheet1", llm=None)
     assert proposal.description == "Номенклатура товарів/послуг"
     assert proposal.hs_code == "Код УКТЗЕД"
     assert "Дата виписки" in proposal.keep
+    assert "Сума ПДВ" not in proposal.keep
 
     kinds = {f.name: f.kind for f in proposal.fields}
     assert kinds.get("ТМ") == "brand"
     assert kinds.get("Appointment") == "values"
     assert kinds.get("Вага за штуку, кг") == "weight_kg"
+    assert "Сума ПДВ" not in kinds
 
 
 def test_scan_gold_dataset_and_dump(tmp_path):
@@ -128,6 +136,8 @@ def test_cli_init_command(tmp_path):
     m = load_market(out_yaml)
     assert m.description == "Номенклатура товарів/послуг"
     assert "230910" in m.hs_codes
+    assert "Дата виписки" in m.keep
+    assert "ТМ" not in m.keep
 
 
 def test_find_largest_sheet_and_auto_select(tmp_path):
@@ -201,23 +211,36 @@ def test_cli_init_raw_mode_auto(tmp_path):
     wb = Workbook()
     ws = wb.active
     ws.title = "ПН_2024"
+    qty = "Кількість (об’єм , обсяг)"
+    price = (
+        "Ціна постачання одиниці товару / послуги "
+        "без урахування податку на додану вартість"
+    )
     ws.append([
         "Дата виписки",
+        "Місяць",
+        "Рік",
         "Номер ПН",
         "Код УКТЗЕД",
         "Номенклатура товарів/послуг",
-        "Кількість",
-        "Ціна",
+        qty,
+        price,
+        "Вага, кг",
+        "Вартість, грн",
         "Сума ПДВ",
     ])
     for i in range(5):
         ws.append([
             f"2024-01-0{i+1}",
+            1,
+            2024,
             f"100{i}",
             "2309101100",
             f"Корм сухий для собак {i+1} кг",
             10,
             250,
+            12,
+            2500,
             500,
         ])
     raw_xlsx = tmp_path / "raw_vat.xlsx"
@@ -238,19 +261,25 @@ def test_cli_init_raw_mode_auto(tmp_path):
     assert not m.split
     assert m.description == "Номенклатура товарів/послуг"
     assert "230910" in m.hs_codes
-    # Перевіримо, що технічні колонки пішли в keep
     assert "Дата виписки" in m.keep
-    assert "Номер ПН" in m.keep
-    assert "Сума ПДВ" in m.keep
+    assert qty in m.keep
+    assert price in m.keep
+    assert "Номер ПН" not in m.keep
+    assert "Сума ПДВ" not in m.keep
+    assert m.include
+    assert "yaml     : читається" in res.stdout
 
 
 def test_cli_init_customs_source_split_true(tmp_path):
     wb = Workbook()
     ws = wb.active
     ws.title = "Customs"
-    ws.append(["IM_EX", "TNVED", "CCD_SD_TXT", "NETTO", "USD"])
+    ws.append(["DATA", "M", "Y", "IM_EX", "TNVED", "CCD_SD_TXT", "KOL1", "USD", "UKR", "PART", "NETTO"])
     for i in range(5):
-        ws.append(["ІМ40", "6806100000", f"Мінеральна вата у плитах {i+10} мм", 500, 1200])
+        ws.append([
+            "2024-01-01", 1, 2024, "ІМ40", "6806100000",
+            f"Мінеральна вата у плитах {i+10} мм", 10, 1200, 48000, "A", 500,
+        ])
     customs_xlsx = tmp_path / "customs.xlsx"
     wb.save(customs_xlsx)
 
@@ -269,6 +298,9 @@ def test_cli_init_customs_source_split_true(tmp_path):
     assert m.split
     assert m.description == "CCD_SD_TXT"
     assert "680610" in m.hs_codes
+    assert m.keep == ["DATA", "M", "Y", "IM_EX", "KOL1", "USD", "UKR", "PART"]
+    assert "NETTO" not in m.keep
+    assert "TNVED" not in m.keep
 
 
 def test_cli_init_conflicting_flags(tmp_path):
@@ -285,5 +317,51 @@ def test_cli_init_conflicting_flags(tmp_path):
     ])
     assert res.exit_code != 0
     assert "не можна одночасно вказувати --raw та --gold" in res.stdout
+
+
+def test_guess_description_prefers_customs_full_text():
+    headers = ["IM_EX", "TNVED", "NAME_PRIM", "CCD_SD_TXT", "USD"]
+    sample = [["ІМ40", "680610", "вата", "мінеральна вата у плитах 50 мм", 10]]
+    assert guess_description(headers, sample) == "CCD_SD_TXT"
+
+
+def test_select_keep_drops_counterparty_columns():
+    short, omitted = select_keep_columns([
+        "Дата виписки", "Номер ПН", "Сума ПДВ", "Кількість",
+        "ІПН (Продавець)", "Вага, кг",
+    ])
+    assert short == ["Дата виписки", "Кількість", "Вага, кг"]
+    assert "Номер ПН" in omitted
+    assert "ІПН (Продавець)" in omitted
+
+
+def test_select_hs_prefixes_requires_dominant():
+    mixed = Counter({"300490": 40, "330790": 35, "230910": 25})
+    codes, warn = select_hs_prefixes(mixed)
+    assert codes == []
+    assert warn and "неоднорідні" in warn
+
+    dominant = Counter({"230910": 80, "330790": 20})
+    codes, warn = select_hs_prefixes(dominant)
+    assert codes[0] == "230910"
+    assert warn is None
+
+
+def test_draft_include_from_descriptions():
+    title, include = draft_title_and_include([
+        "Корм сухий для собак Farmina 10 кг",
+        "Корм сухий для собак AnimAll 2 кг",
+        "Корм вологий для котів 0.1 кг",
+    ])
+    assert "корм" in include
+    assert title.lower().startswith("корм") or "корм" in include
+
+
+def test_is_monitoring_source():
+    assert is_monitoring_source(["KD", "HS Code", "Product name", "Date", "Note"])
+    assert not is_monitoring_source([
+        "Дата виписки", "Код УКТЗЕД", "Номенклатура товарів/послуг", "Сума ПДВ",
+    ])
+    assert not is_monitoring_source(["IM_EX", "TNVED", "CCD_SD_TXT"])
 
 

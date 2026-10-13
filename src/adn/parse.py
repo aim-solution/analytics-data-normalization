@@ -22,6 +22,18 @@ from adn.write import write_workbook
 EMPTY = (None, "", )
 
 
+def _same_fix_value(current, incoming) -> bool:
+    """True, якщо значення з unique збігається з уже розібраним — джерело не чіпаємо."""
+    if current in EMPTY:
+        return False
+    if current == incoming:
+        return True
+    try:
+        return float(current) == float(incoming)
+    except (TypeError, ValueError):
+        return str(current).strip() == str(incoming).strip()
+
+
 @dataclass
 class Parsed:
     fields: dict[str, Any] = field(default_factory=dict)
@@ -249,6 +261,9 @@ def run(
         if fixes and cl.key in fixes:
             for k, v in fixes[cl.key].fields.items():
                 if v in EMPTY:
+                    continue
+                current = parsed.fields.get(k)
+                if _same_fix_value(current, v):
                     continue
                 parsed.fields[k] = v
                 parsed.sources[k] = "fix"

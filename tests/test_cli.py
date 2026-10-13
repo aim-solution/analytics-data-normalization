@@ -71,6 +71,27 @@ def test_parse_sync_yaml_adds_brand(pet_xlsx, tiny_market, tmp_path):
     assert "Whiskas" in result.stdout
 
 
+def test_parse_two_files_merges(tiny_market, pet_xlsx, tmp_path):
+    from openpyxl import load_workbook
+
+    second = tmp_path / "in2.xlsx"
+    second.write_bytes(pet_xlsx.read_bytes())
+    out = tmp_path / "merged.xlsx"
+    result = runner.invoke(app, [
+        "parse", str(pet_xlsx), str(second),
+        "--market", str(tiny_market),
+        "--no-llm",
+        "--output", str(out),
+    ])
+    assert result.exit_code == 0, result.stdout
+    assert out.exists()
+    assert "Зшито 2 файли" in result.stdout
+    wb = load_workbook(out, read_only=True, data_only=True)
+    headers = [c.value for c in next(wb["result"].iter_rows(max_row=1))]
+    assert "_source_file" in headers
+    wb.close()
+
+
 def test_draft_when_market_missing(pet_xlsx, tmp_path):
     dest = tmp_path / "new-market.yaml"
     result = runner.invoke(app, [
@@ -81,4 +102,6 @@ def test_draft_when_market_missing(pet_xlsx, tmp_path):
     assert dest.exists()
     text = dest.read_text(encoding="utf-8")
     assert "Номенклатура" in text
+    assert "Дата виписки" in text
+    assert "split: false" in text
     assert "fields:" in text
