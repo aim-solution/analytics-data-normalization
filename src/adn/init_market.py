@@ -85,14 +85,19 @@ RAW_INIT_PROMPT = """Ти допомагаєш налаштувати конфі
 GOLD_ALIAS_PROMPT = """Ти експерт з нормалізації товарних ринків та торгових марок товарів.
 Нижче наведено перелік брендів з еталонного файлу, знайдені аліаси, підозрілі слова з описів та зразки реальних описів товару.
 
-Для кожного бренду поверни масив валідних торгових марок, суббрендів, лінійок та транслітерацій (наприклад, для "Farmina" валідні "Farmina", "Фарміна", "Фармина", "Fun Dog", "Vet Life", "Cibau").
+Для кожного бренду поверни масив валідних торгових марок, їх прямих транслітерацій або офіційних суббрендів/лінійок (наприклад, для "Farmina" валідні "Farmina", "Фарміна", "Фармина", "Vet Life", "N&D", "Cibau").
 
 ПРАВИЛА:
-1. Включай ТІЛЬКИ власні назви брендів, суббрендів, торгових марок і продуктових лінійок.
-2. НЕ включай загальні слова (наприклад: корм, сухий, вологий, консерви, пауч, для котів, для собак, смаки на кшталт курка/яловичина, вагу 100г/10кг, преміум тощо).
-3. Поверни виключно валідний JSON-об'єкт, де ключ — назва бренду, а значення — список знайдених назв:
+1. Включай ТІЛЬКИ власні назви брендів, торгових марок, офіційних лінійок (наприклад N&D, Vet Life) та мовні варіанти / транслітерації.
+2. СУВОРО ЗАБОРОНЕНО включати:
+   - Інгредієнти та смаки (курка, ягня, гарбуз, гранат, чорниця, chicken, lamb, pumpkin, blueberry, pomegranate тощо).
+   - Вік, породу та розмір тварини (adult, puppy, kitten, mini, maxi, medium, дрібних порід тощо).
+   - Характеристики рецептури чи типу (grain free, low grain, snack, ласощі, паштет, консерви, корм, сухий, вологий тощо).
+   - Родові слова на позначення тварин (собака, кішка, кіт, тварини, dog, cat тощо).
+3. Якщо для бренду немає суббрендів чи транслітерацій крім уже знайдених — повертай тільки сам бренд або його правильні варіанти написання.
+4. Поверни виключно валідний JSON-об'єкт, де ключ — назва бренду, а значення — список знайдених назв:
 {{
-  "BrandName": ["BrandName", "Alias1", "Subbrand"]
+  "BrandName": ["BrandName", "Alias1"]
 }}
 
 Дані для аналізу:
@@ -183,10 +188,16 @@ _INCLUDE_STOP = {
 
 _BRAND_ALIAS_STOP = _INCLUDE_STOP | {
     "корм", "корми", "сухий", "сухі", "вологий", "вологі", "консерви", "пауч", "ласощі",
-    "наповнювач", "собак", "котів", "кішок", "кошенят", "цуценят", "тварин",
+    "наповнювач", "собак", "собака", "собаки", "котів", "кіт", "кішка", "кішок", "кошенят", "кошеня",
+    "цуценят", "цуценя", "тварин", "тварини",
     "пакет", "мішок", "банка", "штук", "штука", "набір", "смак", "розмір",
-    "food", "feed", "pet", "dry", "wet", "pouch", "can", "dog", "cat",
+    "food", "feed", "pet", "dry", "wet", "pouch", "can", "dog", "dogs", "cat", "cats", "puppy", "kitten",
     "курка", "куркою", "індичка", "лосось", "яловичина", "телятина", "качка", "тунець", "риба", "мʼясо", "м'ясо",
+    "ягня", "гарбуз", "чорниця", "гранат", "яблуко", "шпинат",
+    "chicken", "lamb", "pomegranate", "blueberry", "pumpkin", "duck", "salmon", "beef", "turkey",
+    "fish", "meat", "tuna",
+    "adult", "starter", "senior", "junior", "mini", "medium", "maxi",
+    "grain", "free", "low", "snack", "treats", "pate",
 }
 
 _MONITOR_HEADERS = {
@@ -463,9 +474,18 @@ def refine_gold_aliases_with_llm(
                 a_str = str(a).strip()
                 if len(a_str) < 2 or a_str.lower() in _BRAND_ALIAS_STOP:
                     continue
-                # Валідація: аліас або транслітерація бренду, або реально присутній в описі
-                if _words_match_brand(a_str, matched_b) or a_str.lower() in samples_joined:
+                # Перевірка: окремі токени аліасу не мають бути стоп-словами
+                a_toks = _words(a_str)
+                if any(t.lower() in _BRAND_ALIAS_STOP for t in a_toks):
+                    continue
+                # Валідація: аліас або транслітерація бренду, або реально присутній в описі (якщо це власна назва)
+                if _words_match_brand(a_str, matched_b):
                     valid_aliases.append(a_str)
+                elif a_str.lower() in samples_joined and (a_str.isupper() or a_str[0].isupper()):
+                    # Перевіряємо, що це не родове слово чи одне слово багатослівного бренду
+                    b_toks_f = [fold(t) for t in _words(matched_b)]
+                    if fold(a_str) not in b_toks_f:
+                        valid_aliases.append(a_str)
             if valid_aliases:
                 out.setdefault(matched_b, []).extend(valid_aliases)
 
@@ -621,27 +641,41 @@ def _translit(s: str) -> str:
 
 
 def _words_match_brand(word: str, brand: str) -> bool:
-    """Перевіряє, чи слово в тексті є варіантом або транслітерацією бренду."""
+    """Перевіряє, чи слово/фраза в тексті є прямим варіантом або транслітерацією бренду."""
     wf = fold(word)
     bf = fold(brand)
     if wf == bf:
         return True
+
+    # Для багатослівних брендів (напр. "Моя собака") не дозволяємо одне коротке слово (напр. "собака")
+    b_toks = _words(brand)
+    w_toks = _words(word)
+    if len(b_toks) > 1 and len(w_toks) == 1:
+        return False
+    if len(b_toks) != len(w_toks):
+        return False
+
     w_ph = _norm_phonetic(_translit_to_lat(word))
     b_ph = _norm_phonetic(_translit_to_lat(brand))
     if w_ph and b_ph and w_ph == b_ph:
         return True
+
+    # Довжина повинна бути приблизно однаковою
+    if abs(len(wf) - len(bf)) > 2:
+        return False
+
     try:
         from rapidfuzz import fuzz
 
-        if fuzz.ratio(wf, bf) >= 80.0:
+        if fuzz.ratio(wf, bf) >= 85.0:
             return True
-        return bool(w_ph and b_ph and fuzz.ratio(w_ph, b_ph) >= 78.0)
+        return bool(w_ph and b_ph and fuzz.ratio(w_ph, b_ph) >= 85.0)
     except ImportError:
         import difflib
 
-        if difflib.SequenceMatcher(None, wf, bf).ratio() >= 0.80:
+        if difflib.SequenceMatcher(None, wf, bf).ratio() >= 0.85:
             return True
-        return bool(w_ph and b_ph and difflib.SequenceMatcher(None, w_ph, b_ph).ratio() >= 0.78)
+        return bool(w_ph and b_ph and difflib.SequenceMatcher(None, w_ph, b_ph).ratio() >= 0.85)
 
 
 def _is_numeric(val: Any) -> bool:
@@ -944,11 +978,15 @@ def scan_gold_dataset(
 
             aliases: set[str] = {brand}
             for desc in sample_descs:
-                alias = extract_alias(desc, brand, cutoff=0.75, known_aliases=list(aliases))
-                if alias:
-                    aliases.add(alias)
+                alias = extract_alias(desc, brand, cutoff=0.86, known_aliases=list(aliases))
+                if alias and alias.lower() not in _BRAND_ALIAS_STOP:
+                    # Для багатослівного бренду не дозволяємо одне слово
+                    if len(_words(brand)) > 1 and len(_words(alias)) == 1:
+                        pass
+                    else:
+                        aliases.add(alias)
                 for w in _words(desc):
-                    if len(w) >= 3 and _words_match_brand(w, brand):
+                    if len(w) >= 3 and w.lower() not in _BRAND_ALIAS_STOP and _words_match_brand(w, brand):
                         aliases.add(w)
 
             # Статистичний відбір специфічних токенів (лінійки / суббренди)
@@ -965,11 +1003,15 @@ def scan_gold_dataset(
                     continue
                 best_cased = cased_variants.most_common(1)[0][0]
 
-                if (best_cased[0].isupper() or best_cased.isupper()) and len(best_cased) >= 3:
-                    if spec >= 0.95 and count_for_brand >= 3:
-                        aliases.add(best_cased)
-                    elif spec >= 0.80 and count_for_brand >= 2:
-                        candidates.append(best_cased)
+                if (
+                    (best_cased[0].isupper() or best_cased.isupper())
+                    and len(best_cased) >= 3
+                    and spec >= 0.85
+                    and count_for_brand >= 3
+                ):
+                    # Статистичні токени пропонуємо тільки як кандидати для перевірки LLM,
+                    # але НЕ додаємо сліпо в аліаси, щоб уникнути потрапляння смаків/порід
+                    candidates.append(best_cased)
 
             brand_known[brand] = sorted(aliases, key=lambda a: (-len(a), a))
 

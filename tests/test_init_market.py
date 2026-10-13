@@ -248,7 +248,7 @@ def test_scan_gold_dataset_with_llm_refinement(tmp_path):
         ],
     )
     # MockLLM повертає:
-    # 1. Валідний бренд та суббренд, що є в описах ("Farmina", "Vet Life", "Snack")
+    # 1. Валідний бренд та суббренд, що є в описах ("Farmina", "Vet Life")
     # 2. Стоп-слово ("корм"), яке має бути відкинуто
     # 3. Галюциноване слово ("FakeBrand"), якого немає в описах, яке має бути відкинуто
     mock_llm = MockLLM(responses={
@@ -267,7 +267,7 @@ def test_scan_gold_dataset_with_llm_refinement(tmp_path):
 
     known_animall = brand_f.known["AnimAll"]
     assert "AnimAll" in known_animall
-    assert "Snack" in known_animall
+    assert "Snack" not in known_animall
 
 
 def test_multiple_brand_fields_not_mixed(tmp_path):
