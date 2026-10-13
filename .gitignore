@@ -12,6 +12,7 @@ __pycache__/
 *.pyc
 *.egg-info/
 .venv/
+uv.lock
 .pytest_cache/
 .ruff_cache/
 .DS_Store
