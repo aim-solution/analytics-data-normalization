@@ -20,21 +20,23 @@ cp .env.example .env               # лише якщо потрібен Vertex /
 ## Запуск
 
 ```bash
-adn parse "data/input/Триплекс_1.xlsx" --market markets/pet-feed.yaml
+adn parse "Триплекс_1" -m pet-feed
 
 # Кілька сирих файлів одним викликом (parse кожного + зшивка):
-adn parse part1.xlsx part2.xlsx -m markets/pet-feed.yaml -o data/output/pet/q1.xlsx
+adn parse part1 part2 -m pet-feed -o data/output/pet/q1.xlsx
 ```
+
+Ім’я без папки шукається само: xlsx у `data/input/`, ринок у `markets/`. Повний шлях теж приймається. Повний цикл з `--fixes` — [docs/cli_workflow_guide.md](docs/cli_workflow_guide.md).
 
 Опції:
 
 | Прапорець | Навіщо |
 |---|---|
-| `--market` | файл ринку |
+| `--market` | ринок: ім’я з `markets/` або шлях yaml |
 | `--clusters 300` | скільки найбільших кластерів віддати в LLM |
 | `--sample 50` | розібрати лише 50 кластерів — швидка демонстрація |
 | `--llm` | увімкнути модель для порожніх полів. Без прапорця мережі немає |
-| `--fixes попередній.xlsx` | забрати правки аналітика з аркуша `unique` |
+| `--fixes latest` | правки з аркуша `unique`; `latest` — найновіший вихід цього ринку |
 | `--sync-yaml` | разом із `--fixes`: дописати нові аліаси брендів у yaml ринку |
 | `--output шлях.xlsx` | куди писати; інакше `data/output/<ринок>/` |
 
@@ -50,11 +52,11 @@ adn merge data/output/part1.xlsx data/output/part2.xlsx -o data/output/final.xls
 
 ```bash
 # Автоматично розпізнає еталон або сирий файл:
-adn init "data/input/Триплекс_1.xlsx" -o markets/pet-feed.yaml
+adn init "Триплекс_1" -o pet-feed
 
 # Або примусово вказати режим:
-adn init "data/raw_invoices.xlsx" -o markets/new-market.yaml --raw
-adn init "data/gold_dataset.xlsx" -o markets/gold-market.yaml --gold
+adn init "raw_invoices" -o new-market --raw
+adn init "gold_dataset" -o gold-market --gold
 ```
 
 ### Можливості та логіка `adn init`:
@@ -106,7 +108,7 @@ adn init "data/gold_dataset.xlsx" -o markets/gold-market.yaml --gold
 За замовчуванням модель вимкнена. `--llm` бере `LLM_PROVIDER` з `.env` (`vertex`). Повторний прогін читає `markets/<ринок>.cache.jsonl` і в модель ідуть лише нові кластери.
 
 ```bash
-adn parse "data/input/Триплекс_1.xlsx" --market markets/pet-feed.yaml --llm
+adn parse "Триплекс_1" -m pet-feed --llm
 
 # .env
 LLM_PROVIDER=vertex

@@ -55,6 +55,64 @@ flowchart TD
 
 ---
 
+## Повний цикл аналітика
+
+`init` робиться один раз на новий ринок. Кожен наступний місяць — лише `parse` уже узгодженого yaml.
+
+Імена без папки шукаються самі: xlsx у `data/input/`, ринок у `markets/`. Повний шлях, як і раніше, теж працює. Якщо в імені є пробіл, у команді його беруть у лапки. Шлях у відповіді термінала вже в лапках і веде на файл.
+
+Приклад нижче — гнутий профіль (ТПК Центр). Для корму ті самі п’ять кроків, інші імена файлів і `markets/pet-feed.yaml`.
+
+### 1. Ініціалізація (один раз)
+
+```bash
+adn init "ТПК Центр" -o steel-profile --gold
+```
+
+Немає еталону, є лише сирий витяг:
+
+```bash
+adn init "ТПК Центр_raw" -o steel-profile --raw
+```
+
+Команда пише `markets/steel-profile.yaml`. Повторний `init` у той самий файл затирає вже налаштований ринок. Для ТПК Центр робочий yaml уже лежить як `steel-profile` — на щомісячний витяг його не перестворюють, одразу йдуть до кроку 3.
+
+### 2. Перевірити yaml
+
+Відкрити файл і прийняти рішення людини. Чернетка — не істина.
+
+- `market.include` — слова, без яких це не ваш товар. Порожній рядок нічого не відсікає за описом.
+- `market.hs_codes` — префікси цього ринку. Порожній список `[]` вимикає фільтр за кодом. Код і `include` діють разом: рядок має пройти обидва.
+- `fields` — що знімати з тексту опису. Для гнутого профілю це одне поле `kind: section` (форма, товщина, довжина, полиці). Готовий приклад — `markets/steel-profile.yaml`. Окремий `length_m` на кожну колонку метрів візьме з опису одне й те саме число.
+
+### 3. Розбір сирого файлу
+
+```bash
+adn parse "ТПК Центр_raw" -m steel-profile --sample 50
+```
+
+Повний прогін — та сама команда без `--sample`. У терміналі рядок `запис` — відносний шлях у лапках, його можна відкрити.
+
+Три аркуші: `result` (рядки ринку), `unique` (де дивитись і правити), `out_of_market` (чому рядок не ваш).
+
+### 4. Правка в Excel
+
+1. Відкрити вихід.
+2. На аркуші `unique` вписати правильне значення в колонку поля. Не змінювати `_cluster` і не перейменовувати `Представник`.
+3. Зберегти книгу.
+
+Одна клітинка закриває весь кластер: усі рядки з тим самим формулюванням і різними цифрами.
+
+### 5. Повторний прогін із правками
+
+```bash
+adn parse "ТПК Центр_raw" -m steel-profile --fixes latest --sync-yaml
+```
+
+`latest` бере найновіший xlsx із `data/output/steel-profile/`. Виправлені значення потрапляють у `result`. `--sync-yaml` дописує в yaml новий аліас бренду, якщо це слово є в тексті представника і ще не належить іншому бренду. Категорію (`Type`, форма) yaml з Excel сам не вчить — її додають у `keywords` вручну.
+
+---
+
 ## Інструкція для двох типів ринків (без води)
 
 У системі є два принципово різні джерела сирих документів: **податкові накладні (ПДВ / ЄРПН)** та **митні вантажні декларації (ВМД / імпорт-експорт)**. Це шаблони структури документа, а не самі ринки (наприклад, корм і сталевий профіль — обидва ПДВ, але це два різні товарні ринки).
@@ -79,10 +137,10 @@ flowchart TD
 #### Крок 1. Ініціалізація ринку
 ```bash
 # Якщо є лише сирий витяг:
-adn init "data/input/сирий_витяг.xlsx" -o markets/pet-feed.yaml --raw
+adn init "сирий_витяг" -o pet-feed --raw
 
 # Або якщо є історичний файл з розміткою аналітика (Gold):
-adn init "data/input/еталон_корм.xlsx" -o markets/pet-feed.yaml --gold
+adn init "еталон_корм" -o pet-feed --gold
 ```
 *У результаті*: автоматично виставлено шаблон `vat`, опис `Номенклатура товарів/послуг`, `Код УКТЗЕД`, компактний `keep` без ІПН та `split: false`. В еталоні офлайн витягуються бренди з аліасами за фонетичною транслітерацією.
 
@@ -95,17 +153,17 @@ adn init "data/input/еталон_корм.xlsx" -o markets/pet-feed.yaml --gold
 
 #### Крок 3. Пробний запуск на зразку (швидкий тест)
 ```bash
-adn parse "data/input/сирий_витяг.xlsx" -m markets/pet-feed.yaml --sample 50 -o data/output/pet/probe.xlsx
+adn parse "сирий_витяг" -m pet-feed --sample 50
 ```
 *Що перевірити*: відкрити `unique` (чи розпізнаються бренди й вага) та `out_of_market` (чи не відсіялися потрібні товари).
 
 #### Крок 4. Бойовий запуск (офлайн, $0.00 витрат)
 ```bash
 # Один файл:
-adn parse "data/input/витяг_2026-04.xlsx" -m markets/pet-feed.yaml -o data/output/pet/2026-04.xlsx
+adn parse "витяг_2026-04" -m pet-feed
 
 # Або кілька частин одного витягу одночасно:
-adn parse part1.xlsx part2.xlsx -m markets/pet-feed.yaml -o data/output/pet/q1.xlsx
+adn parse part1 part2 -m pet-feed -o data/output/pet/q1.xlsx
 ```
 
 #### Крок 5. Внесення правок і самонавчання аліасів
@@ -113,18 +171,14 @@ adn parse part1.xlsx part2.xlsx -m markets/pet-feed.yaml -o data/output/pet/q1.x
 2. У колонці `ТМ` виправити або вписати правильну назву бренду для представника (не чіпати `_cluster`).
 3. Зберегти файл Excel і запустити:
 ```bash
-adn parse "data/input/витяг_2026-04.xlsx" \
-  -m markets/pet-feed.yaml \
-  --fixes data/output/pet/2026-04.xlsx \
-  --sync-yaml \
-  -o data/output/pet/2026-04_fixed.xlsx
+adn parse "витяг_2026-04" -m pet-feed --fixes latest --sync-yaml
 ```
 *У результаті*: виправлені значення підуть у результат, а нові аліаси автоматично допишуться в `known:` у файлі `markets/pet-feed.yaml`.
 
 #### Крок 6. Дорозбір рідкісного хвоста через LLM (за потреби)
 Якщо основні правила й словник готові, а на дрібних кластерах лишилися дірки:
 ```bash
-adn parse "data/input/витяг_2026-04.xlsx" -m markets/pet-feed.yaml --llm --clusters 300 -o data/output/pet/final.xlsx
+adn parse "витяг_2026-04" -m pet-feed --llm --clusters 300
 ```
 
 ---
@@ -134,10 +188,10 @@ adn parse "data/input/витяг_2026-04.xlsx" -m markets/pet-feed.yaml --llm --
 #### Крок 1. Ініціалізація ринку
 ```bash
 # Сирий витяг декларацій:
-adn init "data/input/сирі_декларації_ТІМ.xlsx" -o markets/thermal-insulation.yaml --raw
+adn init "сирі_декларації_ТІМ" -o thermal-insulation --raw
 
 # Або історичний файл розмітки:
-adn init "data/input/еталон_ТІМ.xlsx" -o markets/thermal-insulation.yaml --gold
+adn init "еталон_ТІМ" -o thermal-insulation --gold
 ```
 *У результаті*: автоматично встановлено шаблон `customs`, опис `CCD_SD_TXT`, код `TV`, реквізити `DATA`, `M`, `Y`, `IM_EX`, `PART` у `keep` та `split: true`.
 
@@ -151,34 +205,24 @@ adn init "data/input/еталон_ТІМ.xlsx" -o markets/thermal-insulation.yam
 
 #### Крок 3. Пробний запуск на зразку
 ```bash
-adn parse "data/input/сирі_декларації_ТІМ.xlsx" -m markets/thermal-insulation.yaml --sample 50 -o data/output/tim/probe.xlsx
+adn parse "сирі_декларації_ТІМ" -m thermal-insulation --sample 50
 ```
 *У результаті*: кількість рядків у `result` буде більшою за кількість опрацьованих рядків входу через розбиття блоків на позиції.
 
 #### Крок 4. Бойовий запуск
 ```bash
 # Якщо імпорт і експорт прийшли окремими файлами:
-adn parse "data/input/import.xlsx" "data/input/export.xlsx" \
-  -m markets/thermal-insulation.yaml \
-  -o data/output/tim/2026_all.xlsx
+adn parse import export -m thermal-insulation -o data/output/tim/2026_all.xlsx
 ```
 
 #### Крок 5. Внесення правок і закріплення аліасів
 ```bash
-adn parse "data/input/сирі_декларації_ТІМ.xlsx" \
-  -m markets/thermal-insulation.yaml \
-  --fixes data/output/tim/probe.xlsx \
-  --sync-yaml \
-  -o data/output/tim/fixed.xlsx
+adn parse "сирі_декларації_ТІМ" -m thermal-insulation --fixes latest --sync-yaml
 ```
 
 #### Крок 6. Дорозбір через LLM
 ```bash
-adn parse "data/input/сирі_декларації_ТІМ.xlsx" \
-  -m markets/thermal-insulation.yaml \
-  --llm \
-  --clusters 300 \
-  -o data/output/tim/with-llm.xlsx
+adn parse "сирі_декларації_ТІМ" -m thermal-insulation --llm --clusters 300
 ```
 
 ---
@@ -194,9 +238,7 @@ adn parse "data/input/сирі_декларації_ТІМ.xlsx" \
 **Готово, коли** є один вихідний файл: у `result` — рядки ринку з датою/кількістю/ціною і розібраними полями; на `unique` згори видно головні формулювання; `out_of_market` пояснює відсів.
 
 ```bash
-adn parse "data/input/витяг_квітень.xlsx" \
-  -m markets/pet-feed.yaml \
-  -o data/output/pet/2026-04.xlsx
+adn parse "витяг_квітень" -m pet-feed
 ```
 
 **На що дивитись.** Частка `ринок / рядків` порівняно з минулим місяцем. Стрибок `out_of_market` — нові коди або нові слова в описі, не «зламаний парсер». Верхівка `unique` — чи впізнаються бренди без жовтої колонки.
@@ -216,11 +258,7 @@ adn parse "data/input/витяг_квітень.xlsx" \
 Найкоротший шлях — один виклик, той самий yaml:
 
 ```bash
-adn parse \
-  "data/input/витяг_січень.xlsx" \
-  "data/input/витяг_лютий.xlsx" \
-  -m markets/pet-feed.yaml \
-  -o data/output/pet/q1.xlsx
+adn parse "витяг_січень" "витяг_лютий" -m pet-feed -o data/output/pet/q1.xlsx
 ```
 
 Якщо частини вже розібрані окремо:
@@ -247,7 +285,7 @@ adn merge \
 **Готово, коли** yaml називає ринок людською мовою, `include` тримає свої описи, `hs_codes` не підмішує сусідні категорії з того ж витягу, а пробний `parse` показує в `result` саме ваш товар.
 
 ```bash
-adn init "data/input/сирий_ерпн.xlsx" -o markets/new.yaml --raw
+adn init "сирий_ерпн" -o new --raw
 ```
 
 Відкрити yaml і **прийняти рішення людини** (чернетка — не істина):
@@ -272,7 +310,7 @@ adn init "data/input/сирий_ерпн.xlsx" -o markets/new.yaml --raw
 **Готово, коли** у yaml `split` увімкнений, опис — `CCD_SD_TXT`, у `result` рядків може бути більше, ніж вхідних декларацій, і `IM_EX` / валюта лишаються в `keep`.
 
 ```bash
-adn init "data/input/сирі_декларації.xlsx" -o markets/new.yaml --raw
+adn init "сирі_декларації" -o new --raw
 ```
 
 Перевірити те саме, що в кейсі 3, плюс: не ставити описом `NAME_PRIM`. Коротке ім’я зручне людині, погане для ваги, бренду й розрізу позицій.
@@ -290,7 +328,7 @@ adn init "data/input/сирі_декларації.xlsx" -o markets/new.yaml --r
 **Готово, коли** у yaml зібрані `known` брендів з аліасами та списки `values`, а новий сирий файл того ж ринку розбирається без цих колонок.
 
 ```bash
-adn init "data/input/еталон.xlsx" -o markets/new.yaml --gold
+adn init "еталон" -o new --gold
 ```
 
 Еталон підказує схему. Джерелом розбору на бойовому прогоні лишається текст опису. Після `init` усе одно звірити `include` / `hs_codes` — еталон міг бути вже відфільтрованим, а сирий витяг ні.
@@ -306,10 +344,7 @@ adn init "data/input/еталон.xlsx" -o markets/new.yaml --gold
 **Готово, коли** на зразку `unique` виглядає як ваш товар, а `out_of_market` не повний файл.
 
 ```bash
-adn parse "data/input/сирий.xlsx" \
-  -m markets/new.yaml \
-  --sample 50 \
-  -o data/output/new/probe.xlsx
+adn parse "сирий" -m new --sample 50
 ```
 
 Дивитись `unique` згори (головна маса) і причини на `out_of_market`. Якщо «наш» товар відсіявся — правити yaml, не файл. Потім повний прогін без `--sample`.
@@ -328,11 +363,7 @@ adn parse "data/input/сирий.xlsx" \
 2. Зберегти xlsx.
 
 ```bash
-adn parse "data/input/сирий.xlsx" \
-  -m markets/new.yaml \
-  --fixes data/output/new/prev.xlsx \
-  --sync-yaml \
-  -o data/output/new/next.xlsx
+adn parse "сирий" -m new --fixes latest --sync-yaml
 ```
 
 Для частин — ті самі сирі файли одним `parse` і `--fixes` на зшитий `unique`.
@@ -350,11 +381,7 @@ adn parse "data/input/сирий.xlsx" \
 У `.env`: `LLM_PROVIDER=vertex` і `GOOGLE_CLOUD_PROJECT`. Без `--llm` ці змінні нічого не вмикають. Порожній провайдер або відсутній проєкт зупиняють команду.
 
 ```bash
-adn parse "data/input/сирий.xlsx" \
-  -m markets/new.yaml \
-  --llm \
-  --clusters 300 \
-  -o data/output/new/with-llm.xlsx
+adn parse "сирий" -m new --llm --clusters 300
 ```
 
 Модель бачить представників кластерів, не рядки. Новий бренд вона не вигадує, якщо в полі є `known`. Ліміт `--clusters` свідомо лишає хвіст з міткою «поза топ-N».

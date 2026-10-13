@@ -1,6 +1,10 @@
+import os
+from pathlib import Path
+
+from openpyxl import Workbook
 from typer.testing import CliRunner
 
-from adn.cli import app
+from adn.cli import _display_path, _resolve_fixes, _resolve_init_output, _resolve_market, _resolve_xlsx, app
 
 runner = CliRunner()
 
@@ -117,3 +121,111 @@ def test_draft_when_market_missing(pet_xlsx, tmp_path):
     assert "Дата виписки" in text
     assert "split: false" in text
     assert "fields:" in text
+
+
+def _project(tmp_path: Path, pet_xlsx: Path, market_text: str) -> Path:
+    root = tmp_path / "proj"
+    (root / "data" / "input").mkdir(parents=True)
+    (root / "markets").mkdir()
+    (root / "data" / "input" / "feed.xlsx").write_bytes(pet_xlsx.read_bytes())
+    (root / "markets" / "feed.yaml").write_text(market_text, encoding="utf-8")
+    return root
+
+
+def test_parse_short_names(tiny_market, pet_xlsx, tmp_path, monkeypatch):
+    root = _project(tmp_path, pet_xlsx, tiny_market.read_text(encoding="utf-8"))
+    monkeypatch.chdir(root)
+    result = runner.invoke(app, ["parse", "feed", "-m", "feed"])
+    assert result.exit_code == 0, result.stdout
+    written = list((root / "data" / "output" / "feed").glob("*.xlsx"))
+    assert written
+    record = next(line for line in result.stdout.splitlines() if line.startswith("запис"))
+    assert '"data/output/feed/' in record
+    assert "__parse_" in record
+    assert "\n" not in record
+
+
+def test_parse_full_path_still_works(tiny_market, pet_xlsx, tmp_path):
+    out = tmp_path / "out.xlsx"
+    result = runner.invoke(app, [
+        "parse", str(pet_xlsx),
+        "--market", str(tiny_market),
+        "--output", str(out),
+    ])
+    assert result.exit_code == 0, result.stdout
+    assert out.exists()
+
+
+def test_missing_short_name(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    result = runner.invoke(app, ["parse", "немає-такого", "-m", "feed"])
+    assert result.exit_code == 2
+    assert "немає файла" in result.stdout
+
+
+def test_fixes_latest_picks_newest(tiny_market, pet_xlsx, tmp_path, monkeypatch):
+    root = _project(tmp_path, pet_xlsx, tiny_market.read_text(encoding="utf-8"))
+    monkeypatch.chdir(root)
+    folder = root / "data" / "output" / "feed"
+    folder.mkdir(parents=True)
+    old = folder / "old.xlsx"
+    new = folder / "new.xlsx"
+    for path, brand in ((old, "Старий"), (new, "Whiskas")):
+        wb = Workbook()
+        ws = wb.active
+        ws.title = "unique"
+        ws.append(["Представник", "ТМ", "_cluster"])
+        ws.append(["Whiskas пауч для котів", brand, "cl-new"])
+        wb.save(path)
+    os.utime(old, (1_000, 1_000))
+    os.utime(new, (2_000, 2_000))
+    assert _resolve_fixes(Path("latest"), "feed").resolve() == new.resolve()
+    result = runner.invoke(app, [
+        "parse", "feed", "-m", "feed", "--fixes", "latest", "--sync-yaml",
+    ])
+    assert result.exit_code == 0, result.stdout
+    text = (root / "markets" / "feed.yaml").read_text(encoding="utf-8")
+    assert "Whiskas: [Whiskas]" in text
+
+
+def test_init_short_names(tmp_path, monkeypatch):
+    root = tmp_path / "proj"
+    src = root / "data" / "input"
+    src.mkdir(parents=True)
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "data"
+    ws.append(["Номенклатура товарів/послуг", "Код УКТЗЕД", "ТМ"])
+    ws.append(["Корм для собак Farmina 10 кг", "2309101100", "Фармина"])
+    ws.append(["Корм для собак Farmina 2 кг", "2309101100", "Фармина"])
+    wb.save(src / "еталон.xlsx")
+    monkeypatch.chdir(root)
+    result = runner.invoke(app, ["init", "еталон", "-o", "feed", "--gold"])
+    assert result.exit_code == 0, result.stdout
+    assert (root / "markets" / "feed.yaml").exists()
+    assert '"markets/feed.yaml"' in result.stdout
+    assert "adn parse <файл> -m feed" in result.stdout
+
+
+def test_bare_names_do_not_override_explicit_paths(tmp_path, pet_xlsx, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "data" / "input").mkdir(parents=True)
+    (tmp_path / "data" / "input" / "in.xlsx").write_bytes(b"not a workbook")
+    assert _resolve_xlsx(pet_xlsx) == pet_xlsx
+    market = tmp_path / "custom.yaml"
+    market.write_text("title: x\n", encoding="utf-8")
+    assert _resolve_market(market) == market
+    assert _resolve_init_output(tmp_path / "out" / "feed.yaml") == tmp_path / "out" / "feed.yaml"
+
+
+def test_display_path_is_quoted_link(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / "data" / "output" / "ТПК Центр_raw.xlsx"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"")
+    text = _display_path(path)
+    assert text.startswith("[link=file://")
+    assert text.endswith("[/link]")
+    assert '"data/output/ТПК Центр_raw.xlsx"' in text
+    assert " " in text
+    assert "\n" not in text

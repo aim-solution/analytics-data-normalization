@@ -1,11 +1,12 @@
-"""Одна команда: adn parse <файл.xlsx> --market markets/<ринок>.yaml"""
+"""Одна команда: adn parse <файл> -m <ринок>."""
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 import typer
 from rich.console import Console
+from rich.markup import escape
 
 from adn import __version__
 from adn.env import load_env
@@ -33,8 +34,12 @@ app = typer.Typer(
 )
 console = Console()
 
+INPUT_DIR = Path("data/input")
+MARKET_DIR = Path("markets")
+OUTPUT_DIR = Path("data/output")
 
-def _fail(msg: str, code: int = 2):
+
+def _fail(msg: str, code: int = 2) -> NoReturn:
     console.print(f"[red]{msg}[/red]")
     raise typer.Exit(code)
 
@@ -53,6 +58,122 @@ def _validate_xlsx(path: Path) -> None:
         _fail(f"потрібен файл .xlsx: {path.name}")
     if path.name.startswith("~$"):
         _fail("це тимчасовий файл Excel, закрийте книгу і вкажіть оригінал")
+
+
+def _is_bare(path: Path) -> bool:
+    return path.parent == Path(".")
+
+
+def _with_ext(path: Path, ext: str) -> Path | None:
+    if path.suffix:
+        return None
+    return path.with_suffix(ext)
+
+
+def _first_existing(paths: list[Path]) -> Path | None:
+    seen: set[Path] = set()
+    for path in paths:
+        if path in seen:
+            continue
+        seen.add(path)
+        if path.exists():
+            return path
+    return None
+
+
+def _resolve_xlsx(raw: Path) -> Path:
+    """Ім'я без папки шукається в data/input. Повний шлях лишається як є."""
+    raw = Path(raw)
+    candidates = [raw]
+    extra = _with_ext(raw, ".xlsx")
+    if extra is not None:
+        candidates.append(extra)
+    if _is_bare(raw):
+        candidates.append(INPUT_DIR / raw.name)
+        if extra is not None:
+            candidates.append(INPUT_DIR / extra.name)
+    found = _first_existing(candidates)
+    if found is None:
+        _fail(f"немає файла: {raw}")
+    return found
+
+
+def _resolve_market(raw: Path) -> Path:
+    """Ім'я без папки шукається в markets/. Якщо файлу ще немає — чернетка ляже туди ж."""
+    raw = Path(raw)
+    candidates = [raw]
+    extra = _with_ext(raw, ".yaml")
+    if extra is not None:
+        candidates.append(extra)
+    if _is_bare(raw):
+        candidates.append(MARKET_DIR / raw.name)
+        if extra is not None:
+            candidates.append(MARKET_DIR / extra.name)
+    found = _first_existing(candidates)
+    if found is not None:
+        return found
+    if _is_bare(raw):
+        name = raw.name if raw.suffix.lower() in {".yaml", ".yml"} else f"{raw.name}.yaml"
+        return MARKET_DIR / name
+    return extra or raw
+
+
+def _resolve_init_output(raw: Path) -> Path:
+    """-o steel-profile пише markets/steel-profile.yaml. Шлях із папкою не чіпаємо."""
+    raw = Path(raw)
+    if _is_bare(raw):
+        name = raw.name if raw.suffix.lower() in {".yaml", ".yml"} else f"{raw.name}.yaml"
+        return MARKET_DIR / name
+    return _with_ext(raw, ".yaml") or raw
+
+
+def _resolve_fixes(raw: Path, market_id: str) -> Path:
+    """latest — найновіший xlsx у data/output/<ринок>/. Ім'я шукається там само, потім у data/output/."""
+    raw = Path(raw)
+    if raw.name == "latest":
+        folder = OUTPUT_DIR / market_id
+        if not folder.is_dir():
+            _fail(f"немає каталогу виходів: {folder}")
+        files = [p for p in folder.glob("*.xlsx") if not p.name.startswith("~$")]
+        if not files:
+            _fail(f"у {folder} немає xlsx для --fixes latest")
+        return max(files, key=lambda p: p.stat().st_mtime)
+    candidates = [raw]
+    extra = _with_ext(raw, ".xlsx")
+    if extra is not None:
+        candidates.append(extra)
+    if _is_bare(raw):
+        scoped = OUTPUT_DIR / market_id
+        candidates.append(scoped / raw.name)
+        candidates.append(OUTPUT_DIR / raw.name)
+        if extra is not None:
+            candidates.append(scoped / extra.name)
+            candidates.append(OUTPUT_DIR / extra.name)
+    found = _first_existing(candidates)
+    if found is None:
+        _fail(f"немає файла правок: {raw}")
+    return found
+
+
+def _display_path(path: Path) -> str:
+    """Відносний шлях у лапках і клікабельне посилання. Без штучного переносу посередині імені."""
+    path = Path(path)
+    resolved = path.resolve()
+    try:
+        shown = resolved.relative_to(Path.cwd().resolve()).as_posix()
+    except ValueError:
+        shown = path.as_posix()
+    return f'[link={resolved.as_uri()}]"{escape(shown)}"[/link]'
+
+
+def _market_arg(path: Path) -> str:
+    try:
+        rel = path.resolve().relative_to((Path.cwd() / MARKET_DIR).resolve())
+    except ValueError:
+        return path.as_posix()
+    if rel.parent == Path("."):
+        return path.stem
+    return rel.as_posix()
 
 
 def _print_sync_yaml(report) -> None:
@@ -90,7 +211,11 @@ def _resolve_llm(use_llm: bool):
 
 
 def _print_parse_summary(title: str, market_path: Path, file_name: str, summary: Summary, *, llm) -> None:
-    console.print(f"[bold]{title}[/bold]  ({market_path})")
+    console.print(
+        f"[bold]{title}[/bold]  ({_display_path(market_path)})",
+        soft_wrap=True,
+        highlight=False,
+    )
     console.print(f"файл     : {file_name}")
     console.print(
         f"рядків   : {summary.rows}   ринок: {summary.in_market}   поза: {summary.out_of_market}"
@@ -105,17 +230,27 @@ def _print_parse_summary(title: str, market_path: Path, file_name: str, summary:
         console.print("LLM      : вимкнено")
     phases = "  ".join(f"{k} {v:.1f}с" for k, v in summary.phases.items())
     console.print(f"час      : {phases}")
-    console.print(f"запис    : {summary.output}  ({summary.result_rows} рядків result)")
+    console.print(
+        f"запис    : {_display_path(summary.output)}  ({summary.result_rows} рядків result)",
+        soft_wrap=True,
+        highlight=False,
+    )
 
 
 @app.command("parse")
 def parse_cmd(
-    inputs: list[Path] = typer.Argument(..., exists=True, readable=True, help="сирий xlsx (можна кілька файлів)"),
-    market: Path = typer.Option(..., "--market", "-m", help="файл ринку yaml"),
+    inputs: list[Path] = typer.Argument(
+        ..., help="сирий xlsx: ім'я з data/input або шлях (можна кілька)"
+    ),
+    market: Path = typer.Option(
+        ..., "--market", "-m", help="ринок: ім'я з markets/ або шлях yaml"
+    ),
     clusters: int = typer.Option(300, "--clusters", help="скільки найбільших кластерів віддати в LLM"),
     sample: int | None = typer.Option(None, "--sample", help="розібрати лише N найбільших кластерів"),
     use_llm: bool = typer.Option(False, "--llm", help="увімкнути LLM для порожніх полів (інакше лише правила)"),
-    fixes: Path | None = typer.Option(None, "--fixes", help="попередній вихід.xlsx, аркуш unique"),
+    fixes: Path | None = typer.Option(
+        None, "--fixes", help="попередній вихід: шлях, ім'я з data/output/<ринок>/ або latest"
+    ),
     sync_yaml: bool = typer.Option(
         False, "--sync-yaml", help="разом із --fixes: дописати нові аліаси брендів у yaml ринку"
     ),
@@ -123,8 +258,10 @@ def parse_cmd(
 ):
     """Розібрати колонку опису. Кілька файлів — parse кожного і зшити в --output."""
     load_env()
+    inputs = [_resolve_xlsx(path) for path in inputs]
     for path in inputs:
         _validate_xlsx(path)
+    market = _resolve_market(market)
     first = inputs[0]
 
     if not market.exists():
@@ -156,7 +293,11 @@ def parse_cmd(
             ),
             encoding="utf-8",
         )
-        console.print(f"Чернетка ринку: {market} (аркуш: {sheet_name})")
+        console.print(
+            f"Чернетка ринку: {_display_path(market)} (аркуш: {sheet_name})",
+            soft_wrap=True,
+            highlight=False,
+        )
         console.print("Заповніть market.hs_codes / include і fields, тоді повторіть команду.")
         raise typer.Exit(0)
 
@@ -172,8 +313,7 @@ def parse_cmd(
 
     fix_map = None
     if fixes:
-        if not fixes.exists():
-            _fail(f"немає файла правок: {fixes}")
+        fixes = _resolve_fixes(fixes, m.id)
         try:
             fix_map = load_fixes(fixes, m)
         except Exception as e:  # noqa: BLE001
@@ -233,7 +373,11 @@ def parse_cmd(
         except MergeError as e:
             _fail(str(e))
     console.print(
-        f"[green]✓ Зшито {merged.files} файли:[/green] {merged.output}\n"
+        f"[green]✓ Зшито {merged.files} файли:[/green] {_display_path(merged.output)}",
+        soft_wrap=True,
+        highlight=False,
+    )
+    console.print(
         f"  result: {merged.result_rows:,} рядків   "
         f"unique: {merged.unique_rows:,} кластерів   "
         f"out_of_market: {merged.dropped_groups:,} груп"
@@ -242,8 +386,10 @@ def parse_cmd(
 
 @app.command("init")
 def init_cmd(
-    input: Path = typer.Argument(..., exists=True, readable=True, help="еталонний або сирий xlsx"),
-    output: Path = typer.Option(..., "--output", "-o", help="шлях для збереження markets/<id>.yaml"),
+    input: Path = typer.Argument(..., help="еталон або сирий xlsx: ім'я з data/input або шлях"),
+    output: Path = typer.Option(
+        ..., "--output", "-o", help="ім'я ринку (markets/<id>.yaml) або шлях"
+    ),
     sheet: str | None = typer.Option(None, "--sheet", "-s", help="назва або індекс аркуша (за замовчуванням найбільший)"),
     raw: bool = typer.Option(False, "--raw", help="примусово режим сирого файлу (без розмітки аналітика)"),
     gold: bool = typer.Option(False, "--gold", help="примусово режим еталону (з розміткою аналітика)"),
@@ -251,10 +397,9 @@ def init_cmd(
 ):
     """Створити ринок .yaml з файлу (автоматично розпізнає еталон або сирий файл)."""
     load_env()
-    if not str(input).endswith(".xlsx") and input.suffix.lower() != ".xlsx":
-        _fail("потрібен файл .xlsx")
-    if input.name.startswith("~$"):
-        _fail("це тимчасовий файл Excel, закрийте книгу і вкажіть оригінал")
+    input = _resolve_xlsx(input)
+    _validate_xlsx(input)
+    output = _resolve_init_output(output)
     if raw and gold:
         _fail("не можна одночасно вказувати --raw та --gold")
 
@@ -427,8 +572,10 @@ def init_cmd(
 
     if mode == "gold":
         console.print(
-            f"[green]✓ Згенеровано ринок:[/green] {output} "
-            f"(рядків: {bootstrap_data.rows_scanned:,}, розмічених: {bootstrap_data.positive_rows:,})"
+            f"[green]✓ Згенеровано ринок:[/green] {_display_path(output)} "
+            f"(рядків: {bootstrap_data.rows_scanned:,}, розмічених: {bootstrap_data.positive_rows:,})",
+            soft_wrap=True,
+            highlight=False,
         )
         if bootstrap_data.hs_codes:
             console.print(f"  Коди УКТЗЕД: {', '.join(bootstrap_data.hs_codes)}")
@@ -439,7 +586,9 @@ def init_cmd(
                 console.print(f"  Значень у '{f.name}': {len(f.values)} унікальних варіантів")
     else:
         console.print(
-            f"[green]✓ Створено конфігурацію ринку:[/green] {output} (режим: сирий файл)"
+            f"[green]✓ Створено конфігурацію ринку:[/green] {_display_path(output)} (режим: сирий файл)",
+            soft_wrap=True,
+            highlight=False,
         )
         if bootstrap_data.hs_codes:
             console.print(f"  Виявлені коди УКТЗЕД: {', '.join(bootstrap_data.hs_codes)}")
@@ -458,9 +607,11 @@ def init_cmd(
 
     console.print(
         "\n[bold yellow]Наступні кроки:[/bold yellow]\n"
-        f"1. Відкрийте [bold]{output}[/bold] та перевірте include, hs_codes і keep.\n"
+        f"1. Відкрийте {_display_path(output)} та перевірте include, hs_codes і keep.\n"
         "2. За потреби допишіть keywords / known у fields.\n"
-        f"3. Запустіть розбір: [bold]adn parse <файл.xlsx> -m {output}[/bold]"
+        f"3. Запустіть розбір: [bold]adn parse <файл> -m {_market_arg(output)}[/bold]",
+        soft_wrap=True,
+        highlight=False,
     )
 
 
@@ -472,7 +623,11 @@ def _run_merge(files: list[Path], output: Path) -> None:
     except MergeError as e:
         _fail(str(e))
     console.print(
-        f"[green]✓ Зшито {summary.files} файли:[/green] {summary.output}\n"
+        f"[green]✓ Зшито {summary.files} файли:[/green] {_display_path(summary.output)}",
+        soft_wrap=True,
+        highlight=False,
+    )
+    console.print(
         f"  result: {summary.result_rows:,} рядків   "
         f"unique: {summary.unique_rows:,} кластерів   "
         f"out_of_market: {summary.dropped_groups:,} груп"
