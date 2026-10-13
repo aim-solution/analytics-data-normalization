@@ -66,7 +66,6 @@ flowchart TD
 ```bash
 adn parse "data/input/витяг_квітень.xlsx" \
   -m markets/pet-feed.yaml \
-  --no-llm \
   -o data/output/pet/2026-04.xlsx
 ```
 
@@ -118,7 +117,7 @@ adn merge \
 **Готово, коли** yaml називає ринок людською мовою, `include` тримає свої описи, `hs_codes` не підмішує сусідні категорії з того ж витягу, а пробний `parse` показує в `result` саме ваш товар.
 
 ```bash
-adn init "data/input/сирий_ерпн.xlsx" -o markets/new.yaml --raw --no-llm
+adn init "data/input/сирий_ерпн.xlsx" -o markets/new.yaml --raw
 ```
 
 Відкрити yaml і **прийняти рішення людини** (чернетка — не істина):
@@ -143,7 +142,7 @@ adn init "data/input/сирий_ерпн.xlsx" -o markets/new.yaml --raw --no-ll
 **Готово, коли** у yaml `split` увімкнений, опис — `CCD_SD_TXT`, у `result` рядків може бути більше, ніж вхідних декларацій, і `IM_EX` / валюта лишаються в `keep`.
 
 ```bash
-adn init "data/input/сирі_декларації.xlsx" -o markets/new.yaml --raw --no-llm
+adn init "data/input/сирі_декларації.xlsx" -o markets/new.yaml --raw
 ```
 
 Перевірити те саме, що в кейсі 3, плюс: не ставити описом `NAME_PRIM`. Коротке ім’я зручне людині, погане для ваги, бренду й розрізу позицій.
@@ -179,7 +178,6 @@ adn init "data/input/еталон.xlsx" -o markets/new.yaml --gold
 ```bash
 adn parse "data/input/сирий.xlsx" \
   -m markets/new.yaml \
-  --no-llm \
   --sample 50 \
   -o data/output/new/probe.xlsx
 ```
@@ -202,7 +200,6 @@ adn parse "data/input/сирий.xlsx" \
 ```bash
 adn parse "data/input/сирий.xlsx" \
   -m markets/new.yaml \
-  --no-llm \
   --fixes data/output/new/prev.xlsx \
   --sync-yaml \
   -o data/output/new/next.xlsx
@@ -218,11 +215,14 @@ adn parse "data/input/сирий.xlsx" \
 
 **Навіщо.** Модель закриває довгий хвіст формулювань, які шкода описувати правилами. Якщо увімкнути її на сирій межі ринку, вона заповнить дірки, які дешевше закрити одним рядком у yaml — і ціна піде в кеш помилок.
 
-**Це ваш випадок, якщо** `--no-llm` уже дає прийнятну верхівку `unique`, а порожні поля лишились на дрібних кластерах.
+**Це ваш випадок, якщо** звичайний прогін уже дає прийнятну верхівку `unique`, а порожні поля лишились на дрібних кластерах.
+
+У `.env`: `LLM_PROVIDER=vertex` і `GOOGLE_CLOUD_PROJECT`. Без `--llm` ці змінні нічого не вмикають. Порожній провайдер або відсутній проєкт зупиняють команду.
 
 ```bash
 adn parse "data/input/сирий.xlsx" \
   -m markets/new.yaml \
+  --llm \
   --clusters 300 \
   -o data/output/new/with-llm.xlsx
 ```
