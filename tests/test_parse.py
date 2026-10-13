@@ -44,6 +44,17 @@ def test_parse_pet_no_llm(tiny_market, pet_xlsx, tmp_path):
     assert 20 in weights or 0.5 in weights
     wb.close()
 
+    styled = load_workbook(out)
+    for sheet, plain in (("result", "Опис"), ("unique", "Представник")):
+        header = {c.value: c for c in styled[sheet][1]}
+        brand = header["ТМ"]
+        assert (brand.fill.fgColor.rgb or "")[-6:].upper() == "F46857"
+        assert (brand.font.color.rgb or "")[-6:].upper() == "FFFFFF"
+        assert header[plain].fill.fill_type is None
+        if sheet == "unique":
+            assert header["_src:ТМ"].fill.fill_type is None
+    styled.close()
+
 
 def test_clusters_collapse_weight_variants(tiny_market, pet_xlsx, tmp_path):
     m = load_market(tiny_market)

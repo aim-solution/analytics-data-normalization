@@ -14,12 +14,13 @@ input:
 market:
   hs_codes:
     - "230910"
-  include: ""  # порожній include: parse не відсіє за словами опису
-  exclude: ""
+    - "2309905100"
+  include: 'собак|кіш|кош|кіт|кот|дог|кет|цуцен|puppy|kitten|\bcat\b|\bdog\b' 
+  exclude: 'маркетингов|послуг|ящик для продаж|утрим|пакет зоолог'
 split: false
 fields:
   "Type":
-    values: ["Корм для тварин", "Others", "no"]
+    values: ["Корм для тварин"]
   "Appointment":
     values: ["Собаки", "Коти"]
   "Type of feed":

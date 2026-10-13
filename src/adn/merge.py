@@ -8,6 +8,8 @@ from typing import Any
 
 from openpyxl import Workbook, load_workbook
 
+from adn.write import append_header
+
 REQUIRED_SHEETS = ("result", "unique", "out_of_market")
 SOURCE_COL = "_source_file"
 
@@ -269,13 +271,13 @@ def _write(
     path.parent.mkdir(parents=True, exist_ok=True)
     wb = Workbook(write_only=True)
     ws = wb.create_sheet("result")
-    ws.append(result_headers)
+    append_header(ws, result_headers, "result")
     n = 0
     for row in result_rows:
         ws.append(list(row))
         n += 1
     u = wb.create_sheet("unique")
-    u.append(unique_headers)
+    append_header(u, unique_headers, "unique")
     for row in unique_rows:
         u.append(list(row))
     d = wb.create_sheet("out_of_market")
