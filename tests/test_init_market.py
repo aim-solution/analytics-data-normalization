@@ -8,7 +8,9 @@ from adn.cli import app
 from adn.init_market import (
     ColumnSpec,
     MarketSchemaProposal,
+    detect_dataset_mode,
     dump_market_yaml,
+    is_customs_source,
     propose_schema_with_llm,
     scan_gold_dataset,
 )
@@ -155,4 +157,133 @@ def test_find_largest_sheet_and_auto_select(tmp_path):
     assert "DataSheet" in res.stdout
     m = load_market(out_yaml)
     assert m.sheet == "DataSheet"
+
+
+def test_detect_dataset_mode_gold_vs_raw():
+    # Gold dataset: has analyst columns with data
+    gold_headers = ["Дата виписки", "Код УКТЗЕД", "Номенклатура товарів/послуг", "Кількість", "ТМ", "Type"]
+    gold_sample = [
+        ["2024-01-01", "230910", "Корм Farmina 10 кг", 1, "Farmina", "Сухий"],
+        ["2024-01-02", "230910", "Корм AnimAll 2 кг", 2, "AnimAll", "Сухий"],
+    ]
+    mode, cols = detect_dataset_mode(gold_headers, gold_sample, "Номенклатура товарів/послуг", "Код УКТЗЕД")
+    assert mode == "gold"
+    assert set(cols) == {"ТМ", "Type"}
+
+    # Raw dataset: only technical raw columns
+    raw_headers = [
+        "Дата виписки", "Код УКТЗЕД", "Номенклатура товарів/послуг",
+        "Кількість", "Ціна", "Сума ПДВ", "База оподаткування",
+    ]
+    raw_sample = [
+        ["2024-01-01", "230910", "Корм для собак 10 кг", 1, 100, 20, 100],
+        ["2024-01-02", "230910", "Корм для котів 2 кг", 2, 50, 10, 50],
+    ]
+    mode, cols = detect_dataset_mode(raw_headers, raw_sample, "Номенклатура товарів/послуг", "Код УКТЗЕД")
+    assert mode == "raw"
+    assert cols == []
+
+
+def test_is_customs_source():
+    # Customs indicators
+    assert is_customs_source(["IM_EX", "TNVED", "CCD_SD_TXT"], "CCD_SD_TXT")
+    assert is_customs_source(["part", "tv", "kol1", "usd", "ukr"], "ukr")
+    assert is_customs_source(["Номер декларації", "Код товару", "Опис товару"], "Опис товару")
+
+    # VAT / Tax invoice indicators
+    assert not is_customs_source(
+        ["Дата виписки", "Номер ПН", "Код УКТЗЕД", "Номенклатура товарів/послуг", "Сума ПДВ"],
+        "Номенклатура товарів/послуг",
+    )
+
+
+def test_cli_init_raw_mode_auto(tmp_path):
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "ПН_2024"
+    ws.append([
+        "Дата виписки",
+        "Номер ПН",
+        "Код УКТЗЕД",
+        "Номенклатура товарів/послуг",
+        "Кількість",
+        "Ціна",
+        "Сума ПДВ",
+    ])
+    for i in range(5):
+        ws.append([
+            f"2024-01-0{i+1}",
+            f"100{i}",
+            "2309101100",
+            f"Корм сухий для собак {i+1} кг",
+            10,
+            250,
+            500,
+        ])
+    raw_xlsx = tmp_path / "raw_vat.xlsx"
+    wb.save(raw_xlsx)
+
+    out_yaml = tmp_path / "raw_market.yaml"
+    res = runner.invoke(app, [
+        "init", str(raw_xlsx),
+        "-o", str(out_yaml),
+        "--no-llm",
+    ])
+    assert res.exit_code == 0, res.stdout
+    assert "Сирий файл (Raw)" in res.stdout
+    assert "Податкові накладні (ПДВ / ЄРПН)" in res.stdout
+    assert "split: false" in res.stdout
+
+    m = load_market(out_yaml)
+    assert not m.split
+    assert m.description == "Номенклатура товарів/послуг"
+    assert "230910" in m.hs_codes
+    # Перевіримо, що технічні колонки пішли в keep
+    assert "Дата виписки" in m.keep
+    assert "Номер ПН" in m.keep
+    assert "Сума ПДВ" in m.keep
+
+
+def test_cli_init_customs_source_split_true(tmp_path):
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Customs"
+    ws.append(["IM_EX", "TNVED", "CCD_SD_TXT", "NETTO", "USD"])
+    for i in range(5):
+        ws.append(["ІМ40", "6806100000", f"Мінеральна вата у плитах {i+10} мм", 500, 1200])
+    customs_xlsx = tmp_path / "customs.xlsx"
+    wb.save(customs_xlsx)
+
+    out_yaml = tmp_path / "customs_market.yaml"
+    res = runner.invoke(app, [
+        "init", str(customs_xlsx),
+        "-o", str(out_yaml),
+        "--raw",
+        "--no-llm",
+    ])
+    assert res.exit_code == 0, res.stdout
+    assert "Митні декларації (Імпорт/Експорт)" in res.stdout
+    assert "split: true" in res.stdout
+
+    m = load_market(out_yaml)
+    assert m.split
+    assert m.description == "CCD_SD_TXT"
+    assert "680610" in m.hs_codes
+
+
+def test_cli_init_conflicting_flags(tmp_path):
+    raw_xlsx = tmp_path / "dummy.xlsx"
+    wb = Workbook()
+    wb.save(raw_xlsx)
+    out_yaml = tmp_path / "dummy.yaml"
+
+    res = runner.invoke(app, [
+        "init", str(raw_xlsx),
+        "-o", str(out_yaml),
+        "--raw",
+        "--gold",
+    ])
+    assert res.exit_code != 0
+    assert "не можна одночасно вказувати --raw та --gold" in res.stdout
+
 

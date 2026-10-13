@@ -1,4 +1,4 @@
-"""Ініціалізація ринку (market.yaml) з еталонного файлу (з розміткою аналітика)."""
+"""Ініціалізація ринку (market.yaml) з еталонного або сирого файлу."""
 from __future__ import annotations
 
 import json
@@ -56,6 +56,31 @@ INIT_PROMPT = """Ти допомагаєш ініціалізувати конф
 {sample}
 """
 
+RAW_INIT_PROMPT = """Ти допомагаєш налаштувати конфігурацію ринку для нормалізації товарних описів з сирого файлу (без попередньої розмітки аналітика).
+Тобі надано зразок реальних товарних описів з документів:
+
+{descriptions}
+
+Твоє завдання — проаналізувати ці описи і запропонувати структуру цільових полів для нормалізації:
+1. Назва ринку ("title", коротка українською, наприклад: Корм для тварин, Теплоізоляція, Шини).
+2. Рядок ключових слів для фільтра ринку ("include", слова через | для регулярного виразу, наприклад: "собак|кіш|дог").
+3. Список рекомендованих полів ("fields"):
+   - Торгова марка / бренд ("kind": "brand") — завжди потрібен, якщо в товарах є бренди.
+   - Категорія / Вид / Тип товару ("kind": "values", "values": ["Варіант 1", "Варіант 2"] — запропонуй 2-6 типових значень категорій, які видно з описів).
+   - Фізичні вимірники за потреби ("kind": "weight_kg" для ваги, "thickness_mm" для товщини, "volume_l" для об'єму, "quantity" для кількості/фасовки), якщо такі вимірники присутні в описах.
+
+Поверни виключно валідний JSON. Без коментарів і без markdown backticks:
+{{
+  "title": "Назва ринку",
+  "include": "ключові|слова",
+  "fields": [
+    {{"name": "ТМ", "kind": "brand"}},
+    {{"name": "Type", "kind": "values", "values": ["Значення 1", "Значення 2"]}},
+    {{"name": "Вага за штуку, кг", "kind": "weight_kg"}}
+  ]
+}}
+"""
+
 
 @dataclass
 class ColumnSpec:
@@ -73,6 +98,93 @@ class MarketSchemaProposal:
     fields: list[ColumnSpec]
 
 
+@dataclass
+class InitializedField:
+    name: str
+    kind: str
+    values: list[str] = field(default_factory=list)
+    known: dict[str, list[str]] = field(default_factory=dict)
+    extra: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class MarketBootstrapData:
+    proposal: MarketSchemaProposal
+    hs_codes: list[str]
+    fields: list[InitializedField]
+    rows_scanned: int
+    positive_rows: int
+    split: bool = False
+    include: str = ""
+    mode: str = "gold"
+
+
+RAW_PATTERNS = [
+    r"продавець|покупець|контрагент|seller|buyer",
+    r"найменування|п[іi]б|стан\s*\(",
+    r"податковий\s*№|іпн|tin|єдрпоу|едрпоу",
+    r"область|район|місто|адреса|region|address|stran",
+    r"реєстраційний|номер\s*пн|номер\s*рк|номер\s*декларац|декларац|митн",
+    r"дата\s*виписки|дата\s*реєстрац|статус\s*в\s*єрпн|виключено",
+    r"сума\s*пдв|сума\s*коштів|сума\s*коригуван|обсяг\s*операц|обсяги\s*постачан|база\s*оподаткуван|сума|вартість|amount|total",
+    r"ціна|price",
+    r"кількість|qty|quantity",
+    r"одиниц|вимір|unit|uom",
+    r"ставка|пільг|причина",
+    r"^(?:вага,\s*кг|вага,\s*тонн|netto|brutto)$",
+    r"^(?:data|m|y|im_ex|typ_d|kol1|kol2|usd|uah|eur|ukr|part|tv|tnved|netto|brutto|g31.*|g33.*|g38.*|decl_num)$",
+    r"^(?:місяць|рік|month|year|date|дата)$",
+]
+RAW_RX = re.compile("|".join(RAW_PATTERNS), re.I)
+
+
+def is_customs_source(headers: list[str], description: str) -> bool:
+    """Визначає, чи є файл митною декларацією (ВМД / Імпорт / Експорт)."""
+    hl_set = {str(h).strip().upper() for h in headers if h is not None}
+    desc_upper = str(description).strip().upper()
+    if desc_upper in {"CCD_SD_TXT", "NAME_PRIM", "UKR", "G31_1"}:
+        return True
+    customs_markers = {
+        "CCD_SD_TXT", "IM_EX", "TYP_D", "TNVED", "G31_1", "G33", "DECL_NUM",
+        "TV", "PART", "KOL1", "KOL2", "NETTO", "BRUTTO", "NAME_PRIM", "UKR",
+    }
+    if bool(hl_set & customs_markers):
+        return True
+    for h in hl_set:
+        if "ДЕКЛАРАЦ" in h or "ВМД" in h or "МИТН" in h:
+            return True
+    return False
+
+
+def detect_dataset_mode(
+    headers: list[str],
+    sample: list[list[Any]],
+    description: str,
+    hs_code: str | None,
+) -> tuple[str, list[str]]:
+    """Повертає ('gold' | 'raw', список знайдених колонок розмітки аналітика)."""
+    markup_cols = []
+    desc_clean = description.strip()
+    hs_clean = hs_code.strip() if hs_code else None
+
+    for h in headers:
+        h_str = str(h).strip()
+        if h_str == desc_clean or (hs_clean and h_str == hs_clean):
+            continue
+        if RAW_RX.search(h_str):
+            continue
+        col_idx = headers.index(h)
+        has_val = any(
+            col_idx < len(row) and row[col_idx] is not None and str(row[col_idx]).strip() != ""
+            for row in sample
+        )
+        if has_val:
+            markup_cols.append(h_str)
+
+    mode = "gold" if markup_cols else "raw"
+    return mode, markup_cols
+
+
 def _format_sample(headers: list[Any], sample: list[list[Any]]) -> str:
     lines = []
     for row_idx, r in enumerate(sample[:5], start=1):
@@ -87,18 +199,25 @@ def _format_sample(headers: list[Any], sample: list[list[Any]]) -> str:
     return "\n".join(lines)
 
 
+def _format_sample_descriptions(descriptions: list[str]) -> str:
+    lines = []
+    for idx, d in enumerate(descriptions[:12], start=1):
+        s = str(d).strip().replace("\n", " ")
+        lines.append(f"{idx}. {s}")
+    return "\n".join(lines)
+
+
 def propose_schema_with_llm(
     headers: list[Any],
     sample: list[list[Any]],
     sheet_name: Any,
     llm: Any = None,
 ) -> MarketSchemaProposal:
-    """Викликає LLM (або евристику за відсутності) для визначення семантики колонок."""
+    """Викликає LLM (або евристику за відсутності) для визначення семантики колонок еталону."""
     header_strs = [str(h) for h in headers if h is not None and str(h).strip()]
     sample_text = _format_sample(header_strs, sample)
     headers_json = json.dumps(header_strs, ensure_ascii=False, indent=2)
 
-    # Якщо LLM доступний і це не NoopLLM
     if llm and getattr(llm, "name", None) not in {"none", "noop", None}:
         prompt = INIT_PROMPT.format(
             sheet=sheet_name,
@@ -107,7 +226,6 @@ def propose_schema_with_llm(
         )
         resp_text = None
         if hasattr(llm, "_token") and hasattr(llm, "project"):
-            # Прямий виклик VertexLLM для генерації конфігурації
             import requests
 
             url = (
@@ -126,13 +244,15 @@ def propose_schema_with_llm(
                     "responseMimeType": "application/json",
                 },
             }
-            r = requests.post(
-                url, headers=headers_http, json=body, timeout=llm.timeout
-            )
-            r.raise_for_status()
-            resp_text = r.json()["candidates"][0]["content"]["parts"][0]["text"]
+            try:
+                r = requests.post(
+                    url, headers=headers_http, json=body, timeout=llm.timeout
+                )
+                r.raise_for_status()
+                resp_text = r.json()["candidates"][0]["content"]["parts"][0]["text"]
+            except Exception:  # noqa: BLE001, S110
+                resp_text = None
         elif hasattr(llm, "fill"):
-            # MockLLM або інший тестовий провайдер
             res = llm.fill([(prompt, [])])
             if res and isinstance(res[0], dict) and "description" in res[0]:
                 resp_text = json.dumps(res[0])
@@ -145,6 +265,89 @@ def propose_schema_with_llm(
                 pass
 
     return _heuristic_schema_proposal(header_strs, sample, sheet_name)
+
+
+def propose_raw_fields_with_llm(
+    descriptions: list[str],
+    llm: Any = None,
+) -> tuple[str, str, list[InitializedField]]:
+    """Викликає LLM (або евристику) для формування рекомендованих полів для сирого файлу."""
+    if not descriptions:
+        return _heuristic_raw_fields(descriptions)
+
+    if llm and getattr(llm, "name", None) not in {"none", "noop", None}:
+        prompt = RAW_INIT_PROMPT.format(
+            descriptions=_format_sample_descriptions(descriptions)
+        )
+        resp_text = None
+        if hasattr(llm, "_token") and hasattr(llm, "project"):
+            import requests
+
+            url = (
+                f"{llm.endpoint}/v1/projects/{llm.project}/locations/{llm.location}"
+                f"/publishers/google/models/{llm.model}:generateContent"
+            )
+            token = llm._token()
+            headers_http = {
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/json",
+            }
+            body = {
+                "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                "generationConfig": {
+                    "temperature": 0.0,
+                    "responseMimeType": "application/json",
+                },
+            }
+            try:
+                r = requests.post(
+                    url, headers=headers_http, json=body, timeout=llm.timeout
+                )
+                r.raise_for_status()
+                resp_text = r.json()["candidates"][0]["content"]["parts"][0]["text"]
+            except Exception:  # noqa: BLE001, S110
+                resp_text = None
+        elif hasattr(llm, "fill"):
+            res = llm.fill([(prompt, [])])
+            if res and isinstance(res[0], dict) and "fields" in res[0]:
+                resp_text = json.dumps(res[0])
+
+        if resp_text:
+            try:
+                data = json.loads(resp_text)
+                title = str(data.get("title") or "Новий ринок")
+                include_hint = str(data.get("include") or "")
+                fields = []
+                for f in data.get("fields") or []:
+                    if not isinstance(f, dict) or not f.get("name"):
+                        continue
+                    fname = str(f["name"]).strip()
+                    kind = str(f.get("kind") or "text").strip().lower()
+                    if kind not in KNOWN_KINDS:
+                        kind = "text"
+                    vals = [str(v) for v in (f.get("values") or []) if str(v).strip()]
+                    fields.append(InitializedField(name=fname, kind=kind, values=vals))
+                if fields:
+                    return title, include_hint, fields
+            except (json.JSONDecodeError, ValueError):
+                pass
+
+    return _heuristic_raw_fields(descriptions)
+
+
+def _heuristic_raw_fields(descriptions: list[str]) -> tuple[str, str, list[InitializedField]]:
+    """Евристичний шаблон полів для сирого ринку."""
+    fields = [
+        InitializedField(name="ТМ", kind="brand", known={}),
+        InitializedField(name="Type", kind="values", values=[]),
+    ]
+    has_weight = any(re.search(r"(?:^|[^\wа-яіїєґ])(кг|kg|кілограм\w*)(?:[^\wа-яіїєґ]|$)", d, re.I) for d in descriptions)
+    has_dims = any(re.search(r"(?:^|[^\wа-яіїєґ])(мм|mm|міліметр\w*)(?:[^\wа-яіїєґ]|$)", d, re.I) for d in descriptions)
+    if has_weight:
+        fields.append(InitializedField(name="Вага за штуку, кг", kind="weight_kg"))
+    if has_dims:
+        fields.append(InitializedField(name="Товщина, мм", kind="thickness_mm"))
+    return "Новий ринок", "", fields
 
 
 def _parse_proposal_dict(
@@ -262,25 +465,6 @@ def _infer_measure_kind(header: str) -> str:
     return "text"
 
 
-RAW_PATTERNS = [
-    r"продавець|покупець|контрагент|seller|buyer",
-    r"найменування|п[іi]б|стан\s*\(",
-    r"податковий\s*№|іпн|tin|єдрпоу|едрпоу",
-    r"область|район|місто|адреса|region|address|stran",
-    r"реєстраційний|номер\s*пн|номер\s*рк|номер\s*декларац",
-    r"дата\s*виписки|дата\s*реєстрац|статус\s*в\s*єрпн|виключено",
-    r"сума\s*пдв|сума\s*коштів|сума\s*коригуван|обсяг\s*операц|обсяги\s*постачан|база\s*оподаткуван",
-    r"ціна\s*постач",
-    r"кількість\s*рк|кількість\s*\(об’єм",
-    r"одиниця\s*виміру",
-    r"вартість,\s*грн|вартість,\s*тис|вартість,\s*usd",
-    r"^(?:вага,\s*кг|вага,\s*тонн|netto|brutto)$",
-    r"^(?:data|m|y|im_ex|typ_d|kol1|kol2|usd|uah|eur|ukr|part|tv|tnved)$",
-    r"^(?:місяць|рік|month|year|date|дата|кількість)$",
-]
-RAW_RX = re.compile("|".join(RAW_PATTERNS), re.I)
-
-
 def _heuristic_schema_proposal(
     headers: list[str], sample: list[list[Any]], sheet_name: Any
 ) -> MarketSchemaProposal:
@@ -347,22 +531,74 @@ def _heuristic_schema_proposal(
     )
 
 
-@dataclass
-class InitializedField:
-    name: str
-    kind: str
-    values: list[str] = field(default_factory=list)
-    known: dict[str, list[str]] = field(default_factory=dict)
-    extra: dict[str, Any] = field(default_factory=dict)
+def bootstrap_raw_dataset(
+    path: Path,
+    sheet: Any,
+    description: str,
+    hs_code: str | None,
+    keep: list[str],
+    sample_descriptions: list[str],
+    llm: Any = None,
+) -> MarketBootstrapData:
+    """Створює конфігурацію ринку для сирого файлу (без розмітки аналітика)."""
+    from adn.read import _index_headers, _sheet_rows
 
+    all_headers = [description, *keep]
+    if hs_code:
+        all_headers.append(hs_code)
+    is_customs = is_customs_source(all_headers, description)
 
-@dataclass
-class MarketBootstrapData:
-    proposal: MarketSchemaProposal
-    hs_codes: list[str]
-    fields: list[InitializedField]
-    rows_scanned: int
-    positive_rows: int
+    title, include_hint, fields = propose_raw_fields_with_llm(sample_descriptions, llm=llm)
+
+    selected_hs: list[str] = []
+    rows_scanned = 0
+    if hs_code:
+        _name, data = _sheet_rows(path, sheet)
+        if data:
+            headers = list(data[0])
+            pos = _index_headers(headers)
+            hs_idx = pos.get(hs_code)
+            if hs_idx is not None:
+                hs_counter: Counter[str] = Counter()
+                for raw in data[1:1500]:
+                    if raw is None:
+                        continue
+                    row = list(raw) if not isinstance(raw, list) else raw
+                    rows_scanned += 1
+                    if hs_idx < len(row):
+                        hs_val = row[hs_idx]
+                        if hs_val is not None:
+                            hs_clean = re.sub(r"\D", "", str(hs_val).split(".")[0])
+                            if len(hs_clean) >= 4:
+                                pref = hs_clean[:6] if len(hs_clean) >= 6 else hs_clean[:4]
+                                hs_counter[pref] += 1
+                if hs_counter:
+                    total = sum(hs_counter.values())
+                    cum = 0
+                    for code, cnt in hs_counter.most_common(5):
+                        selected_hs.append(code)
+                        cum += cnt
+                        if cum / total >= 0.75 or len(selected_hs) >= 3:
+                            break
+
+    proposal = MarketSchemaProposal(
+        title=title,
+        sheet=sheet,
+        description=description,
+        hs_code=hs_code,
+        keep=keep,
+        fields=[ColumnSpec(name=f.name, kind=f.kind) for f in fields],
+    )
+    return MarketBootstrapData(
+        proposal=proposal,
+        hs_codes=selected_hs,
+        fields=fields,
+        rows_scanned=rows_scanned,
+        positive_rows=0,
+        split=is_customs,
+        include=include_hint,
+        mode="raw",
+    )
 
 
 def scan_gold_dataset(
@@ -380,13 +616,16 @@ def scan_gold_dataset(
     headers = list(data[0])
     pos = _index_headers(headers)
 
+    all_headers = [proposal.description, *proposal.keep]
+    if proposal.hs_code:
+        all_headers.append(proposal.hs_code)
+    is_customs = is_customs_source(all_headers, proposal.description)
+
     desc_idx = pos.get(proposal.description)
     hs_idx = pos.get(proposal.hs_code) if proposal.hs_code else None
 
-    # Позиції полів
     field_indices = {f.name: pos[f.name] for f in proposal.fields if f.name in pos}
 
-    # Знаходимо первинну цільову колонку (зазвичай бренд або перше поле) для визначення позитивів
     primary_field_idx = None
     for f in proposal.fields:
         if f.kind == "brand" and f.name in pos:
@@ -413,7 +652,6 @@ def scan_gold_dataset(
         desc_val = row[desc_idx] if desc_idx is not None and desc_idx < len(row) else None
         desc_str = str(desc_val or "").strip()
 
-        # Чи вважається рядок розміченим еталоном?
         is_positive = False
         if primary_field_idx is not None and primary_field_idx < len(row):
             val = row[primary_field_idx]
@@ -427,7 +665,6 @@ def scan_gold_dataset(
                 if hs_val is not None:
                     hs_clean = re.sub(r"\D", "", str(hs_val).split(".")[0])
                     if len(hs_clean) >= 4:
-                        # Беремо 6-значний або 4-значний префікс
                         pref = hs_clean[:6] if len(hs_clean) >= 6 else hs_clean[:4]
                         hs_counter[pref] += 1
 
@@ -472,13 +709,11 @@ def scan_gold_dataset(
         if len(sample_descs) < min_brand_count and len(brand_texts) > 20:
             continue
         aliases: set[str] = {brand}
-        # Канонічне написання бренду та слова для пошуку варіантів в описі
         for desc in sample_descs:
             alias = extract_alias(desc, brand, cutoff=0.75, known_aliases=list(aliases))
             if alias:
                 aliases.add(alias)
             else:
-                # Перевіряємо окремі слова в описі на прямий збіг з токенами
                 for w in _words(desc):
                     if len(w) >= 3 and _words_match_brand(w, brand):
                         aliases.add(w)
@@ -488,7 +723,6 @@ def scan_gold_dataset(
     initialized_fields = []
     for f in proposal.fields:
         if f.kind == "brand":
-            # Сортуємо бренди за частотою
             sorted_known = {
                 b: brand_known[b]
                 for b in sorted(
@@ -515,6 +749,9 @@ def scan_gold_dataset(
         fields=initialized_fields,
         rows_scanned=rows_scanned,
         positive_rows=positives,
+        split=is_customs,
+        include="",
+        mode="gold",
     )
 
 
@@ -548,9 +785,20 @@ def dump_market_yaml(data: MarketBootstrapData) -> str:
     else:
         lines.append("  hs_codes: []")
 
-    lines.append('  include: ""  # обов\'язково додайте ключові слова через | (наприклад: "собак|кіш|дог")')
+    inc_val = json.dumps(data.include, ensure_ascii=False) if data.include else '""'
+    comment = (
+        "  # обов'язково додайте ключові слова через | (наприклад: \"собак|кіш|дог\")"
+        if not data.include
+        else "  # ключові слова ринку"
+    )
+    lines.append(f"  include: {inc_val}{comment}")
     lines.append('  exclude: ""')
-    lines.append("split: false")
+
+    if data.split:
+        lines.append("split: true")
+    else:
+        lines.append("split: false")
+
     lines.append("fields:")
 
     for f in data.fields:

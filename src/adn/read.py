@@ -176,7 +176,13 @@ def guess_description(headers: list, sample: list[list]) -> str | None:
 
 def guess_hs(headers: list) -> str | None:
     for h in headers:
-        s = str(h or "").lower()
-        if "уктзед" in s or s in {"tv", "hs", "hs code", "hs_code"}:
+        s = str(h or "").lower().strip()
+        if "уктзед" in s or "тнзед" in s or "тнвэд" in s:
+            return h
+        if s in {"tv", "hs", "hs code", "hs_code", "tnved", "g33", "g33_1", "код товару"}:
+            return h
+    for h in headers:
+        s = str(h or "").lower().strip()
+        if "код" in s and ("товар" in s or "номенклатур" in s):
             return h
     return None

@@ -10,7 +10,10 @@ from rich.console import Console
 from adn import __version__
 from adn.env import load_env
 from adn.init_market import (
+    bootstrap_raw_dataset,
+    detect_dataset_mode,
     dump_market_yaml,
+    is_customs_source,
     propose_schema_with_llm,
     scan_gold_dataset,
 )
@@ -164,17 +167,21 @@ def parse_cmd(
 
 @app.command("init")
 def init_cmd(
-    input: Path = typer.Argument(..., exists=True, readable=True, help="еталонний xlsx з розміткою аналітика"),
+    input: Path = typer.Argument(..., exists=True, readable=True, help="еталонний або сирий xlsx"),
     output: Path = typer.Option(..., "--output", "-o", help="шлях для збереження markets/<id>.yaml"),
-    sheet: str | None = typer.Option(None, "--sheet", "-s", help="назва або індекс аркуша (за замовчуванням 0)"),
+    sheet: str | None = typer.Option(None, "--sheet", "-s", help="назва або індекс аркуша (за замовчуванням найбільший)"),
+    raw: bool = typer.Option(False, "--raw", help="примусово режим сирого файлу (без розмітки аналітика)"),
+    gold: bool = typer.Option(False, "--gold", help="примусово режим еталону (з розміткою аналітика)"),
     no_llm: bool = typer.Option(False, "--no-llm", help="не викликати LLM для детекції схеми, використати евристику"),
 ):
-    """Створити ринок .yaml з еталонного файлу (з розміткою колонок аналітиком)."""
+    """Створити ринок .yaml з файлу (автоматично розпізнає еталон або сирий файл)."""
     load_env()
     if not str(input).endswith(".xlsx") and input.suffix.lower() != ".xlsx":
         _fail("потрібен файл .xlsx")
     if input.name.startswith("~$"):
         _fail("це тимчасовий файл Excel, закрийте книгу і вкажіть оригінал")
+    if raw and gold:
+        _fail("не можна одночасно вказувати --raw та --gold")
 
     sheet_arg: Any = 0
     auto_sheet = False
@@ -214,43 +221,112 @@ def init_cmd(
         except RuntimeError as e:
             console.print(f"[yellow]{e} Використовую евристику схеми.[/yellow]")
 
-    console.print(f"[bold]Аналіз еталону:[/bold] {input.name} (аркуш: {sheet_name})")
-    proposal = propose_schema_with_llm(headers, sample, sheet_name, llm=llm)
+    desc_guess = guess_description(headers, sample) or (headers[0] if headers else "Опис")
+    hs_guess = guess_hs(headers)
 
-    console.print(f"  Опис товару : [cyan]{proposal.description}[/cyan]")
-    console.print(f"  Код УКТЗЕД  : [cyan]{proposal.hs_code or 'не знайдено'}[/cyan]")
-    console.print(f"  Сирі колонки: {len(proposal.keep)} полів збережено в keep")
-    console.print(f"  Еталонні поля ({len(proposal.fields)}):")
-    for f in proposal.fields:
-        console.print(f"    • {f.name} → [bold green]{f.kind}[/bold green]")
+    detected_mode, markup_cols = detect_dataset_mode(headers, sample, desc_guess, hs_guess)
+    if gold:
+        mode = "gold"
+        mode_desc = "--gold (примусово)"
+    elif raw:
+        mode = "raw"
+        mode_desc = "--raw (примусово)"
+    else:
+        mode = detected_mode
+        if mode == "gold":
+            mode_desc = f"автоматично (знайдено {len(markup_cols)} колонок розмітки)"
+        else:
+            mode_desc = "автоматично (розмітка відсутня, сирий документ)"
 
-    console.print("  [dim]Сканування всього датасету для витягу брендів та кодів...[/dim]")
-    try:
-        bootstrap_data = scan_gold_dataset(input, proposal)
-    except Exception as e:  # noqa: BLE001
-        _fail(f"помилка сканування датасету: {e}")
+    if gold and not markup_cols:
+        console.print("[yellow]Попередження: у файлі не виявлено стандартних колонок розмітки аналітика.[/yellow]")
+
+    is_customs = is_customs_source(headers, desc_guess)
+    source_name = "Митні декларації (Імпорт/Експорт)" if is_customs else "Податкові накладні (ПДВ / ЄРПН)"
+
+    console.print(f"[bold]Аналіз файлу:[/bold] {input.name} (аркуш: {sheet_name})")
+    console.print(f"  Джерело : [cyan]{source_name}[/cyan] (split: {'true' if is_customs else 'false'})")
+    console.print(
+        f"  Режим   : [bold green]{'Еталон (Gold)' if mode == 'gold' else 'Сирий файл (Raw)'}[/bold green] [{mode_desc}]"
+    )
+
+    if mode == "gold":
+        proposal = propose_schema_with_llm(headers, sample, sheet_name, llm=llm)
+        console.print(f"  Опис товару : [cyan]{proposal.description}[/cyan]")
+        console.print(f"  Код УКТЗЕД  : [cyan]{proposal.hs_code or 'не знайдено'}[/cyan]")
+        console.print(f"  Сирі колонки: {len(proposal.keep)} полів збережено в keep")
+        console.print(f"  Еталонні поля ({len(proposal.fields)}):")
+        for f in proposal.fields:
+            console.print(f"    • {f.name} → [bold green]{f.kind}[/bold green]")
+
+        console.print("  [dim]Сканування всього датасету для витягу брендів та кодів...[/dim]")
+        try:
+            bootstrap_data = scan_gold_dataset(input, proposal)
+        except Exception as e:  # noqa: BLE001
+            _fail(f"помилка сканування датасету: {e}")
+    else:
+        keep_cols = [h for h in headers if h not in {desc_guess, hs_guess}]
+        sample_descs = []
+        if desc_guess in headers:
+            d_idx = headers.index(desc_guess)
+            for r in sample:
+                if d_idx < len(r) and r[d_idx]:
+                    s = str(r[d_idx]).strip()
+                    if s and s not in sample_descs:
+                        sample_descs.append(s)
+
+        console.print(f"  Опис товару : [cyan]{desc_guess}[/cyan]")
+        console.print(f"  Код УКТЗЕД  : [cyan]{hs_guess or 'не знайдено'}[/cyan]")
+        console.print(f"  Сирі колонки: {len(keep_cols)} полів збережено в keep")
+        console.print("  [dim]Формування рекомендованих полів для нормалізації...[/dim]")
+
+        try:
+            bootstrap_data = bootstrap_raw_dataset(
+                input,
+                sheet=sheet_name,
+                description=desc_guess,
+                hs_code=hs_guess,
+                keep=keep_cols,
+                sample_descriptions=sample_descs,
+                llm=llm,
+            )
+        except Exception as e:  # noqa: BLE001
+            _fail(f"помилка формування схеми: {e}")
+
+        console.print(f"  Рекомендовані поля ({len(bootstrap_data.fields)}):")
+        for f in bootstrap_data.fields:
+            console.print(f"    • {f.name} → [bold green]{f.kind}[/bold green]")
 
     output.parent.mkdir(parents=True, exist_ok=True)
     yaml_content = dump_market_yaml(bootstrap_data)
     output.write_text(yaml_content, encoding="utf-8")
 
-    console.print(
-        f"[green]✓ Згенеровано ринок:[/green] {output} "
-        f"(рядків: {bootstrap_data.rows_scanned:,}, розмічених: {bootstrap_data.positive_rows:,})"
-    )
-    if bootstrap_data.hs_codes:
-        console.print(f"  Коди УКТЗЕД: {', '.join(bootstrap_data.hs_codes)}")
-    for f in bootstrap_data.fields:
-        if f.kind == "brand":
-            console.print(f"  Брендів у '{f.name}': {len(f.known)} торгових марок з аліасами")
-        elif f.kind == "values":
-            console.print(f"  Значень у '{f.name}': {len(f.values)} унікальних варіантів")
+    if mode == "gold":
+        console.print(
+            f"[green]✓ Згенеровано ринок:[/green] {output} "
+            f"(рядків: {bootstrap_data.rows_scanned:,}, розмічених: {bootstrap_data.positive_rows:,})"
+        )
+        if bootstrap_data.hs_codes:
+            console.print(f"  Коди УКТЗЕД: {', '.join(bootstrap_data.hs_codes)}")
+        for f in bootstrap_data.fields:
+            if f.kind == "brand":
+                console.print(f"  Брендів у '{f.name}': {len(f.known)} торгових марок з аліасами")
+            elif f.kind == "values":
+                console.print(f"  Значень у '{f.name}': {len(f.values)} унікальних варіантів")
+    else:
+        console.print(
+            f"[green]✓ Створено конфігурацію ринку:[/green] {output} (режим: сирий файл)"
+        )
+        if bootstrap_data.hs_codes:
+            console.print(f"  Виявлені коди УКТЗЕД: {', '.join(bootstrap_data.hs_codes)}")
+        if bootstrap_data.include:
+            console.print(f"  Рекомендований include: [cyan]{bootstrap_data.include}[/cyan]")
 
     console.print(
         "\n[bold yellow]Наступні кроки:[/bold yellow]\n"
-        f"1. Відкрийте [bold]{output}[/bold] та перевірте список брендів.\n"
-        "2. Заповніть рядок [bold]market.include[/bold] характерними словами товару (наприклад: 'собак|кіш|дог').\n"
-        f"3. Запустіть розбір: [bold]adn parse <новий_файл.xlsx> -m {output} --no-llm[/bold]"
+        f"1. Відкрийте [bold]{output}[/bold] та перевірте налаштування полів.\n"
+        "2. Заповніть/перевірте рядок [bold]market.include[/bold] характерними словами товару.\n"
+        f"3. Запустіть розбір: [bold]adn parse <файл.xlsx> -m {output} --no-llm[/bold]"
     )
 
 

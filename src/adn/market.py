@@ -69,6 +69,10 @@ class Market:
     hs_prefixes: list[str] = field(default_factory=list)
 
     @property
+    def split(self) -> bool:
+        return bool(self.split_cfg)
+
+    @property
     def schema_hash(self) -> str:
         payload = []
         for f in self.fields:
