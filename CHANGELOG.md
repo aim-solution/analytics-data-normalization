@@ -17,6 +17,7 @@
 - Кеш `markets/<id>.cache.jsonl`.
 - Ринки: `pet-feed`, `steel-profile`, `thermal-insulation`.
 - Два шаблони сирого входу (ПДВ / митниця): канонічні `input.description`, `hs_code`, `keep`, `split`. Поля товару лишаються в yaml ринку.
+- Документи CLI: інструкція за кейсами (`docs/cli_workflow_guide.md`) і технічний опис реалізації (`docs/implementation.md`).
 
 ### Removed
 
