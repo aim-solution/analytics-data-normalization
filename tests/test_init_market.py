@@ -225,6 +225,85 @@ def test_cli_init_command(tmp_path):
     assert "ТМ" not in m.keep
 
 
+def test_scan_gold_dataset_with_llm_refinement(tmp_path):
+    from adn.llm import MockLLM
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "2024_ПЗ_1"
+    ws.append(["Номенклатура товарів/послуг", "Код УКТЗЕД", "ТМ"])
+    ws.append(["Корм Farmina Vet Life Gastro 2kg", "2309101100", "Фармина"])
+    ws.append(["AnimAll Snack качка 500g", "2309109000", "AnimAll"])
+    gold_path = tmp_path / "gold.xlsx"
+    wb.save(gold_path)
+
+    proposal = MarketSchemaProposal(
+        title="Корм",
+        sheet="2024_ПЗ_1",
+        description="Номенклатура товарів/послуг",
+        hs_code="Код УКТЗЕД",
+        keep=[],
+        fields=[
+            ColumnSpec(name="ТМ", kind="brand"),
+        ],
+    )
+    # MockLLM повертає:
+    # 1. Валідний бренд та суббренд, що є в описах ("Farmina", "Vet Life", "Snack")
+    # 2. Стоп-слово ("корм"), яке має бути відкинуто
+    # 3. Галюциноване слово ("FakeBrand"), якого немає в описах, яке має бути відкинуто
+    mock_llm = MockLLM(responses={
+        "_default": {
+            "Фармина": ["Farmina", "Vet Life", "корм", "FakeBrand"],
+            "AnimAll": ["AnimAll", "Snack"],
+        },
+    })
+    bootstrap_data = scan_gold_dataset(gold_path, proposal, min_brand_count=1, llm=mock_llm)
+    brand_f = next(f for f in bootstrap_data.fields if f.name == "ТМ")
+    known_farmina = brand_f.known["Фармина"]
+    assert "Farmina" in known_farmina
+    assert "Vet Life" in known_farmina
+    assert "корм" not in known_farmina
+    assert "FakeBrand" not in known_farmina
+
+    known_animall = brand_f.known["AnimAll"]
+    assert "AnimAll" in known_animall
+    assert "Snack" in known_animall
+
+
+def test_multiple_brand_fields_not_mixed(tmp_path):
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Sheet1"
+    ws.append(["Опис", "Код", "ТМ", "Subbrand"])
+    ws.append(["Корм Farmina Vet Life Gastro 2kg", "230910", "Farmina", "Vet Life"])
+    ws.append(["AnimAll Snack качка 500g", "230910", "AnimAll", "Snack"])
+    p = tmp_path / "multi_brand.xlsx"
+    wb.save(p)
+
+    proposal = MarketSchemaProposal(
+        title="Корм",
+        sheet="Sheet1",
+        description="Опис",
+        hs_code="Код",
+        keep=[],
+        fields=[
+            ColumnSpec(name="ТМ", kind="brand"),
+            ColumnSpec(name="Subbrand", kind="brand"),
+        ],
+    )
+    bootstrap_data = scan_gold_dataset(p, proposal, min_brand_count=1)
+    tm_field = next(f for f in bootstrap_data.fields if f.name == "ТМ")
+    sub_field = next(f for f in bootstrap_data.fields if f.name == "Subbrand")
+
+    assert "Farmina" in tm_field.known
+    assert "AnimAll" in tm_field.known
+    assert "Vet Life" not in tm_field.known
+
+    assert "Vet Life" in sub_field.known
+    assert "Snack" in sub_field.known
+    assert "Farmina" not in sub_field.known
+
+
 def test_find_largest_sheet_and_auto_select(tmp_path):
     wb = Workbook()
     ws1 = wb.active

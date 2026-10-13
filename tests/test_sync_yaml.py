@@ -53,6 +53,11 @@ def test_extract_alias_window():
         "Royel Canin Super Premium Adult Dog Food", "Royal Canin"
     ) == "Royel Canin"
     assert extract_alias("Корм для собак 10 кг", "Whiskas") is None
+    # Транслітерація та фонетичне зіставлення (кирилиця <-> латиниця)
+    assert extract_alias("Корм Віскас з куркою для котів", "Whiskas") == "Віскас"
+    assert extract_alias("Farmina N&D корм для котів", "Фармина") == "Farmina"
+    assert extract_alias("Роял Канін Міні Едалт 800г", "Royal Canin") == "Роял Канін"
+    assert extract_alias("Корм Пуріна Про План 3кг", "Purina") == "Пуріна"
 
 
 def test_known_brand_not_duplicated(tmp_path):

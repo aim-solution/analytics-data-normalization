@@ -373,7 +373,7 @@ def init_cmd(
 
         console.print("  [dim]Сканування всього датасету для витягу брендів та кодів...[/dim]")
         try:
-            bootstrap_data = scan_gold_dataset(input, proposal)
+            bootstrap_data = scan_gold_dataset(input, proposal, llm=llm)
         except Exception as e:  # noqa: BLE001
             _fail(f"помилка сканування датасету: {e}")
         bootstrap_data.keep_omitted = omitted_keep

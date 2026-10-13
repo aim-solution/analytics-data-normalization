@@ -11,7 +11,7 @@ from typing import Any
 from adn.group import fold
 from adn.market import KNOWN_KINDS, MEASURE_KINDS, MarketError
 from adn.source import ResolvedSource, detect_source_kind, resolve_source
-from adn.sync_yaml import _words, extract_alias
+from adn.sync_yaml import _norm_phonetic, _translit_to_lat, _words, extract_alias
 
 INIT_PROMPT = """Ти допомагаєш ініціалізувати конфігурацію ринку для нормалізації товарних описів.
 Тобі надано назву аркуша, список заголовків колонок та зразок кількох рядків таблиці.
@@ -80,6 +80,23 @@ RAW_INIT_PROMPT = """Ти допомагаєш налаштувати конфі
     {{"name": "Вага за штуку, кг", "kind": "weight_kg"}}
   ]
 }}
+"""
+
+GOLD_ALIAS_PROMPT = """Ти експерт з нормалізації товарних ринків та торгових марок товарів.
+Нижче наведено перелік брендів з еталонного файлу, знайдені аліаси, підозрілі слова з описів та зразки реальних описів товару.
+
+Для кожного бренду поверни масив валідних торгових марок, суббрендів, лінійок та транслітерацій (наприклад, для "Farmina" валідні "Farmina", "Фарміна", "Фармина", "Fun Dog", "Vet Life", "Cibau").
+
+ПРАВИЛА:
+1. Включай ТІЛЬКИ власні назви брендів, суббрендів, торгових марок і продуктових лінійок.
+2. НЕ включай загальні слова (наприклад: корм, сухий, вологий, консерви, пауч, для котів, для собак, смаки на кшталт курка/яловичина, вагу 100г/10кг, преміум тощо).
+3. Поверни виключно валідний JSON-об'єкт, де ключ — назва бренду, а значення — список знайдених назв:
+{{
+  "BrandName": ["BrandName", "Alias1", "Subbrand"]
+}}
+
+Дані для аналізу:
+{data_json}
 """
 
 
@@ -162,6 +179,14 @@ _INCLUDE_STOP = {
     "для", "та", "або", "and", "the", "with", "без", "від", "при", "що", "як",
     "цей", "ця", "ці", "під", "над", "про", "товар", "послуг", "послуга",
     "назва", "опис", "код", "упаков", "упаковка",
+}
+
+_BRAND_ALIAS_STOP = _INCLUDE_STOP | {
+    "корм", "корми", "сухий", "сухі", "вологий", "вологі", "консерви", "пауч", "ласощі",
+    "наповнювач", "собак", "котів", "кішок", "кошенят", "цуценят", "тварин",
+    "пакет", "мішок", "банка", "штук", "штука", "набір", "смак", "розмір",
+    "food", "feed", "pet", "dry", "wet", "pouch", "can", "dog", "cat",
+    "курка", "куркою", "індичка", "лосось", "яловичина", "телятина", "качка", "тунець", "риба", "мʼясо", "м'ясо",
 }
 
 _MONITOR_HEADERS = {
@@ -366,6 +391,87 @@ def _vertex_json(llm: Any, prompt: str) -> str | None:
         return None
 
 
+def _call_llm_json(llm: Any, prompt: str) -> dict | None:
+    """Викликає LLM і повертає розпарсений JSON (або None при помилці/відсутності)."""
+    if not llm or getattr(llm, "name", None) in {"none", "noop", None}:
+        return None
+    if hasattr(llm, "generate_json"):
+        res = llm.generate_json(prompt)
+        if isinstance(res, dict):
+            return res
+    if hasattr(llm, "_token") and hasattr(llm, "project"):
+        resp_text = _vertex_json(llm, prompt)
+        if resp_text:
+            try:
+                data = json.loads(resp_text)
+                if isinstance(data, dict):
+                    return data
+            except (json.JSONDecodeError, ValueError):
+                return None
+    elif hasattr(llm, "fill"):
+        res = llm.fill([(prompt, [])])
+        if res and isinstance(res, list) and isinstance(res[0], dict) and res[0]:
+            return res[0]
+    return None
+
+
+def refine_gold_aliases_with_llm(
+    brand_data: list[dict[str, Any]],
+    llm: Any = None,
+) -> dict[str, list[str]]:
+    """Пакує всі бренди у компактний JSON та викликає LLM за 1 (або мінімум) викликів.
+
+    Використовує строгу валідацію, щоб запобігти галюцинаціям: повернені аліаси
+    мають бути присутніми в описах або відповідати фонетиці бренду.
+    """
+    if not brand_data or not llm or getattr(llm, "name", None) in {"none", "noop", None}:
+        return {}
+
+    out: dict[str, list[str]] = {}
+    chunk_size = 30  # До 30 брендів на один компактний запит для збереження лімітів
+
+    for i in range(0, len(brand_data), chunk_size):
+        chunk = brand_data[i:i + chunk_size]
+        items_for_prompt = []
+        brand_sample_map: dict[str, list[str]] = {}
+        for item in chunk:
+            b_name = item["brand"]
+            brand_sample_map[b_name] = item.get("samples", [])
+            items_for_prompt.append({
+                "brand": b_name,
+                "found_aliases": item.get("aliases", []),
+                "candidates": item.get("candidates", []),
+                "sample_descriptions": item.get("samples", []),
+            })
+
+        data_str = json.dumps(items_for_prompt, ensure_ascii=False, indent=1)
+        prompt = GOLD_ALIAS_PROMPT.format(data_json=data_str)
+        result = _call_llm_json(llm, prompt)
+        if not result or not isinstance(result, dict):
+            continue
+
+        for brand_key, aliases_val in result.items():
+            if not isinstance(aliases_val, list):
+                continue
+            matched_b = next((b for b in brand_sample_map if b.lower() == str(brand_key).lower()), None)
+            if not matched_b:
+                continue
+
+            samples_joined = " ".join(brand_sample_map[matched_b]).lower()
+            valid_aliases: list[str] = []
+            for a in aliases_val:
+                a_str = str(a).strip()
+                if len(a_str) < 2 or a_str.lower() in _BRAND_ALIAS_STOP:
+                    continue
+                # Валідація: аліас або транслітерація бренду, або реально присутній в описі
+                if _words_match_brand(a_str, matched_b) or a_str.lower() in samples_joined:
+                    valid_aliases.append(a_str)
+            if valid_aliases:
+                out.setdefault(matched_b, []).extend(valid_aliases)
+
+    return out
+
+
 def _format_sample_descriptions(descriptions: list[str]) -> str:
     lines = []
     for idx, d in enumerate(descriptions[:12], start=1):
@@ -391,20 +497,9 @@ def propose_schema_with_llm(
             headers=headers_json,
             sample=sample_text,
         )
-        resp_text = None
-        if hasattr(llm, "_token") and hasattr(llm, "project"):
-            resp_text = _vertex_json(llm, prompt)
-        elif hasattr(llm, "fill"):
-            res = llm.fill([(prompt, [])])
-            if res and isinstance(res[0], dict) and "description" in res[0]:
-                resp_text = json.dumps(res[0])
-
-        if resp_text:
-            try:
-                data = json.loads(resp_text)
-                return _parse_proposal_dict(data, sheet_name, header_strs)
-            except (json.JSONDecodeError, ValueError):
-                pass
+        data = _call_llm_json(llm, prompt)
+        if data and isinstance(data, dict) and "description" in data:
+            return _parse_proposal_dict(data, sheet_name, header_strs)
 
     return _heuristic_schema_proposal(header_strs, sample, sheet_name)
 
@@ -421,37 +516,26 @@ def propose_raw_fields_with_llm(
         prompt = RAW_INIT_PROMPT.format(
             descriptions=_format_sample_descriptions(descriptions)
         )
-        resp_text = None
-        if hasattr(llm, "_token") and hasattr(llm, "project"):
-            resp_text = _vertex_json(llm, prompt)
-        elif hasattr(llm, "fill"):
-            res = llm.fill([(prompt, [])])
-            if res and isinstance(res[0], dict) and "fields" in res[0]:
-                resp_text = json.dumps(res[0])
-
-        if resp_text:
-            try:
-                data = json.loads(resp_text)
-                title = str(data.get("title") or "Новий ринок")
-                include_hint = str(data.get("include") or "")
-                fields = []
-                for f in data.get("fields") or []:
-                    if not isinstance(f, dict) or not f.get("name"):
-                        continue
-                    fname = str(f["name"]).strip()
-                    kind = str(f.get("kind") or "text").strip().lower()
-                    if kind not in KNOWN_KINDS:
-                        kind = "text"
-                    vals = [str(v) for v in (f.get("values") or []) if str(v).strip()]
-                    fields.append(InitializedField(name=fname, kind=kind, values=vals))
-                if fields:
-                    if not include_hint:
-                        _title, include_hint = draft_title_and_include(descriptions)
-                        if title in {"", "Новий ринок"}:
-                            title = _title
-                    return title, include_hint, fields
-            except (json.JSONDecodeError, ValueError):
-                pass
+        data = _call_llm_json(llm, prompt)
+        if data and isinstance(data, dict) and "fields" in data:
+            title = str(data.get("title") or "Новий ринок")
+            include_hint = str(data.get("include") or "")
+            fields = []
+            for f in data.get("fields") or []:
+                if not isinstance(f, dict) or not f.get("name"):
+                    continue
+                fname = str(f["name"]).strip()
+                kind = str(f.get("kind") or "text").strip().lower()
+                if kind not in KNOWN_KINDS:
+                    kind = "text"
+                vals = [str(v) for v in (f.get("values") or []) if str(v).strip()]
+                fields.append(InitializedField(name=fname, kind=kind, values=vals))
+            if fields:
+                if not include_hint:
+                    _title, include_hint = draft_title_and_include(descriptions)
+                    if title in {"", "Новий ринок"}:
+                        title = _title
+                return title, include_hint, fields
 
     return _heuristic_raw_fields(descriptions)
 
@@ -542,20 +626,22 @@ def _words_match_brand(word: str, brand: str) -> bool:
     bf = fold(brand)
     if wf == bf:
         return True
+    w_ph = _norm_phonetic(_translit_to_lat(word))
+    b_ph = _norm_phonetic(_translit_to_lat(brand))
+    if w_ph and b_ph and w_ph == b_ph:
+        return True
     try:
         from rapidfuzz import fuzz
+
         if fuzz.ratio(wf, bf) >= 80.0:
             return True
-        w_tr = _translit(word)
-        b_tr = _translit(brand)
-        return fuzz.ratio(w_tr, b_tr) >= 80.0
+        return bool(w_ph and b_ph and fuzz.ratio(w_ph, b_ph) >= 78.0)
     except ImportError:
         import difflib
+
         if difflib.SequenceMatcher(None, wf, bf).ratio() >= 0.80:
             return True
-        w_tr = _translit(word)
-        b_tr = _translit(brand)
-        return difflib.SequenceMatcher(None, w_tr, b_tr).ratio() >= 0.80
+        return bool(w_ph and b_ph and difflib.SequenceMatcher(None, w_ph, b_ph).ratio() >= 0.78)
 
 
 def _is_numeric(val: Any) -> bool:
@@ -723,6 +809,7 @@ def scan_gold_dataset(
     path: Path,
     proposal: MarketSchemaProposal,
     min_brand_count: int = 2,
+    llm: Any = None,
 ) -> MarketBootstrapData:
     """Швидко читає таблицю через calamine та наповнює значеннями (бренди, коди, values)."""
     from adn.read import _index_headers, _sheet_rows
@@ -757,9 +844,15 @@ def scan_gold_dataset(
         primary_field_idx = pos.get(proposal.fields[0].name)
 
     hs_counter: Counter[str] = Counter()
-    brand_texts: dict[str, list[str]] = {}
+    brand_field_names = [f.name for f in proposal.fields if f.kind == "brand" and f.name in field_indices]
+    brand_counts_by_field: dict[str, Counter[str]] = {fname: Counter() for fname in brand_field_names}
+    brand_texts_by_field: dict[str, dict[str, list[str]]] = {fname: {} for fname in brand_field_names}
+    brand_tokens_by_field: dict[str, dict[str, Counter[str]]] = {fname: {} for fname in brand_field_names}
+    all_tokens_by_field: dict[str, Counter[str]] = {fname: Counter() for fname in brand_field_names}
+    cased_tokens_by_field: dict[str, dict[str, Counter[str]]] = {fname: {} for fname in brand_field_names}
+
     values_sets: dict[str, Counter[str]] = {
-        f.name: Counter() for f in proposal.fields if f.kind == "values"
+        f.name: Counter() for f in proposal.fields if f.kind == "values" and f.name in field_indices
     }
 
     rows_scanned = 0
@@ -790,18 +883,25 @@ def scan_gold_dataset(
                         pref = hs_clean[:6] if len(hs_clean) >= 6 else hs_clean[:4]
                         hs_counter[pref] += 1
 
-        # Збір брендів
-        for f in proposal.fields:
-            if f.kind == "brand" and f.name in field_indices:
-                idx = field_indices[f.name]
-                if idx < len(row):
-                    b_val = row[idx]
-                    if b_val is not None:
-                        b_str = str(b_val).strip()
-                        if b_str:
-                            brand_texts.setdefault(b_str, [])
-                            if desc_str and len(brand_texts[b_str]) < 30:
-                                brand_texts[b_str].append(desc_str)
+        # Збір брендів окремо для кожного brand поля
+        for fname in brand_field_names:
+            idx = field_indices[fname]
+            if idx < len(row):
+                b_val = row[idx]
+                if b_val is not None:
+                    b_str = str(b_val).strip()
+                    if b_str:
+                        brand_counts_by_field[fname][b_str] += 1
+                        if desc_str:
+                            b_descs = brand_texts_by_field[fname].setdefault(b_str, [])
+                            if len(b_descs) < 100 and desc_str not in b_descs:
+                                b_descs.append(desc_str)
+                            for w in _words(desc_str):
+                                if len(w) >= 3:
+                                    wl = w.lower()
+                                    brand_tokens_by_field[fname].setdefault(b_str, Counter())[wl] += 1
+                                    all_tokens_by_field[fname][wl] += 1
+                                    cased_tokens_by_field[fname].setdefault(wl, Counter())[w] += 1
 
         # Збір категорій
         for f in proposal.fields:
@@ -825,31 +925,86 @@ def scan_gold_dataset(
             if cum / total_hs >= 0.99 or len(selected_hs) >= 10:
                 break
 
-    # Обробка брендів та їхніх аліасів
-    brand_known: dict[str, list[str]] = {}
-    for brand, sample_descs in brand_texts.items():
-        if len(sample_descs) < min_brand_count and len(brand_texts) > 20:
-            continue
-        aliases: set[str] = {brand}
-        for desc in sample_descs:
-            alias = extract_alias(desc, brand, cutoff=0.75, known_aliases=list(aliases))
-            if alias:
-                aliases.add(alias)
-            else:
+    # Обробка брендів та їхніх аліасів для кожного brand поля
+    field_brand_known: dict[str, dict[str, list[str]]] = {}
+    for fname in brand_field_names:
+        b_counts = brand_counts_by_field[fname]
+        b_texts = brand_texts_by_field[fname]
+        b_tokens = brand_tokens_by_field[fname]
+        all_toks = all_tokens_by_field[fname]
+        cased_toks = cased_tokens_by_field[fname]
+
+        brand_known: dict[str, list[str]] = {}
+        llm_batch_data: list[dict[str, Any]] = []
+
+        for brand, sample_descs in b_texts.items():
+            cnt = b_counts[brand]
+            if cnt < min_brand_count and len(b_counts) > 20:
+                continue
+
+            aliases: set[str] = {brand}
+            for desc in sample_descs:
+                alias = extract_alias(desc, brand, cutoff=0.75, known_aliases=list(aliases))
+                if alias:
+                    aliases.add(alias)
                 for w in _words(desc):
                     if len(w) >= 3 and _words_match_brand(w, brand):
                         aliases.add(w)
-        brand_known[brand] = sorted(aliases, key=lambda a: (-len(a), a))
+
+            # Статистичний відбір специфічних токенів (лінійки / суббренди)
+            candidates: list[str] = []
+            for tok_lower, count_for_brand in b_tokens.get(brand, Counter()).most_common(25):
+                if tok_lower in _BRAND_ALIAS_STOP or _INCLUDE_UNIT.search(tok_lower):
+                    continue
+                total_cnt = all_toks.get(tok_lower, 0)
+                if total_cnt == 0:
+                    continue
+                spec = count_for_brand / total_cnt
+                cased_variants = cased_toks.get(tok_lower, Counter())
+                if not cased_variants:
+                    continue
+                best_cased = cased_variants.most_common(1)[0][0]
+
+                if (best_cased[0].isupper() or best_cased.isupper()) and len(best_cased) >= 3:
+                    if spec >= 0.95 and count_for_brand >= 3:
+                        aliases.add(best_cased)
+                    elif spec >= 0.80 and count_for_brand >= 2:
+                        candidates.append(best_cased)
+
+            brand_known[brand] = sorted(aliases, key=lambda a: (-len(a), a))
+
+            if llm and getattr(llm, "name", None) not in {"none", "noop", None}:
+                llm_batch_data.append({
+                    "brand": brand,
+                    "aliases": list(aliases),
+                    "candidates": candidates[:8],
+                    "samples": sample_descs[:3],
+                })
+
+        # Пакетне уточнення аліасів через LLM (якщо прапорець --llm передано)
+        if llm_batch_data:
+            refined = refine_gold_aliases_with_llm(llm_batch_data, llm=llm)
+            for brand, extra_aliases in refined.items():
+                if brand in brand_known:
+                    cur_set = set(brand_known[brand])
+                    for ea in extra_aliases:
+                        cur_set.add(ea)
+                    brand_known[brand] = sorted(cur_set, key=lambda a: (-len(a), a))
+
+        field_brand_known[fname] = brand_known
 
     # Складання наповнених полів
     initialized_fields = []
     for f in proposal.fields:
         if f.kind == "brand":
+            fname = f.name
+            b_counts = brand_counts_by_field.get(fname, Counter())
+            known_for_field = field_brand_known.get(fname, {})
             sorted_known = {
-                b: brand_known[b]
+                b: known_for_field[b]
                 for b in sorted(
-                    brand_known,
-                    key=lambda x: -len(brand_texts.get(x, [])),
+                    known_for_field,
+                    key=lambda x: -b_counts.get(x, 0),
                 )
             }
             initialized_fields.append(

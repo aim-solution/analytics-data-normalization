@@ -75,12 +75,16 @@ class NoopLLM:
     def fill(self, items: list[tuple[str, list[Field]]]) -> list[dict]:
         return [{} for _ in items]
 
+    def generate_json(self, prompt: str) -> dict | None:
+        return None
+
 
 class MockLLM:
     """Для тестів: needle у тексті → словник полів (MOCK_LLM_ANSWERS jsonl)."""
     name = "mock"
 
-    def __init__(self, rules: list[dict] | None = None):
+    def __init__(self, rules: list[dict] | None = None, responses: dict | None = None):
+        self.responses = responses or {}
         if rules is not None:
             self.rules = rules
             return
@@ -96,6 +100,12 @@ class MockLLM:
             hit = next((r for r in self.rules if r.get("needle") and r["needle"] in fragment), {})
             out.append(validate_llm(hit.get("fields") or hit, fields))
         return out
+
+    def generate_json(self, prompt: str) -> dict | None:
+        for k, v in self.responses.items():
+            if k in prompt:
+                return v
+        return self.responses.get("_default")
 
 
 class VertexLLM:
@@ -186,6 +196,45 @@ class VertexLLM:
             with ThreadPoolExecutor(max_workers=self.concurrency) as ex:
                 return list(ex.map(one, items))
         return [one(x) for x in items]
+
+    def generate_json(self, prompt: str) -> dict | None:
+        import requests
+
+        url = (
+            f"{self.endpoint}/v1/projects/{self.project}/locations/{self.location}"
+            f"/publishers/google/models/{self.model}:generateContent"
+        )
+        try:
+            token = self._token()
+        except RuntimeError:
+            return None
+        headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+        body = {
+            "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+            "generationConfig": {
+                "temperature": self.temperature,
+                "responseMimeType": "application/json",
+            },
+        }
+        for attempt in range(self.retries + 1):
+            try:
+                r = requests.post(url, headers=headers, json=body, timeout=self.timeout)
+                r.raise_for_status()
+                txt = r.json()["candidates"][0]["content"]["parts"][0]["text"]
+                return json.loads(txt)
+            except (requests.Timeout, requests.ConnectionError):
+                if attempt < self.retries:
+                    time.sleep(1.5 * (attempt + 1))
+                    continue
+                return None
+            except requests.HTTPError as exc:
+                if exc.response is not None and exc.response.status_code >= 500 and attempt < self.retries:
+                    time.sleep(1.5 * (attempt + 1))
+                    continue
+                return None
+            except Exception:  # noqa: BLE001
+                return None
+        return None
 
 
 def get_llm(provider: str | None = None):

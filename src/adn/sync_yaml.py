@@ -17,6 +17,33 @@ _KEY_LINE = re.compile(
     r"^(\s*)((?:\"(?:\\.|[^\"])*\"|'(?:\\.|[^'])*'|[^:#\n]+?))\s*:\s*(.*)$"
 )
 
+_CYR_TO_LAT: dict[str, str] = {
+    "а": "a", "б": "b", "в": "v", "г": "g", "ґ": "g", "д": "d", "е": "e", "є": "ye",
+    "ж": "zh", "з": "z", "и": "i", "і": "i", "ї": "yi", "й": "i", "к": "k", "л": "l",
+    "м": "m", "н": "n", "о": "o", "п": "p", "р": "r", "с": "s", "т": "t", "у": "u",
+    "ф": "f", "х": "kh", "ц": "ts", "ч": "ch", "ш": "sh", "щ": "shch", "ю": "yu",
+    "я": "ya", "ь": "", "ъ": "", "ы": "i", "э": "e", "ё": "yo",
+}
+
+
+def _translit_to_lat(s: str) -> str:
+    """Транслітерує кириличний текст у латиницю для міжмовного зіставлення."""
+    return "".join(_CYR_TO_LAT.get(ch, ch) for ch in s.lower() if ch.isalnum() or ch.isspace())
+
+
+def _norm_phonetic(s: str) -> str:
+    """Нормалізує подібні фонетичні звуки (w/v, c/k, ph/f, kh/h, y/i, j/i)."""
+    return (
+        s.lower()
+        .replace("w", "v")
+        .replace("ck", "k")
+        .replace("c", "k")
+        .replace("ph", "f")
+        .replace("kh", "h")
+        .replace("y", "i")
+        .replace("j", "i")
+    )
+
 
 @dataclass
 class AliasAdd:
@@ -70,20 +97,22 @@ def extract_alias(
     cutoff: float = 0.86,
     known_aliases: list[str] | None = None,
 ) -> str | None:
-    """Вікно 1–3 слів, fold якого збігається з брендом/аліасом або схожий ≥ cutoff."""
+    """Вікно 1–3 слів, fold/фонетика якого збігається з брендом/аліасом або схожий ≥ cutoff."""
     tokens = _words(text)
     if not tokens:
         return None
 
-    targets: list[tuple[str, float]] = []
+    targets: list[tuple[str, str, float]] = []
     b_fold = fold(brand)
+    b_ph = _norm_phonetic(_translit_to_lat(brand))
     if len(b_fold) >= MIN_ALIAS_LEN:
-        targets.append((b_fold, 1.0))
+        targets.append((b_fold, b_ph, 1.0))
 
     for a in (known_aliases or []):
         af = fold(a)
+        aph = _norm_phonetic(_translit_to_lat(a))
         if len(af) >= MIN_ALIAS_LEN and af != b_fold and af not in [t[0] for t in targets]:
-            targets.append((af, 0.95))
+            targets.append((af, aph, 0.95))
 
     # Для багатослівних брендів перевіряємо також префікси слів довжиною >= 4
     b_words = _words(brand)
@@ -91,8 +120,9 @@ def extract_alias(
         for k in range(len(b_words) - 1, 0, -1):
             sub = " ".join(b_words[:k])
             sub_f = fold(sub)
+            sub_ph = _norm_phonetic(_translit_to_lat(sub))
             if len(sub_f) >= 4 and sub_f not in [t[0] for t in targets]:
-                targets.append((sub_f, 0.85))
+                targets.append((sub_f, sub_ph, 0.85))
 
     exact: tuple[float, int, int, str] | None = None
     fuzzy: tuple[float, int, int, str] | None = None
@@ -103,15 +133,22 @@ def extract_alias(
             wfold = fold(window)
             if len(wfold) < MIN_ALIAS_LEN:
                 continue
+            w_ph = _norm_phonetic(_translit_to_lat(window))
 
-            for target_fold, weight in targets:
+            for target_fold, target_ph, weight in targets:
                 if wfold == target_fold:
                     cand = (1.0 * weight, n, -i, window)
                     if exact is None or cand > exact:
                         exact = cand
                     continue
 
-                score = _ratio(wfold, target_fold)
+                if len(w_ph) >= 3 and len(target_ph) >= 3 and w_ph == target_ph:
+                    cand = (0.98 * weight, n, -i, window)
+                    if exact is None or cand > exact:
+                        exact = cand
+                    continue
+
+                score = max(_ratio(wfold, target_fold), _ratio(w_ph, target_ph))
                 if score >= cutoff:
                     cand = (score * weight, n, -i, window)
                     if fuzzy is None or cand > fuzzy:
