@@ -527,3 +527,119 @@ def test_is_monitoring_source():
     assert not is_monitoring_source(["IM_EX", "TNVED", "CCD_SD_TXT"])
 
 
+def test_heuristic_schema_proposal_detects_section():
+    headers = [
+        "Номенклатура товарів/послуг",
+        "Код УКТЗЕД",
+        "Type",
+        "Shape",
+        "Length, m",
+        "d1, m",
+        "d2, m",
+        "d3, m",
+        "Thickness, m",
+    ]
+    sample = [
+        [
+            "U-профіль 1,5 мм т(32х200х32 3,000м.)",
+            "721691",
+            "Профіль",
+            "U",
+            3.0,
+            0.2,
+            0.032,
+            0.032,
+            0.0015,
+        ],
+        [
+            "Z-профіль 2,0 мм т(35х76х35 2,000м.)",
+            "721691",
+            "Профіль",
+            "Z",
+            2.0,
+            0.076,
+            0.035,
+            0.035,
+            0.002,
+        ],
+    ]
+    proposal = propose_schema_with_llm(headers, sample, "sheet1", llm=None)
+    assert len(proposal.fields) == 1
+    sec = proposal.fields[0]
+    assert sec.name == "section"
+    assert sec.kind == "section"
+    assert sec.extra.get("type_column") == "Type"
+    assert sec.extra.get("shape_column") == "Shape"
+    assert sec.extra.get("dims") == ["d1, m", "d2, m", "d3, m"]
+    assert "d1, m" not in [f.name for f in proposal.fields if f.kind == "length_m"]
+
+
+def test_heuristic_raw_fields_detects_section(tmp_path):
+    from adn.init_market import _heuristic_raw_fields
+
+    descs = [
+        "U-профіль 1,5 мм т(32х200х32 3,000м.)",
+        "U-профіль 2,0 мм т(32х104х32 3,000м.)",
+        "Z-профіль 2,0 мм т(35х76х35 2,000м.)",
+        "С-профіль 1,5 мм(32х150х32 3,000м.)",
+        "Омега-профіль 1,00 мм т(20х20х40х20х20 3,000м.)",
+    ]
+    title, include, fields = _heuristic_raw_fields(descs)
+    kinds = [f.kind for f in fields]
+    assert "section" in kinds
+    sec_field = next(f for f in fields if f.kind == "section")
+    assert "U" in sec_field.extra.get("shapes", {})
+    assert "d1, m" in sec_field.extra.get("dims", [])
+
+
+def test_dump_and_load_section_market_yaml(tmp_path):
+    from adn.init_market import (
+        InitializedField,
+        MarketBootstrapData,
+        dump_market_yaml,
+    )
+
+    data = MarketBootstrapData(
+        proposal=MarketSchemaProposal(
+            title="Гнутий профіль",
+            sheet="data",
+            description="Опис",
+            hs_code="Код",
+            keep=["Дата", "Кількість"],
+            fields=[ColumnSpec(name="section", kind="section")],
+        ),
+        hs_codes=["721691"],
+        fields=[
+            InitializedField(
+                name="section",
+                kind="section",
+                extra={
+                    "type_column": "Type",
+                    "type_value": "Профіль",
+                    "shape_column": "Shape",
+                    "shapes": {
+                        "U": "(?i)^u[\\s-]*проф",
+                        "Z": "(?i)^z[\\s-]*проф",
+                    },
+                    "thickness_column": "Thickness, m",
+                    "length_column": "Length, m",
+                    "dims": ["d1, m", "d2, m", "d3, m"],
+                },
+            )
+        ],
+        rows_scanned=10,
+        positive_rows=10,
+    )
+    yaml_text = dump_market_yaml(data)
+    out_file = tmp_path / "test_sec.yaml"
+    out_file.write_text(yaml_text, encoding="utf-8")
+
+    market = load_market(out_file)
+    assert market.title == "Гнутий профіль"
+    sec_f = next(f for f in market.fields if f.kind == "section")
+    assert sec_f.output_columns() == [
+        "Type", "Shape", "Thickness, m", "Length, m", "d1, m", "d2, m", "d3, m"
+    ]
+
+
+

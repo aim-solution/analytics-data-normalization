@@ -28,14 +28,14 @@ INIT_PROMPT = """Ти допомагаєш ініціалізувати конф
   "keep": ["Список сирих технічних/бухгалтерських колонок документа, які треба зберегти в результат без змін"],
   "fields": [
     {{
-      "name": "Точна назва еталонної колонки аналітика для нормалізації товару",
-      "kind": "brand | values | text | weight_kg | dims | thickness_mm | quantity"
+      "name": "Точна назва еталонної колонки аналітика (або 'section' / 'dims' для складених геометрій)",
+      "kind": "brand | values | text | weight_kg | dims | section | thickness_mm | length_m | quantity"
     }}
   ]
 }}
 
 КРИТИЧНІ ПРАВИЛА:
-- У "fields" мають потрапити ТІЛЬКИ колонки нормалізації товару (ТМ, бренд, вид, тип, призначення, вага за штуку, товщина).
+- У "fields" мають потрапити ТІЛЬКИ колонки нормалізації товару (ТМ, бренд, вид, тип, призначення, вага за штуку, геометричні параметри).
 - У "fields" НЕ ПОВИННІ потрапляти технічні реквізити документа (області, райони, ІПН продавця/покупця, реєстраційні номери, дати реєстрації, ставки податків, суми ПДВ, загальна вартість або вага партії) — вони мають іти в "keep".
 
 Правила визначення kind для полів аналітика:
@@ -43,7 +43,9 @@ INIT_PROMPT = """Ти допомагаєш ініціалізувати конф
 - "values": категоріальна ознака з обмеженим набором значень (Type, Вид, Призначення, Сегмент).
 - "weight_kg": вага чи маса однієї штуки (Вага за штуку кг).
 - "thickness_mm": товщина в мм.
-- "dims": лінійні розміри.
+- "length_m": лінійна довжина виробу в метрах (не плутати з поличками чи товщиною перерізу).
+- "dims": тривимірні габарити (товщина, ширина, довжина через х).
+- "section": фасонний прокат / вироби зі складеним перерізом з координатною серією поличок (d1..d5 або Shape/Thickness). Якщо в таблиці є група d1..d5 або Shape, використовуй одне поле kind: "section".
 - "quantity": фасовка або кількість в упаковці.
 - "text": інший вільний текст аналітика.
 
@@ -63,12 +65,15 @@ RAW_INIT_PROMPT = """Ти допомагаєш налаштувати конфі
 {descriptions}
 
 Твоє завдання — проаналізувати ці описи і запропонувати структуру цільових полів для нормалізації:
-1. Назва ринку ("title", коротка українською, наприклад: Корм для тварин, Теплоізоляція, Шини).
+1. Назва ринку ("title", коротка українською, наприклад: Корм для тварин, Теплоізоляція, Гнутий профіль, Шини).
 2. Рядок ключових слів для фільтра ринку ("include", слова через | для регулярного виразу, наприклад: "собак|кіш|дог").
 3. Список рекомендованих полів ("fields"):
-   - Торгова марка / бренд ("kind": "brand") — завжди потрібен, якщо в товарах є бренди.
+   - Торгова марка / бренд ("kind": "brand") — якщо в товарах є бренди.
    - Категорія / Вид / Тип товару ("kind": "values", "values": ["Варіант 1", "Варіант 2"] — запропонуй 2-6 типових значень категорій, які видно з описів).
-   - Фізичні вимірники за потреби ("kind": "weight_kg" для ваги, "thickness_mm" для товщини, "volume_l" для об'єму, "quantity" для кількості/фасовки), якщо такі вимірники присутні в описах.
+   - Фізичні вимірники за потреби ("kind": "weight_kg" для ваги, "thickness_mm" для товщини, "volume_l" для об'єму, "quantity" для кількості/фасовки).
+   - Багатовимірні та складені геометричні поля:
+     - "kind": "dims" для 3D габаритів виробів (товщина/ширина/довжина, наприклад 1200х600х50).
+     - "kind": "section" для виробів зі складеним перерізом чи координатною серією поличок (наприклад формули 32х100х32).
 
 Поверни виключно валідний JSON. Без коментарів і без markdown backticks:
 {{
@@ -76,8 +81,7 @@ RAW_INIT_PROMPT = """Ти допомагаєш налаштувати конфі
   "include": "ключові|слова",
   "fields": [
     {{"name": "ТМ", "kind": "brand"}},
-    {{"name": "Type", "kind": "values", "values": ["Значення 1", "Значення 2"]}},
-    {{"name": "Вага за штуку, кг", "kind": "weight_kg"}}
+    {{"name": "Type", "kind": "values", "values": ["Значення 1", "Значення 2"]}}
   ]
 }}
 """
@@ -109,6 +113,7 @@ GOLD_ALIAS_PROMPT = """Ти експерт з нормалізації това�
 class ColumnSpec:
     name: str
     kind: str
+    extra: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -549,7 +554,12 @@ def propose_raw_fields_with_llm(
                 if kind not in KNOWN_KINDS:
                     kind = "text"
                 vals = [str(v) for v in (f.get("values") or []) if str(v).strip()]
-                fields.append(InitializedField(name=fname, kind=kind, values=vals))
+                extra = {k: v for k, v in f.items() if k not in ("name", "kind", "values")}
+                if kind in ("section", "dims") and not extra:
+                    comp = _detect_composite_raw_field(descriptions)
+                    if comp and comp.kind == kind:
+                        extra = dict(comp.extra)
+                fields.append(InitializedField(name=fname, kind=kind, values=vals, extra=extra))
             if fields:
                 if not include_hint:
                     _title, include_hint = draft_title_and_include(descriptions)
@@ -560,6 +570,72 @@ def propose_raw_fields_with_llm(
     return _heuristic_raw_fields(descriptions)
 
 
+def _detect_composite_raw_field(descriptions: list[str]) -> InitializedField | None:
+    """Синтаксичний аналіз зразків описів для визначення багатовимірних розмірів або перерізу."""
+    if not descriptions:
+        return None
+    n = len(descriptions)
+
+    chain_section_matches = 0
+    discovered_shapes: set[str] = set()
+    max_segments = 3
+
+    for d in descriptions:
+        m_chain = re.search(r"(\d+(?:[.,]\d+)?(?:\s*[xх×*]\s*\d+(?:[.,]\d+)?){2,})", d)
+        if m_chain:
+            segs = re.split(r"\s*[xх×*]\s*", m_chain.group(1))
+            if len(segs) > max_segments:
+                max_segments = len(segs)
+            m_pref = re.search(
+                r"([A-Za-zА-Яа-яіІїЇєЄ0-9]+)\s*-\s*([A-Za-zА-Яа-яіІїЇєЄ]+)",
+                d,
+                re.I,
+            )
+            has_len_m = bool(re.search(r"\b\d+(?:[.,]\d+)?\s*м(?![а-яa-z])", d, re.I))
+            if m_pref or has_len_m or len(segs) >= 4:
+                chain_section_matches += 1
+                if m_pref:
+                    discovered_shapes.add(m_pref.group(1))
+
+    if n > 0 and (chain_section_matches / n) >= 0.15:
+        shapes: dict[str, str] = {}
+        for s in sorted(discovered_shapes):
+            if len(s) == 1 and s.lower() in ("c", "с"):
+                shapes[s] = "(?i)^[cс][\\s-]*"
+            elif len(s) == 1:
+                shapes[s] = f"(?i)^{s}[\\s-]*"
+            else:
+                shapes[s] = s.lower()
+
+        dims_count = min(max_segments, 5)
+        extra = {
+            "type_column": "Type",
+            "type_value": "",
+            "shape_column": "Shape",
+            "shapes": shapes,
+            "thickness_column": "Thickness, m",
+            "length_column": "Length, m",
+            "dims": [f"d{i}, m" for i in range(1, dims_count + 1)],
+        }
+        return InitializedField(name="section", kind="section", extra=extra)
+
+    box_matches = sum(
+        1 for d in descriptions if re.search(r"\b\d+\s*[xх×*]\s*\d+\s*[xх×*]\s*\d+\b", d)
+    )
+    if n > 0 and (box_matches / n) >= 0.15:
+        extra = {
+            "thickness": "Thickness, mm",
+            "width": "Width, mm",
+            "length": "Length, mm",
+            "thickness_range": [10, 400],
+            "width_range": [100, 2000],
+            "length_range": [200, 20000],
+        }
+        return InitializedField(name="dims", kind="dims", extra=extra)
+
+    return None
+
+
 def _heuristic_raw_fields(descriptions: list[str]) -> tuple[str, str, list[InitializedField]]:
     """Евристичний шаблон полів для сирого ринку."""
     title, include = draft_title_and_include(descriptions)
@@ -567,12 +643,18 @@ def _heuristic_raw_fields(descriptions: list[str]) -> tuple[str, str, list[Initi
         InitializedField(name="ТМ", kind="brand", known={}),
         InitializedField(name="Type", kind="values", values=[]),
     ]
-    has_weight = any(re.search(r"(?:^|[^\wа-яіїєґ])(кг|kg|кілограм\w*)(?:[^\wа-яіїєґ]|$)", d, re.I) for d in descriptions)
-    has_dims = any(re.search(r"(?:^|[^\wа-яіїєґ])(мм|mm|міліметр\w*)(?:[^\wа-яіїєґ]|$)", d, re.I) for d in descriptions)
-    if has_weight:
-        fields.append(InitializedField(name="Вага за штуку, кг", kind="weight_kg"))
-    if has_dims:
-        fields.append(InitializedField(name="Товщина, мм", kind="thickness_mm"))
+
+    composite = _detect_composite_raw_field(descriptions)
+    if composite:
+        fields.append(composite)
+    else:
+        has_weight = any(re.search(r"(?:^|[^\wа-яіїєґ])(кг|kg|кілограм\w*)(?:[^\wа-яіїєґ]|$)", d, re.I) for d in descriptions)
+        has_dims = any(re.search(r"(?:^|[^\wа-яіїєґ])(мм|mm|міліметр\w*)(?:[^\wа-яіїєґ]|$)", d, re.I) for d in descriptions)
+        if has_weight:
+            fields.append(InitializedField(name="Вага за штуку, кг", kind="weight_kg"))
+        if has_dims:
+            fields.append(InitializedField(name="Товщина, мм", kind="thickness_mm"))
+
     return title, include, fields
 
 
@@ -595,13 +677,17 @@ def _parse_proposal_dict(
         if not isinstance(f, dict):
             continue
         fname = f.get("name")
+        kind = str(f.get("kind") or "text").strip().lower()
+        if kind not in KNOWN_KINDS:
+            kind = "text"
+        if kind in ("section", "dims"):
+            extra = {k: v for k, v in f.items() if k not in ("name", "kind")}
+            fields.append(ColumnSpec(name=fname or kind, kind=kind, extra=extra))
+            continue
         if fname not in valid_set:
             fname = _find_best_match(fname, valid_headers)
         if not fname or fname in {desc, hs} or fname in keep:
             continue
-        kind = str(f.get("kind") or "text").strip().lower()
-        if kind not in KNOWN_KINDS:
-            kind = "text"
         fields.append(ColumnSpec(name=fname, kind=kind))
 
     return MarketSchemaProposal(
@@ -694,6 +780,14 @@ def _is_numeric(val: Any) -> bool:
 def _infer_measure_kind(header: str) -> str:
     """Визначає фізичний вимірник за стандартними одиницями СІ (не залежить від ринку)."""
     hl = header.lower()
+    # Якщо заголовок є індексованим координатно-геометричним слотом (d1, d2, dim1 тощо), це не скалярний вимірник
+    if re.search(r"^[a-zа-я_]+\d+(?:[^\w].*)?$", hl):
+        return "text"
+    # Якщо це товщина, це не довжина (наприклад "Thickness, m")
+    if re.search(r"товщ|thick", hl):
+        if re.search(r"(?:^|[^\wа-яіїєґ])(мм|mm|міліметр\w*|millimeter\w*)(?:[^\wа-яіїєґ]|$)", hl):
+            return "thickness_mm"
+        return "text"
     if re.search(r"(?:^|[^\wа-яіїєґ])(кг|kg|кілограм\w*|kilogram\w*)(?:[^\wа-яіїєґ]|$)", hl):
         return "weight_kg"
     if re.search(r"(?:^|[^\wа-яіїєґ])(мм|mm|міліметр\w*|millimeter\w*)(?:[^\wа-яіїєґ]|$)", hl):
@@ -707,6 +801,136 @@ def _infer_measure_kind(header: str) -> str:
     return "text"
 
 
+def _detect_composite_section_or_dims(
+    headers: list[str], sample: list[list[Any]]
+) -> tuple[list[ColumnSpec], set[str]]:
+    """Абстрактне виявлення складених геометричних вимірників (section або dims) за структурою колонок."""
+    consumed: set[str] = set()
+    specs: list[ColumnSpec] = []
+
+    # 1. Пошук індексованих координатних слотів (наприклад d1, d2... або dim1, dim2...)
+    slot_rx = re.compile(r"^([a-zA-Zа-яА-Я_]+)(\d+)(.*)$")
+    slot_groups: dict[tuple[str, str], list[tuple[int, str]]] = {}
+    for h in headers:
+        m = slot_rx.match(h.strip())
+        if m:
+            pfx = m.group(1).lower()
+            idx = int(m.group(2))
+            sfx = m.group(3).strip().lower()
+            slot_groups.setdefault((pfx, sfx), []).append((idx, h))
+
+    for (pfx, sfx), items in slot_groups.items():
+        if len(items) >= 2:
+            sorted_dims = [h for idx, h in sorted(items, key=lambda x: x[0])]
+            shape_col = next(
+                (
+                    h
+                    for h in headers
+                    if re.search(r"(?:^|[^\w])(shape|форма|переріз|section)(?:[^\w]|$)", h, re.I)
+                ),
+                None,
+            )
+            thick_col = next(
+                (
+                    h
+                    for h in headers
+                    if re.search(r"(?:^|[^\w])(thickness|товщин\w*)(?:[^\w]|$)", h, re.I)
+                ),
+                None,
+            )
+            len_col = next(
+                (
+                    h
+                    for h in headers
+                    if re.search(r"(?:^|[^\w])(length|довжин\w*)(?:[^\w]|$)", h, re.I)
+                    and not re.search(r"r\.?m|погон", h, re.I)
+                ),
+                None,
+            )
+            type_col = next(
+                (h for h in headers if re.search(r"^(?:type|тип)$", h.strip(), re.I)),
+                None,
+            )
+
+            if shape_col or thick_col:
+                shapes: dict[str, str] = {}
+                if shape_col:
+                    sc_idx = headers.index(shape_col)
+                    unique_shapes = set()
+                    for row in sample:
+                        if sc_idx < len(row) and row[sc_idx]:
+                            v = str(row[sc_idx]).strip()
+                            if v and v.lower() not in ("no", "none", "false", "0"):
+                                unique_shapes.add(v)
+                    for sh in sorted(unique_shapes):
+                        if len(sh) == 1 and sh.lower() in ("c", "с"):
+                            shapes[sh] = "(?i)^[cс][\\s-]*"
+                        elif len(sh) == 1:
+                            shapes[sh] = f"(?i)^{sh}[\\s-]*"
+                        else:
+                            shapes[sh] = sh.lower()
+
+                type_val = ""
+                if type_col:
+                    tc_idx = headers.index(type_col)
+                    t_counts: Counter[str] = Counter()
+                    for row in sample:
+                        if tc_idx < len(row) and row[tc_idx]:
+                            v = str(row[tc_idx]).strip()
+                            if v and v.lower() not in ("no", "none", "false", "0"):
+                                t_counts[v] += 1
+                    if t_counts:
+                        type_val = t_counts.most_common(1)[0][0]
+
+                extra = {
+                    "type_column": type_col,
+                    "type_value": type_val or "",
+                    "shape_column": shape_col,
+                    "shapes": shapes,
+                    "thickness_column": thick_col,
+                    "length_column": len_col,
+                    "dims": sorted_dims,
+                }
+                extra = {k: v for k, v in extra.items() if v is not None}
+                cols_to_consume = [c for c in [*sorted_dims, shape_col, thick_col, len_col, type_col] if c]
+                consumed.update(cols_to_consume)
+                specs.append(ColumnSpec(name="section", kind="section", extra=extra))
+                return specs, consumed
+
+    # 2. Якщо індексованих слотів немає, але є тривимірні габарити (товщина, ширина, довжина)
+    thick_col = next(
+        (h for h in headers if re.search(r"(?:^|[^\w])(thickness|товщин\w*)(?:[^\w]|$)", h, re.I)),
+        None,
+    )
+    width_col = next(
+        (h for h in headers if re.search(r"(?:^|[^\w])(width|ширин\w*)(?:[^\w]|$)", h, re.I)),
+        None,
+    )
+    len_col = next(
+        (
+            h
+            for h in headers
+            if re.search(r"(?:^|[^\w])(length|довжин\w*)(?:[^\w]|$)", h, re.I)
+            and not re.search(r"r\.?m|погон", h, re.I)
+        ),
+        None,
+    )
+    if thick_col and width_col and len_col:
+        extra = {
+            "thickness": thick_col,
+            "width": width_col,
+            "length": len_col,
+            "thickness_range": [10, 400],
+            "width_range": [100, 2000],
+            "length_range": [200, 20000],
+        }
+        consumed.update([thick_col, width_col, len_col])
+        specs.append(ColumnSpec(name="dims", kind="dims", extra=extra))
+        return specs, consumed
+
+    return specs, consumed
+
+
 def _heuristic_schema_proposal(
     headers: list[str], sample: list[list[Any]], sheet_name: Any
 ) -> MarketSchemaProposal:
@@ -717,9 +941,12 @@ def _heuristic_schema_proposal(
     desc = src.description or guess_description(headers, sample) or (headers[0] if headers else "Опис")
     hs = src.hs_code or guess_hs(headers)
     keep = list(src.keep) if src.kind != "unknown" else []
-    fields = []
+
+    composite_specs, consumed = _detect_composite_section_or_dims(headers, sample)
+    fields = list(composite_specs)
+
     for h in headers:
-        if h in {desc, hs} or h in keep:
+        if h in {desc, hs} or h in keep or h in consumed:
             continue
         hl = h.lower()
         if RAW_RX.search(h.strip()):
@@ -823,7 +1050,7 @@ def bootstrap_raw_dataset(
         description=description,
         hs_code=hs_code,
         keep=short_keep,
-        fields=[ColumnSpec(name=f.name, kind=f.kind) for f in fields],
+        fields=[ColumnSpec(name=f.name, kind=f.kind, extra=f.extra) for f in fields],
     )
     return MarketBootstrapData(
         proposal=proposal,
@@ -875,7 +1102,15 @@ def scan_gold_dataset(
             primary_field_idx = pos[f.name]
             break
     if primary_field_idx is None and proposal.fields:
-        primary_field_idx = pos.get(proposal.fields[0].name)
+        for f in proposal.fields:
+            if f.name in pos:
+                primary_field_idx = pos[f.name]
+                break
+            if f.kind == "section":
+                sc = f.extra.get("shape_column") or f.extra.get("type_column")
+                if sc and sc in pos:
+                    primary_field_idx = pos[sc]
+                    break
 
     hs_counter: Counter[str] = Counter()
     brand_field_names = [f.name for f in proposal.fields if f.kind == "brand" and f.name in field_indices]
@@ -1060,7 +1295,42 @@ def scan_gold_dataset(
                 InitializedField(name=f.name, kind=f.kind, values=common_vals)
             )
         else:
-            initialized_fields.append(InitializedField(name=f.name, kind=f.kind))
+            if f.kind == "section":
+                shape_col = f.extra.get("shape_column")
+                if shape_col and shape_col in pos:
+                    sc_idx = pos[shape_col]
+                    all_shapes = set()
+                    for raw in data[1:]:
+                        if raw and sc_idx < len(raw) and raw[sc_idx]:
+                            sv = str(raw[sc_idx]).strip()
+                            if sv and sv.lower() not in ("no", "none", "false", "0"):
+                                all_shapes.add(sv)
+                    shapes_dict = dict(f.extra.get("shapes") or {})
+                    for sh in sorted(all_shapes):
+                        if sh not in shapes_dict:
+                            if len(sh) == 1 and sh.lower() in ("c", "с"):
+                                shapes_dict[sh] = "(?i)^[cс][\\s-]*"
+                            elif len(sh) == 1:
+                                shapes_dict[sh] = f"(?i)^{sh}[\\s-]*"
+                            else:
+                                shapes_dict[sh] = sh.lower()
+                    f.extra["shapes"] = shapes_dict
+
+                type_col = f.extra.get("type_column")
+                if type_col and type_col in pos:
+                    tc_idx = pos[type_col]
+                    type_counter: Counter[str] = Counter()
+                    for raw in data[1:]:
+                        if raw and tc_idx < len(raw) and raw[tc_idx]:
+                            tv = str(raw[tc_idx]).strip()
+                            if tv and tv.lower() not in ("no", "none", "false", "0"):
+                                type_counter[tv] += 1
+                    if type_counter:
+                        f.extra["type_value"] = type_counter.most_common(1)[0][0]
+
+            initialized_fields.append(
+                InitializedField(name=f.name, kind=f.kind, extra=f.extra)
+            )
 
     return MarketBootstrapData(
         proposal=proposal,
@@ -1128,7 +1398,11 @@ def dump_market_yaml(data: MarketBootstrapData) -> str:
     lines.append("fields:")
 
     for f in data.fields:
-        lines.append(f"  {json.dumps(f.name, ensure_ascii=False)}:")
+        if re.match(r"^[a-zA-Z0-9_-]+$", f.name):
+            field_key = f.name
+        else:
+            field_key = json.dumps(f.name, ensure_ascii=False)
+        lines.append(f"  {field_key}:")
         if f.kind == "brand":
             lines.append("    kind: brand")
             if f.known:
@@ -1144,6 +1418,26 @@ def dump_market_yaml(data: MarketBootstrapData) -> str:
             lines.append(f"    values: {v_str}")
         elif f.kind in MEASURE_KINDS:
             lines.append(f"    kind: {f.kind}")
+            if f.extra:
+                for ek, ev in f.extra.items():
+                    if isinstance(ev, dict):
+                        lines.append(f"    {ek}:")
+                        for sub_k, sub_v in ev.items():
+                            sub_k_str = (
+                                str(sub_k)
+                                if re.match(r"^[a-zA-Z0-9_а-яА-ЯіІїЇєЄ-]+$", str(sub_k))
+                                else json.dumps(str(sub_k), ensure_ascii=False)
+                            )
+                            sub_v_str = json.dumps(str(sub_v), ensure_ascii=False)
+                            lines.append(f"      {sub_k_str}: {sub_v_str}")
+                    elif isinstance(ev, list):
+                        lines.append(f"    {ek}:")
+                        for item in ev:
+                            item_str = json.dumps(str(item), ensure_ascii=False)
+                            lines.append(f"      - {item_str}")
+                    else:
+                        ev_str = json.dumps(ev, ensure_ascii=False) if isinstance(ev, str) else str(ev)
+                        lines.append(f"    {ek}: {ev_str}")
         else:
             lines.append("    kind: text")
 
