@@ -339,6 +339,33 @@ def _format_sample(headers: list[Any], sample: list[list[Any]]) -> str:
     return "\n".join(lines)
 
 
+def _vertex_json(llm: Any, prompt: str) -> str | None:
+    """Відповідь Vertex generateContent. Немає requests або збій мережі — None, далі евристика."""
+    try:
+        import requests
+
+        url = (
+            f"{llm.endpoint}/v1/projects/{llm.project}/locations/{llm.location}"
+            f"/publishers/google/models/{llm.model}:generateContent"
+        )
+        headers_http = {
+            "Authorization": f"Bearer {llm._token()}",
+            "Content-Type": "application/json",
+        }
+        body = {
+            "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+            "generationConfig": {
+                "temperature": 0.0,
+                "responseMimeType": "application/json",
+            },
+        }
+        response = requests.post(url, headers=headers_http, json=body, timeout=llm.timeout)
+        response.raise_for_status()
+        return response.json()["candidates"][0]["content"]["parts"][0]["text"]
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def _format_sample_descriptions(descriptions: list[str]) -> str:
     lines = []
     for idx, d in enumerate(descriptions[:12], start=1):
@@ -366,32 +393,7 @@ def propose_schema_with_llm(
         )
         resp_text = None
         if hasattr(llm, "_token") and hasattr(llm, "project"):
-            import requests
-
-            url = (
-                f"{llm.endpoint}/v1/projects/{llm.project}/locations/{llm.location}"
-                f"/publishers/google/models/{llm.model}:generateContent"
-            )
-            token = llm._token()
-            headers_http = {
-                "Authorization": f"Bearer {token}",
-                "Content-Type": "application/json",
-            }
-            body = {
-                "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-                "generationConfig": {
-                    "temperature": 0.0,
-                    "responseMimeType": "application/json",
-                },
-            }
-            try:
-                r = requests.post(
-                    url, headers=headers_http, json=body, timeout=llm.timeout
-                )
-                r.raise_for_status()
-                resp_text = r.json()["candidates"][0]["content"]["parts"][0]["text"]
-            except Exception:  # noqa: BLE001, S110
-                resp_text = None
+            resp_text = _vertex_json(llm, prompt)
         elif hasattr(llm, "fill"):
             res = llm.fill([(prompt, [])])
             if res and isinstance(res[0], dict) and "description" in res[0]:
@@ -421,32 +423,7 @@ def propose_raw_fields_with_llm(
         )
         resp_text = None
         if hasattr(llm, "_token") and hasattr(llm, "project"):
-            import requests
-
-            url = (
-                f"{llm.endpoint}/v1/projects/{llm.project}/locations/{llm.location}"
-                f"/publishers/google/models/{llm.model}:generateContent"
-            )
-            token = llm._token()
-            headers_http = {
-                "Authorization": f"Bearer {token}",
-                "Content-Type": "application/json",
-            }
-            body = {
-                "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-                "generationConfig": {
-                    "temperature": 0.0,
-                    "responseMimeType": "application/json",
-                },
-            }
-            try:
-                r = requests.post(
-                    url, headers=headers_http, json=body, timeout=llm.timeout
-                )
-                r.raise_for_status()
-                resp_text = r.json()["candidates"][0]["content"]["parts"][0]["text"]
-            except Exception:  # noqa: BLE001, S110
-                resp_text = None
+            resp_text = _vertex_json(llm, prompt)
         elif hasattr(llm, "fill"):
             res = llm.fill([(prompt, [])])
             if res and isinstance(res[0], dict) and "fields" in res[0]:

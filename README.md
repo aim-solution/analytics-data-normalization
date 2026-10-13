@@ -23,7 +23,7 @@ cp .env.example .env               # лише якщо потрібен Vertex /
 adn parse "data/input/Триплекс_1.xlsx" --market markets/pet-feed.yaml
 
 # Кілька сирих файлів одним викликом (parse кожного + зшивка):
-adn parse part1.xlsx part2.xlsx -m markets/pet-feed.yaml --no-llm -o data/output/pet/q1.xlsx
+adn parse part1.xlsx part2.xlsx -m markets/pet-feed.yaml -o data/output/pet/q1.xlsx
 ```
 
 Опції:
@@ -33,7 +33,7 @@ adn parse part1.xlsx part2.xlsx -m markets/pet-feed.yaml --no-llm -o data/output
 | `--market` | файл ринку |
 | `--clusters 300` | скільки найбільших кластерів віддати в LLM |
 | `--sample 50` | розібрати лише 50 кластерів — швидка демонстрація |
-| `--no-llm` | тільки правила й ключові слова, без мережі |
+| `--llm` | увімкнути модель для порожніх полів. Без прапорця мережі немає |
 | `--fixes попередній.xlsx` | забрати правки аналітика з аркуша `unique` |
 | `--sync-yaml` | разом із `--fixes`: дописати нові аліаси брендів у yaml ринку |
 | `--output шлях.xlsx` | куди писати; інакше `data/output/<ринок>/` |
@@ -72,7 +72,7 @@ adn init "data/gold_dataset.xlsx" -o markets/gold-market.yaml --gold
    - Витягує всі торгові марки та їхні фактичні варіанти написання з описів (`known:` з аліасами).
    - Витягує унікальні значення категорій (`values:`).
 5. **Режим сирого файлу (`Raw`)**:
-   - Аналізує зразки товарних описів через LLM (або евристики з `--no-llm`).
+   - Аналізує зразки товарних описів евристикою. `--llm` просить схему в моделі.
    - Пропонує назву ринку, чернетку `include` з частих токенів опису, короткий `keep` і структуру полів.
    - `hs_codes` записує лише за домінантним префіксом; змішаний витяг залишає список порожнім.
 
@@ -103,12 +103,14 @@ adn init "data/gold_dataset.xlsx" -o markets/gold-market.yaml --gold
 
 ## Конфігурація LLM
 
-Без `--no-llm` береться `LLM_PROVIDER` з `.env` (`none` або `vertex`). Повторний прогін читає `markets/<ринок>.cache.jsonl` і в модель ідуть лише нові кластери.
+За замовчуванням модель вимкнена. `--llm` бере `LLM_PROVIDER` з `.env` (`vertex`). Повторний прогін читає `markets/<ринок>.cache.jsonl` і в модель ідуть лише нові кластери.
 
 ```bash
+adn parse "data/input/Триплекс_1.xlsx" --market markets/pet-feed.yaml --llm
+
 # .env
-LLM_PROVIDER=none           # або vertex
-GOOGLE_CLOUD_PROJECT=       # для vertex
+LLM_PROVIDER=vertex
+GOOGLE_CLOUD_PROJECT=
 GOOGLE_CLOUD_LOCATION=us-central1
 VERTEX_MODEL=gemini-2.5-flash
 ```

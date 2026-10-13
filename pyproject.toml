@@ -17,13 +17,11 @@ dependencies = [
     "rich>=13.7",
     "python-calamine>=0.2",
     "rapidfuzz>=3.9",
-]
-
-[project.optional-dependencies]
-llm = [
     "requests>=2.31",
     "google-auth>=2.30",
 ]
+
+[project.optional-dependencies]
 dev = [
     "pytest>=8.0",
     "ruff>=0.6",

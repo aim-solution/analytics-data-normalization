@@ -74,6 +74,92 @@ def test_heuristic_schema_proposal():
     assert "Сума ПДВ" not in kinds
 
 
+def test_schema_falls_back_when_requests_missing(monkeypatch):
+    import builtins
+
+    real_import = builtins.__import__
+
+    def hide_requests(name, *args, **kwargs):
+        if name == "requests" or name.startswith("requests."):
+            raise ModuleNotFoundError("No module named 'requests'")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", hide_requests)
+
+    class VertexLike:
+        name = "vertex"
+        endpoint = "https://example.invalid"
+        project = "p"
+        location = "us-central1"
+        model = "gemini"
+        timeout = 1
+
+        def _token(self):
+            raise AssertionError("токен не потрібен, якщо requests немає")
+
+    proposal = propose_schema_with_llm(
+        ["Номенклатура товарів/послуг", "ТМ"],
+        [["Корм Farmina 10 кг", "Фармина"]],
+        "sheet1",
+        llm=VertexLike(),
+    )
+    assert proposal.description == "Номенклатура товарів/послуг"
+    assert any(f.name == "ТМ" for f in proposal.fields)
+
+
+def test_get_llm_vertex_without_requests(monkeypatch):
+    import builtins
+
+    import pytest
+
+    from adn.llm import get_llm
+
+    monkeypatch.setenv("LLM_PROVIDER", "vertex")
+    monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "test-project")
+    real_import = builtins.__import__
+
+    def hide_requests(name, *args, **kwargs):
+        if name == "requests" or name.startswith("requests."):
+            raise ModuleNotFoundError("No module named 'requests'")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", hide_requests)
+    with pytest.raises(RuntimeError, match=r"requests"):
+        get_llm()
+
+
+def test_cli_init_ignores_provider_without_llm_flag(tmp_path, monkeypatch):
+    monkeypatch.setenv("LLM_PROVIDER", "vertex")
+    monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "test-project")
+    gold_path = _make_gold_xlsx(tmp_path / "gold.xlsx")
+    out_yaml = tmp_path / "gold.yaml"
+    res = runner.invoke(app, ["init", str(gold_path), "-o", str(out_yaml)])
+    assert res.exit_code == 0, res.stdout
+    assert "пакет requests не встановлено" not in res.stdout
+    assert out_yaml.exists()
+
+
+def test_cli_init_llm_fails_without_requests(tmp_path, monkeypatch):
+    import builtins
+
+    monkeypatch.setenv("LLM_PROVIDER", "vertex")
+    monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "test-project")
+    real_import = builtins.__import__
+
+    def hide_requests(name, *args, **kwargs):
+        if name == "requests" or name.startswith("requests."):
+            raise ModuleNotFoundError("No module named 'requests'")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", hide_requests)
+    gold_path = _make_gold_xlsx(tmp_path / "gold.xlsx")
+    out_yaml = tmp_path / "gold.yaml"
+    res = runner.invoke(app, ["init", str(gold_path), "-o", str(out_yaml), "--llm"])
+    assert res.exit_code == 2, res.stdout
+    assert "пакет requests не встановлено" in res.stdout
+    assert not out_yaml.exists()
+
+
 def test_scan_gold_dataset_and_dump(tmp_path):
     gold_path = _make_gold_xlsx(tmp_path / "gold.xlsx")
     proposal = MarketSchemaProposal(
@@ -126,7 +212,6 @@ def test_cli_init_command(tmp_path):
     res = runner.invoke(app, [
         "init", str(gold_path),
         "-o", str(out_yaml),
-        "--no-llm",
     ])
     assert res.exit_code == 0, res.stdout
     assert out_yaml.exists()
@@ -161,7 +246,7 @@ def test_find_largest_sheet_and_auto_select(tmp_path):
     assert rows >= 10
 
     out_yaml = tmp_path / "out.yaml"
-    res = runner.invoke(app, ["init", str(path), "-o", str(out_yaml), "--no-llm"])
+    res = runner.invoke(app, ["init", str(path), "-o", str(out_yaml)])
     assert res.exit_code == 0, res.stdout
     assert "автоматично обрано аркуш" in res.stdout
     assert "DataSheet" in res.stdout
@@ -250,7 +335,6 @@ def test_cli_init_raw_mode_auto(tmp_path):
     res = runner.invoke(app, [
         "init", str(raw_xlsx),
         "-o", str(out_yaml),
-        "--no-llm",
     ])
     assert res.exit_code == 0, res.stdout
     assert "Сирий файл (Raw)" in res.stdout
@@ -288,7 +372,6 @@ def test_cli_init_customs_source_split_true(tmp_path):
         "init", str(customs_xlsx),
         "-o", str(out_yaml),
         "--raw",
-        "--no-llm",
     ])
     assert res.exit_code == 0, res.stdout
     assert "Митні декларації (Імпорт/Експорт)" in res.stdout

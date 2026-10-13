@@ -56,13 +56,13 @@ flowchart TD
 adn init "data/input/новий.xlsx" -o markets/new-market.yaml
 
 # Сирий файл без розмітки (типовий новий клієнтський масив)
-adn init "data/input/новий.xlsx" -o markets/new-market.yaml --raw --no-llm
+adn init "data/input/новий.xlsx" -o markets/new-market.yaml --raw
 
 # Еталон з історичною розміткою аналітика
 adn init "data/input/еталон.xlsx" -o markets/new-market.yaml --gold
 ```
 
-Прапорці `--raw` і `--gold` взаємовиключні. `--no-llm` — евристика без мережі: чернетка `include` з’являється сама. Опис, код, `keep` і `split` беруться з шаблону входу (ПДВ або митниця), не з повного yaml іншого ринку.
+Прапорці `--raw` і `--gold` взаємовиключні. Без `--llm` схема з евристики, без мережі: чернетка `include` з’являється сама. Опис, код, `keep` і `split` беруться з шаблону входу (ПДВ або митниця), не з повного yaml іншого ринку.
 
 Після команди обов’язково відкрити yaml і:
 
@@ -82,7 +82,7 @@ adn init "data/input/еталон.xlsx" -o markets/new-market.yaml --gold
 - Після запису yaml команда перевіряє `load_market`. Якщо `include` порожній або коди неоднорідні — жовте попередження.
 - Файл yaml на диску; наступний крок — `adn parse … -m цей.yaml`.
 
-Прогін на сирих копіях реальних файлів (`--raw --no-llm`):
+Прогін на сирих копіях реальних файлів (`--raw`, без `--llm`):
 
 | Файл | Джерело | Опис / код | hs_codes з чернетки | Поля |
 |---|---|---|---|---|
@@ -110,23 +110,21 @@ adn init "data/input/еталон.xlsx" -o markets/new-market.yaml --gold
 ### Як
 
 ```bash
-adn parse "data/input/файл.xlsx" --market markets/pet-feed.yaml --no-llm
+adn parse "data/input/файл.xlsx" --market markets/pet-feed.yaml
 
 adn parse "data/input/файл_part1.xlsx" "data/input/файл_part2.xlsx" \
   -m markets/pet-feed.yaml \
-  --no-llm \
   -o data/output/pet/q1.xlsx
 
 # Після правок на unique
 adn parse "data/input/файл.xlsx" \
   -m markets/pet-feed.yaml \
-  --no-llm \
   --fixes data/output/pet/prev.xlsx \
   --sync-yaml \
   -o data/output/pet/next.xlsx
 ```
 
-`--sample 50` — швидка перевірка yaml. `--clusters 300` — ліміт кластерів у LLM. `--no-llm` — тільки правила й ключові слова.
+`--sample 50` — швидка перевірка yaml. `--clusters 300` — ліміт кластерів у LLM. `--llm` вмикає модель; без нього лише правила й ключові слова.
 
 Якщо yaml ще немає, `parse` пише чернетку й зупиняється з кодом `0`. Для нового ринку краще одразу `init`.
 
@@ -142,7 +140,7 @@ adn parse "data/input/файл.xlsx" \
   - **out_of_market** — зведення причин відсіву + коротка вибірка.
 - `in_market` + `out_of_market` = прочитані рядки з непорожнім описом. При `split: true` рядків `result` може бути більше за `in_market` (кілька товарів в одному описі).
 
-Прогін на частинах сирих файлів, готові yaml, `--no-llm`:
+Прогін на частинах сирих файлів, готові yaml, без `--llm`:
 
 | Вхід | Ринок | Рядків | У ринку | result | unique |
 |---|---|---|---|---|---|
@@ -230,7 +228,6 @@ adn merge \
 # 2. Повторний розбір того файла (або кожної частини), де цей кластер є
 adn parse "data/input/файл_part2.xlsx" \
   -m markets/pet-feed.yaml \
-  --no-llm \
   --fixes data/output/pet/final.xlsx \
   --sync-yaml \
   -o data/output/pet/part2_fixed.xlsx
@@ -255,7 +252,7 @@ adn parse "data/input/файл_part2.xlsx" \
 
 ```bash
 adn parse "data/input/витяг_січень.xlsx" "data/input/витяг_лютий.xlsx" \
-  -m markets/pet-feed.yaml --no-llm -o data/output/pet/q1.xlsx
+  -m markets/pet-feed.yaml -o data/output/pet/q1.xlsx
 ```
 
 Або по одному `parse`, потім `adn merge`, якщо частини вже розібрані.
@@ -263,11 +260,11 @@ adn parse "data/input/витяг_січень.xlsx" "data/input/витяг_лю�
 Новий ринок:
 
 ```bash
-adn init "data/input/сирий.xlsx" -o markets/new.yaml --raw --no-llm
+adn init "data/input/сирий.xlsx" -o markets/new.yaml --raw
 # відкрити markets/new.yaml: include, hs_codes, keep, fields
-adn parse "data/input/сирий.xlsx" -m markets/new.yaml --no-llm --sample 50 -o data/output/new/probe.xlsx
+adn parse "data/input/сирий.xlsx" -m markets/new.yaml --sample 50 -o data/output/new/probe.xlsx
 # глянути unique і out_of_market, добити yaml
-adn parse "data/input/сирий.xlsx" -m markets/new.yaml --no-llm -o data/output/new/full.xlsx
+adn parse "data/input/сирий.xlsx" -m markets/new.yaml -o data/output/new/full.xlsx
 ```
 
 ---

@@ -106,7 +106,7 @@ class VertexLLM:
         if not self.project:
             raise RuntimeError(
                 "LLM_PROVIDER=vertex, але GOOGLE_CLOUD_PROJECT не задано. "
-                "Заповніть .env або запустіть з --no-llm."
+                "Заповніть .env."
             )
         self.location = location or get("GOOGLE_CLOUD_LOCATION", "us-central1")
         host = "aiplatform.googleapis.com" if self.location == "global" \
@@ -195,5 +195,12 @@ def get_llm(provider: str | None = None):
     if name == "mock":
         return MockLLM()
     if name == "vertex":
+        try:
+            import requests  # noqa: F401
+        except ImportError:
+            raise RuntimeError(
+                "LLM_PROVIDER=vertex, але пакет requests не встановлено. "
+                "Перевстановіть пакет: pip install -e ."
+            ) from None
         return VertexLLM()
     raise RuntimeError(f"невідомий LLM_PROVIDER={name!r}")

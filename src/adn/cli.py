@@ -74,14 +74,29 @@ def _print_sync_yaml(report) -> None:
         console.print(f"yaml     : без змін, пропущено {report.skipped_count}{skip_bit}")
 
 
-def _print_parse_summary(title: str, market_path: Path, file_name: str, summary: Summary, *, no_llm: bool, llm) -> None:
+def _resolve_llm(use_llm: bool):
+    """Без --llm модель не чіпаємо, навіть якщо в .env стоїть vertex."""
+    from adn.llm import NoopLLM, get_llm
+
+    if not use_llm:
+        return NoopLLM()
+    try:
+        llm = get_llm()
+    except RuntimeError as e:
+        _fail(str(e))
+    if getattr(llm, "name", "none") in {"none", "noop", None}:
+        _fail("для --llm задайте LLM_PROVIDER=vertex у .env")
+    return llm
+
+
+def _print_parse_summary(title: str, market_path: Path, file_name: str, summary: Summary, *, llm) -> None:
     console.print(f"[bold]{title}[/bold]  ({market_path})")
     console.print(f"файл     : {file_name}")
     console.print(
         f"рядків   : {summary.rows}   ринок: {summary.in_market}   поза: {summary.out_of_market}"
     )
     console.print(f"текстів  : {summary.texts}   кластерів: {summary.clusters}")
-    if not no_llm and llm and getattr(llm, "name", "none") != "none":
+    if llm and getattr(llm, "name", "none") != "none":
         console.print(
             f"LLM      : {summary.llm_clusters} кластерів = "
             f"{summary.llm_coverage:.1%} рядків, {summary.llm_calls} викликів"
@@ -99,7 +114,7 @@ def parse_cmd(
     market: Path = typer.Option(..., "--market", "-m", help="файл ринку yaml"),
     clusters: int = typer.Option(300, "--clusters", help="скільки найбільших кластерів віддати в LLM"),
     sample: int | None = typer.Option(None, "--sample", help="розібрати лише N найбільших кластерів"),
-    no_llm: bool = typer.Option(False, "--no-llm", help="тільки правила й ключові слова"),
+    use_llm: bool = typer.Option(False, "--llm", help="увімкнути LLM для порожніх полів (інакше лише правила)"),
     fixes: Path | None = typer.Option(None, "--fixes", help="попередній вихід.xlsx, аркуш unique"),
     sync_yaml: bool = typer.Option(
         False, "--sync-yaml", help="разом із --fixes: дописати нові аліаси брендів у yaml ринку"
@@ -176,18 +191,7 @@ def parse_cmd(
         except MarketError as e:
             _fail(str(e))
 
-    llm = None
-    if no_llm:
-        from adn.llm import NoopLLM
-        llm = NoopLLM()
-    else:
-        try:
-            from adn.llm import get_llm
-            llm = get_llm()
-        except RuntimeError as e:
-            console.print(f"[yellow]{e} Продовжую без LLM.[/yellow]")
-            from adn.llm import NoopLLM
-            llm = NoopLLM()
+    llm = _resolve_llm(use_llm)
 
     if len(inputs) == 1:
         try:
@@ -201,7 +205,7 @@ def parse_cmd(
             )
         except (MarketError, RuntimeError, ValueError) as e:
             _fail(str(e))
-        _print_parse_summary(m.title, m.path, first.name, summary, no_llm=no_llm, llm=llm)
+        _print_parse_summary(m.title, m.path, first.name, summary, llm=llm)
         return
 
     import tempfile
@@ -222,7 +226,7 @@ def parse_cmd(
                 )
             except (MarketError, RuntimeError, ValueError) as e:
                 _fail(f"{path.name}: {e}")
-            _print_parse_summary(m.title, m.path, path.name, summary, no_llm=no_llm, llm=llm)
+            _print_parse_summary(m.title, m.path, path.name, summary, llm=llm)
             part_paths.append(part_out)
         try:
             merged = merge_workbooks(part_paths, output)
@@ -243,7 +247,7 @@ def init_cmd(
     sheet: str | None = typer.Option(None, "--sheet", "-s", help="назва або індекс аркуша (за замовчуванням найбільший)"),
     raw: bool = typer.Option(False, "--raw", help="примусово режим сирого файлу (без розмітки аналітика)"),
     gold: bool = typer.Option(False, "--gold", help="примусово режим еталону (з розміткою аналітика)"),
-    no_llm: bool = typer.Option(False, "--no-llm", help="не викликати LLM для детекції схеми, використати евристику"),
+    use_llm: bool = typer.Option(False, "--llm", help="запропонувати схему через LLM; без прапорця — евристика"),
 ):
     """Створити ринок .yaml з файлу (автоматично розпізнає еталон або сирий файл)."""
     load_env()
@@ -284,13 +288,7 @@ def init_cmd(
             f"[dim](Щоб обрати інший аркуш, передайте: --sheet \"{sheet_name}\")[/dim]\n"
         )
 
-    llm = None
-    if not no_llm:
-        try:
-            from adn.llm import get_llm
-            llm = get_llm()
-        except RuntimeError as e:
-            console.print(f"[yellow]{e} Використовую евристику схеми.[/yellow]")
+    llm = _resolve_llm(use_llm) if use_llm else None
 
     src = resolve_source(headers)
     desc_guess = src.description or guess_description(headers, sample)
@@ -462,7 +460,7 @@ def init_cmd(
         "\n[bold yellow]Наступні кроки:[/bold yellow]\n"
         f"1. Відкрийте [bold]{output}[/bold] та перевірте include, hs_codes і keep.\n"
         "2. За потреби допишіть keywords / known у fields.\n"
-        f"3. Запустіть розбір: [bold]adn parse <файл.xlsx> -m {output} --no-llm[/bold]"
+        f"3. Запустіть розбір: [bold]adn parse <файл.xlsx> -m {output}[/bold]"
     )
 
 

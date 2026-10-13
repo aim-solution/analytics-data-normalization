@@ -34,7 +34,7 @@ not replace columns parsed from the description.
 2. **Scope** — `market.hs_codes` (prefixes) + `include` / `exclude` on the
    description. Spot-check `out_of_market` after a run.
 3. **Parse** — `adn parse <file.xlsx> --market markets/<id>.yaml`.
-   Add `--no-llm` for a rules-only pass. `--sample 50` for a demo.
+   Rules only, unless `--llm` is passed. `--sample 50` for a demo.
 4. **Review unique** — one row per cluster, largest first. Edit fields there.
 5. **Re-run with fixes** — `adn parse … --fixes <previous.xlsx>`.
 

@@ -12,7 +12,7 @@
 - `adn parse <файл.xlsx> --market markets/<ринок>.yaml` — єдиний робочий вхід.
 - Один yaml ринку: джерело, межа (УКТЗЕД + ключові слова), поля розбору.
 - Кластери за скелетом опису (`--clusters`, як старий `--clusters` у explore): LLM бачить представників, не рядки.
-- `--sample`, `--no-llm`, `--fixes`.
+- `--sample`, `--llm` (модель вимкнена, доки прапорця немає), `--fixes`.
 - Вихід: аркуші `result`, `unique`, `out_of_market`.
 - Кеш `markets/<id>.cache.jsonl`.
 - Ринки: `pet-feed`, `steel-profile`, `thermal-insulation`.

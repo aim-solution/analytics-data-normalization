@@ -1,3 +1,2 @@
 # Залежності задає pyproject.toml.
 #   pip install -e ".[dev]"
-# LLM (Vertex): pip install -e ".[llm]"

@@ -12,7 +12,7 @@
 4. Виправити один бренд на аркуші `unique` і показати `--fixes` плюс `--sync-yaml`.
 5. Якщо питають про новий ринок — показати чернетку yaml, не повний прогін великого файла.
 
-Повний файл корму (`Триплекс_1.xlsx`, сотні тисяч рядків) запускати лише якщо є час і файл уже лежить у `data/input/`. Для живої демонстрації достатньо `--sample 50 --no-llm`.
+Повний файл корму (`Триплекс_1.xlsx`, сотні тисяч рядків) запускати лише якщо є час і файл уже лежить у `data/input/`. Для живої демонстрації достатньо `--sample 50`.
 
 ## Перед зустріччю
 
@@ -31,7 +31,7 @@ adn parse --help
 pytest
 ```
 
-Для демо LLM не потрібен. У `.env` має бути `LLM_PROVIDER=none`, або кожен запуск іде з `--no-llm`. Мережа, Google Cloud і білінг на зустрічі не відкриваються.
+Для демо LLM не потрібен: без `--llm` модель не викликається, навіть якщо в `.env` стоїть `vertex`. Мережа, Google Cloud і білінг на зустрічі не відкриваються.
 
 Вхідні xlsx у git не лежать. Покласти файл у `data/input/` до зустрічі. Тимчасові файли Excel `~$….xlsx` не подавати: це блокування відкритої книги.
 
@@ -54,7 +54,6 @@ pytest
 adn parse "data/input/Триплекс_1.xlsx" \
   --market markets/pet-feed.yaml \
   --sample 50 \
-  --no-llm \
   -o data/output/pet-feed/demo.xlsx
 ```
 
@@ -65,8 +64,8 @@ adn parse "data/input/Триплекс_1.xlsx" \
 Інші готові пари, якщо питають не про корм:
 
 ```bash
-adn parse "data/input/ТПК Центр.xlsx" --market markets/steel-profile.yaml --no-llm
-adn parse "data/input/AIM_2025-01-12_01_ТІМ.xlsx" --market markets/thermal-insulation.yaml --no-llm
+adn parse "data/input/ТПК Центр.xlsx" --market markets/steel-profile.yaml
+adn parse "data/input/AIM_2025-01-12_01_ТІМ.xlsx" --market markets/thermal-insulation.yaml
 ```
 
 ### 3. Три аркуші
@@ -102,7 +101,6 @@ adn parse "data/input/AIM_2025-01-12_01_ТІМ.xlsx" --market markets/thermal-in
 ```bash
 adn parse "data/input/Триплекс_1.xlsx" \
   --market markets/pet-feed.yaml \
-  --no-llm \
   --fixes data/output/pet-feed/demo.xlsx \
   --sync-yaml
 ```
@@ -127,7 +125,7 @@ adn parse "data/input/новий.xlsx" --market markets/новий.yaml
 2. `market.hs_codes` — префікси кодів цього ринку. Порожній список вимикає фільтр за кодом.
 3. `include` / `exclude` — слова, які тримають ринок і відсікають послуги, тару, чужі товари.
 4. `fields` — скопіювати потрібні блоки з [`markets/_example.yaml`](../markets/_example.yaml).
-5. Прогін `--sample 50 --no-llm`, перегляд `unique` і `out_of_market`, потім уже повний файл.
+5. Прогін `--sample 50`, перегляд `unique` і `out_of_market`, потім уже повний файл.
 
 `split: false` — один рядок, одна позиція (накладні). `split: true` — кілька товарів в одному описі (митні декларації).
 
@@ -139,13 +137,13 @@ adn parse "data/input/новий.xlsx" --market markets/новий.yaml
 cp .env.example .env
 # LLM_PROVIDER=vertex, GOOGLE_CLOUD_PROJECT, модель
 gcloud auth application-default login
-adn parse "data/input/Триплекс_1.xlsx" --market markets/pet-feed.yaml --clusters 300
+adn parse "data/input/Триплекс_1.xlsx" --market markets/pet-feed.yaml --llm --clusters 300
 ```
 
 - `--clusters 300` — скільки найбільших кластерів можна віддати в модель. Менші лишаються з міткою `поза топ-N`.
 - Модель не вигадує значення поза `values`. Для бренду зі списком `known` вона теж обирає лише з цього списку. Новий бренд з’являється з правки аналітика і `--sync-yaml`, не з вільної відповіді моделі.
 - Відповіді пишуться в `markets/<id>.cache.jsonl`. Наступний прогін не платить за ті самі кластери.
-- `--no-llm` ігнорує провайдера на один запуск.
+- Без `--llm` провайдер з `.env` не викликається.
 
 ## Шпаргалка на питання
 
@@ -200,6 +198,6 @@ HS — Harmonized System, спільні перші 6 цифр товару в �
 - Команда встановлення з розділу «Перед зустріччю».
 - Один приклад входу і один приклад виходу, якщо файл можна передавати.
 - Хто має право змінювати `markets/*.yaml` (це словник команди, не особистий кеш).
-- Чи вмикають Vertex. Якщо ні — робочий режим `--no-llm`.
+- Чи вмикають Vertex. Якщо ні — звичайний запуск без `--llm`.
 
-Після здачі перший повний місяць: прогін `--no-llm`, перегляд верхівки `unique` до прийнятної кумулятивної частки, правки, `--fixes --sync-yaml`, повтор на тому самому файлі. Наступний файл того самого ринку — уже без Excel, доки не з’являться нові формулювання.
+Після здачі перший повний місяць: прогін без `--llm`, перегляд верхівки `unique` до прийнятної кумулятивної частки, правки, `--fixes --sync-yaml`, повтор на тому самому файлі. Наступний файл того самого ринку — уже без Excel, доки не з’являться нові формулювання.

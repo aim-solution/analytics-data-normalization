@@ -16,28 +16,42 @@ def test_parse_help():
     assert result.exit_code == 0
     assert "--market" in result.stdout
     assert "--clusters" in result.stdout
-    assert "--no-llm" in result.stdout
+    assert "--llm" in result.stdout
+    assert "--no-llm" not in result.stdout
     assert "--sync-yaml" in result.stdout
 
 
-def test_parse_offline(tiny_market, pet_xlsx, tmp_path):
+def test_parse_offline(tiny_market, pet_xlsx, tmp_path, monkeypatch):
+    monkeypatch.setenv("LLM_PROVIDER", "vertex")
+    monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "test-project")
     out = tmp_path / "out.xlsx"
     result = runner.invoke(app, [
         "parse", str(pet_xlsx),
         "--market", str(tiny_market),
-        "--no-llm",
         "--output", str(out),
     ])
     assert result.exit_code == 0, result.stdout
     assert out.exists()
     assert "кластерів" in result.stdout
+    assert "LLM      : вимкнено" in result.stdout
+
+
+def test_parse_llm_requires_provider(tiny_market, pet_xlsx, tmp_path, monkeypatch):
+    monkeypatch.setenv("LLM_PROVIDER", "none")
+    result = runner.invoke(app, [
+        "parse", str(pet_xlsx),
+        "--market", str(tiny_market),
+        "--llm",
+        "--output", str(tmp_path / "out.xlsx"),
+    ])
+    assert result.exit_code == 2
+    assert "LLM_PROVIDER=vertex" in result.stdout
 
 
 def test_sync_yaml_requires_fixes(pet_xlsx, tiny_market, tmp_path):
     result = runner.invoke(app, [
         "parse", str(pet_xlsx),
         "--market", str(tiny_market),
-        "--no-llm",
         "--sync-yaml",
         "--output", str(tmp_path / "out.xlsx"),
     ])
@@ -59,7 +73,6 @@ def test_parse_sync_yaml_adds_brand(pet_xlsx, tiny_market, tmp_path):
     result = runner.invoke(app, [
         "parse", str(pet_xlsx),
         "--market", str(tiny_market),
-        "--no-llm",
         "--fixes", str(prev),
         "--sync-yaml",
         "--output", str(out),
@@ -80,7 +93,6 @@ def test_parse_two_files_merges(tiny_market, pet_xlsx, tmp_path):
     result = runner.invoke(app, [
         "parse", str(pet_xlsx), str(second),
         "--market", str(tiny_market),
-        "--no-llm",
         "--output", str(out),
     ])
     assert result.exit_code == 0, result.stdout
