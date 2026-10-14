@@ -1,2 +1,0 @@
-# Залежності задає pyproject.toml.
-#   pip install -e ".[dev]"
