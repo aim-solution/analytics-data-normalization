@@ -229,3 +229,34 @@ def test_display_path_is_quoted_link(tmp_path, monkeypatch):
     assert '"data/output/ТПК Центр_raw.xlsx"' in text
     assert " " in text
     assert "\n" not in text
+
+
+def test_init_raw_with_prompt_and_include(tmp_path, monkeypatch):
+    root = tmp_path / "proj"
+    src = root / "data" / "input"
+    src.mkdir(parents=True)
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "data"
+    ws.append(["Номенклатура товарів/послуг", "Код УКТЗЕД", "Кількість"])
+    for _ in range(10):
+        ws.append(["Сендвіч-панель стінова 100мм", "7308900000", 1])
+    for _ in range(8):
+        ws.append(["Z-профіль 32х100х32 1.5мм L=3.000м", "7216910000", 1])
+    wb.save(src / "factory_raw.xlsx")
+    monkeypatch.chdir(root)
+
+    result = runner.invoke(app, [
+        "init", "factory_raw",
+        "-o", "profile_test",
+        "--raw",
+        "-p", "профіль",
+    ])
+    assert result.exit_code == 0, result.stdout
+    target_yaml = root / "markets" / "profile_test.yaml"
+    assert target_yaml.exists()
+    content = target_yaml.read_text(encoding="utf-8")
+    assert "721691" in content
+    assert "section" in content
+    assert "профіль" in content
+

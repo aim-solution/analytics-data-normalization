@@ -1,4 +1,5 @@
 """Тести для команди ініціалізації ринку з еталону (adn init)."""
+import re
 from collections import Counter
 from pathlib import Path
 
@@ -640,6 +641,226 @@ def test_dump_and_load_section_market_yaml(tmp_path):
     assert sec_f.output_columns() == [
         "Type", "Shape", "Thickness, m", "Length, m", "d1, m", "d2, m", "d3, m"
     ]
+
+
+def test_resolve_raw_market_scope_offline():
+    from adn.init_market import resolve_raw_market_scope
+
+    descs = [
+        "Z-профіль 32х100х32 1.5мм L=3.000м",
+        "U-профіль 32х150х32 2.0мм L=3.000м",
+        "Сендвіч-панель стінова 100мм",
+    ]
+    # 1. With scope prompt
+    title, inc, exc = resolve_raw_market_scope(descs, scope_prompt="профіль")
+    assert title == "Профіль"
+    assert "профіль" in inc
+    assert "Z" in inc and "U" in inc
+    assert exc == ""
+
+    # 2. With include override
+    title, inc, exc = resolve_raw_market_scope(
+        descs,
+        include_override="профіль.*оцинкований",
+        exclude_override="послуг|пакет",
+    )
+    assert inc == "профіль.*оцинкований"
+    assert exc == "послуг|пакет"
+
+
+def test_scope_prompt_uses_observed_word_after_shape():
+    from adn.init_market import resolve_raw_market_scope
+
+    descs = [
+        "U-профіль 1,5 мм т(32х200х32 3,000м.)",
+        "Z-профіль 2,0 мм т(35х76х35 2,000м.)",
+        "Омега-профіль 1,00 мм т(20х20х40х20х20 3,000м.)",
+        "С-профіль 1,5 мм(32х150х32 3,000м.)",
+        "Сендвіч-панель стінова 100мм",
+    ]
+    _title, inc, _exc = resolve_raw_market_scope(descs, scope_prompt="гнутий профіль")
+    rx = re.compile(inc, re.I)
+    assert rx.search(descs[0])
+    assert rx.search(descs[2])
+    assert not rx.search(descs[-1])
+    assert not re.search(r"-\\s\*гнутий", inc)
+
+    _title, inc_rev, _exc = resolve_raw_market_scope(descs, scope_prompt="профіль гнутий")
+    assert re.compile(inc_rev, re.I).search(descs[0])
+    assert not re.search(r"-\\s\*гнутий", inc_rev)
+
+    with_extra = descs + ["гнутий елемент без форми 3м"]
+    _title, inc_or, _exc = resolve_raw_market_scope(with_extra, scope_prompt="гнутий профіль")
+    rx_or = re.compile(inc_or, re.I)
+    assert rx_or.search(descs[0])
+    assert rx_or.search("гнутий елемент без форми 3м")
+    assert not rx_or.search(descs[-1])
+    assert not re.search(r"-\\s\*гнутий", inc_or)
+
+
+def test_scope_llm_include_falls_back_when_it_matches_nothing():
+    from adn.llm import MockLLM
+    from adn.init_market import resolve_raw_market_scope
+
+    descs = [
+        "U-профіль 1,5 мм т(32х200х32 3,000м.)",
+        "Z-профіль 2,0 мм т(35х76х35 2,000м.)",
+    ]
+    llm = MockLLM(responses={
+        "межу ринку": {
+            "title": "Гнутий профіль",
+            "include": r"(?:U|Z)\s*-\s*гнутий|гнутий",
+            "exclude": "",
+        },
+    })
+    _title, inc, _exc = resolve_raw_market_scope(descs, scope_prompt="гнутий профіль", llm=llm)
+    assert re.compile(inc, re.I).search(descs[0])
+    assert not re.search(r"-\\s\*гнутий", inc)
+
+
+def test_detect_composite_raw_field_threshold():
+    from adn.init_market import _detect_composite_raw_field
+
+    # 9 rows of section in 100 total rows (9% < 15%, but count >= 8)
+    descs = [
+        "Z-профіль 32х100х32 1.5мм L=3.000м",
+        "U-профіль 32х150х32 2.0мм L=3.000м",
+        "С-профіль 32х120х32 1.5мм L=3.000м",
+        "Z-профіль 35х80х35 2.0мм L=4.000м",
+        "Омега-профіль 20х20х40х20 1.0мм L=3.000м",
+        "U-профіль 40х160х40 2.0мм L=3.000м",
+        "Z-профіль 32х100х32 1.5мм L=3.000м",
+        "С-профіль 32х150х32 2.0мм L=3.000м",
+        "U-профіль 32х104х32 3.0мм L=3.000м",
+    ] + ["Інший супутній виріб загального призначення"] * 91
+
+    field = _detect_composite_raw_field(descs)
+    assert field is not None
+    assert field.kind == "section"
+    assert "U" in field.extra["shapes"]
+    assert "Z" in field.extra["shapes"]
+    assert field.extra["type_value"] == "Профіль"
+
+
+def test_bootstrap_raw_dataset_with_scope_prompt(tmp_path):
+    from adn.init_market import bootstrap_raw_dataset
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "data"
+    ws.append(["Номенклатура", "УКТЗЕД", "Сума"])
+    # 20 rows of dominant product with HS code 730890
+    for _ in range(20):
+        ws.append(["Сендвіч-панель стінова PIR 100мм", "7308900000", 1000])
+    # 9 rows of target profile with HS code 721691
+    for _ in range(9):
+        ws.append(["Z-профіль 32х100х32 1.5мм L=3.000м", "7216910000", 300])
+
+    fpath = tmp_path / "factory_raw.xlsx"
+    wb.save(fpath)
+
+    # Scoped run with --prompt "профіль"
+    b_data = bootstrap_raw_dataset(
+        path=fpath,
+        sheet="data",
+        description="Номенклатура",
+        hs_code="УКТЗЕД",
+        keep=["Сума"],
+        sample_descriptions=[],
+        scope_prompt="профіль",
+    )
+
+    assert b_data.proposal.title == "Профіль"
+    assert "профіль" in b_data.include.lower()
+    # HS code must be 721691 (from the scoped rows, not 730890 from sandwich panels)
+    assert b_data.hs_codes == ["721691"]
+    # Section field must be detected
+    kinds = [f.kind for f in b_data.fields]
+    assert "section" in kinds
+
+
+def test_brand_stop_words_collection_is_market_agnostic():
+    from adn.init_market import InitializedField, _collect_brand_stop_words
+
+    fields = [
+        InitializedField(name="Category", kind="values", values=["Сегмент А", "Сегмент Б"]),
+        InitializedField(
+            name="section",
+            kind="section",
+            extra={"shapes": {"Z": "z", "U": "u"}, "type_value": "Балка"},
+        ),
+        InitializedField(
+            name="ТМ",
+            kind="brand",
+            extra={"stop_words": ["кастомне_стопслово"]},
+        ),
+    ]
+
+    stops = _collect_brand_stop_words(
+        title="Будівельні конструкції",
+        fields=fields,
+        exclude="непотріб|брак",
+        extra_stops=["додаткове"],
+    )
+
+    # Dynamic market title
+    assert "будівельні" in stops
+    assert "конструкції" in stops
+    # Exclude pattern
+    assert "непотріб" in stops
+    assert "брак" in stops
+    # Categories and section shapes/types
+    assert "сегмент" in stops
+    assert "балка" in stops
+    assert "z" in stops
+    assert "u" in stops
+    # Custom stop words from YAML extra
+    assert "кастомне_стопслово" in stops
+    assert "додаткове" in stops
+    # Generic commercial stops
+    assert "товар" in stops
+    assert "упаковка" in stops
+
+
+def test_dump_and_load_brand_stop_words(tmp_path):
+    from adn.init_market import (
+        InitializedField,
+        MarketBootstrapData,
+        dump_market_yaml,
+    )
+
+    data = MarketBootstrapData(
+        proposal=MarketSchemaProposal(
+            title="Тестовий ринок",
+            sheet="data",
+            description="Опис",
+            hs_code="Код",
+            keep=["Кількість"],
+            fields=[ColumnSpec(name="ТМ", kind="brand")],
+        ),
+        hs_codes=["123456"],
+        fields=[
+            InitializedField(
+                name="ТМ",
+                kind="brand",
+                known={"BrandX": ["BrandX", "AliasX"]},
+                extra={"stop_words": ["деталь", "аксесуар"]},
+            )
+        ],
+        rows_scanned=10,
+        positive_rows=10,
+    )
+    yaml_text = dump_market_yaml(data)
+    out_file = tmp_path / "test_brand_stops.yaml"
+    out_file.write_text(yaml_text, encoding="utf-8")
+
+    market = load_market(out_file)
+    brand_f = next(f for f in market.fields if f.name == "ТМ")
+    assert brand_f.kind == "brand"
+    assert brand_f.known == {"BrandX": ["BrandX", "AliasX"]}
+    assert brand_f.extra.get("stop_words") == ["деталь", "аксесуар"]
+
+
 
 
 

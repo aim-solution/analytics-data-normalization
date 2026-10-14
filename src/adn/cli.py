@@ -119,7 +119,7 @@ def _resolve_market(raw: Path) -> Path:
 
 
 def _resolve_init_output(raw: Path) -> Path:
-    """-o steel-profile пише markets/steel-profile.yaml. Шлях із папкою не чіпаємо."""
+    """-o my-market пише markets/my-market.yaml. Шлях із папкою не чіпаємо."""
     raw = Path(raw)
     if _is_bare(raw):
         name = raw.name if raw.suffix.lower() in {".yaml", ".yml"} else f"{raw.name}.yaml"
@@ -226,6 +226,8 @@ def _print_parse_summary(title: str, market_path: Path, file_name: str, summary:
             f"LLM      : {summary.llm_clusters} кластерів = "
             f"{summary.llm_coverage:.1%} рядків, {summary.llm_calls} викликів"
         )
+        if hasattr(llm, "tracker") and llm.tracker.requests > 0:
+            console.print(f"         витрати: {llm.tracker.summary()}")
     else:
         console.print("LLM      : вимкнено")
     phases = "  ".join(f"{k} {v:.1f}с" for k, v in summary.phases.items())
@@ -319,10 +321,12 @@ def parse_cmd(
         except Exception as e:  # noqa: BLE001
             _fail(f"не вдалося прочитати правки: {e}")
 
+    llm = _resolve_llm(use_llm)
+
     if sync_yaml:
         from adn.sync_yaml import sync_market_yaml
         try:
-            report = sync_market_yaml(m, fix_map or {})
+            report = sync_market_yaml(m, fix_map or {}, llm=llm)
         except (OSError, ValueError) as e:
             _fail(f"не вдалося оновити yaml ринку: {e}")
         _print_sync_yaml(report)
@@ -331,7 +335,10 @@ def parse_cmd(
         except MarketError as e:
             _fail(str(e))
 
-    llm = _resolve_llm(use_llm)
+    if use_llm and clusters > 300:
+        console.print(
+            f"[yellow]Увага: вказано --clusters {clusters}. Для контролю витрат рекомендується використовувати 300 або менше.[/yellow]"
+        )
 
     if len(inputs) == 1:
         try:
@@ -394,6 +401,16 @@ def init_cmd(
     raw: bool = typer.Option(False, "--raw", help="примусово режим сирого файлу (без розмітки аналітика)"),
     gold: bool = typer.Option(False, "--gold", help="примусово режим еталону (з розміткою аналітика)"),
     use_llm: bool = typer.Option(False, "--llm", help="запропонувати схему через LLM; без прапорця — евристика"),
+    fields: str | None = typer.Option(None, "--fields", help="підказка для категоріальних полів через кому, наприклад: Type, Appointment"),
+    prompt: str | None = typer.Option(
+        None, "--prompt", "-p", help="фокус/промпт для звуження межі ринку (ключове слово цільового товару з опису)"
+    ),
+    include: str | None = typer.Option(
+        None, "--include", help="примусовий regex для фільтрації include"
+    ),
+    exclude: str | None = typer.Option(
+        None, "--exclude", help="примусовий regex для фільтрації exclude"
+    ),
 ):
     """Створити ринок .yaml з файлу (автоматично розпізнає еталон або сирий файл)."""
     load_env()
@@ -402,6 +419,8 @@ def init_cmd(
     output = _resolve_init_output(output)
     if raw and gold:
         _fail("не можна одночасно вказувати --raw та --gold")
+
+    fields_hint = [f.strip() for f in fields.split(",") if f.strip()] if fields else None
 
     sheet_arg: Any = 0
     auto_sheet = False
@@ -501,6 +520,19 @@ def init_cmd(
         f"  Режим   : [bold green]{'Еталон (Gold)' if mode == 'gold' else 'Сирий файл (Raw)'}[/bold green] [{mode_desc}]"
     )
 
+    if llm and getattr(llm, "name", "none") != "none":
+        from adn.llm import estimate_cost
+        est_p = 2500 if mode == "gold" else 3000
+        est_c = 600 if mode == "gold" else 800
+        est_calls = 2 if mode == "gold" else 2
+        cost = estimate_cost(est_p, est_c)
+        cost_str = f" (~${cost:.4f})" if cost > 0 else ""
+        model_name = getattr(llm, "model", getattr(llm, "name", "vertex"))
+        console.print(
+            f"  [cyan]Оцінка LLM ({model_name}):[/cyan] ~{est_p:,} prompt + ~{est_c:,} output токенів "
+            f"({est_calls} виклики){cost_str}"
+        )
+
     if mode == "gold":
         proposal = propose_schema_with_llm(headers, sample, sheet_name, llm=llm)
         if src.kind != "unknown":
@@ -540,6 +572,15 @@ def init_cmd(
         console.print(f"  Код УКТЗЕД  : [cyan]{hs_guess or 'не знайдено'}[/cyan]")
         console.print("  [dim]Формування рекомендованих полів для нормалізації...[/dim]")
 
+        if not prompt and not include:
+            import sys
+            if sys.stdin.isatty():
+                console.print("\n[bold cyan]Визначення межі ринку (scope):[/bold cyan]")
+                console.print("[dim]Введіть фокус цільового товару (ключове слово з опису) або натисніть Enter для авто-визначення:[/dim]")
+                user_input = typer.prompt("Фокус ринку", default="").strip()
+                if user_input:
+                    prompt = user_input
+
         try:
             bootstrap_data = bootstrap_raw_dataset(
                 input,
@@ -551,6 +592,10 @@ def init_cmd(
                 llm=llm,
                 split=is_customs,
                 canonical_keep=src.kind != "unknown",
+                fields_hint=fields_hint,
+                scope_prompt=prompt,
+                include_override=include,
+                exclude_override=exclude,
             )
         except Exception as e:  # noqa: BLE001
             _fail(f"помилка формування схеми: {e}")
@@ -601,6 +646,8 @@ def init_cmd(
             console.print(f"  Виявлені коди УКТЗЕД: {', '.join(bootstrap_data.hs_codes)}")
         if bootstrap_data.include:
             console.print(f"  Рекомендований include: [cyan]{bootstrap_data.include}[/cyan]")
+        if bootstrap_data.exclude:
+            console.print(f"  Рекомендований exclude: [cyan]{bootstrap_data.exclude}[/cyan]")
 
     try:
         load_market(output)
@@ -611,6 +658,8 @@ def init_cmd(
         console.print("[yellow]  include порожній: parse не відсіє рядки за словами опису.[/yellow]")
     for warn in bootstrap_data.warnings:
         console.print(f"[yellow]  {warn}[/yellow]")
+    if llm and hasattr(llm, "tracker") and llm.tracker.requests > 0:
+        console.print(f"  [dim]LLM витрати: {llm.tracker.summary()}[/dim]")
 
     console.print(
         "\n[bold yellow]Наступні кроки:[/bold yellow]\n"

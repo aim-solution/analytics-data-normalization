@@ -165,7 +165,7 @@ def _skip(report: SyncReport, field: str, brand: str, text: str, reason: str):
     report.skipped.append(Skip(field=field, brand=brand, representative=text, reason=reason))
 
 
-def propose_aliases(market: Market, fixes: dict[str, FixRow]) -> SyncReport:
+def propose_aliases(market: Market, fixes: dict[str, FixRow], llm: Any = None) -> SyncReport:
     report = SyncReport()
     for f in market.fields:
         if f.kind != "brand":
@@ -188,6 +188,20 @@ def propose_aliases(market: Market, fixes: dict[str, FixRow]) -> SyncReport:
                 _skip(report, f.name, brand, text, "чужий аліас")
                 continue
             alias = extract_alias(text, brand, matcher.cutoff, known_aliases=known.get(brand))
+            if not alias and llm and getattr(llm, "name", "none") not in {"none", "noop", None}:
+                # Спроба виявити суббренд/лінійку за допомогою LLM
+                prompt = (
+                    f"Товарний опис: {text}\n"
+                    f"Цільовий бренд: {brand}\n"
+                    "Вкажи точну назву торгової марки, суббренду або лінійки з опису товару, яка відповідає цільовому бренду.\n"
+                    "Поверни виключно JSON: {\"alias\": \"знайдена_назва\"} або {\"alias\": \"\"} якщо немає."
+                )
+                res = llm.generate_json(prompt) if hasattr(llm, "generate_json") else None
+                if res and isinstance(res, dict):
+                    cand = str(res.get("alias") or "").strip()
+                    if cand and len(cand) >= 2 and cand.lower() in text.lower():
+                        alias = cand
+
             if not alias:
                 _skip(report, f.name, brand, text, "немає схожого слова")
                 continue
@@ -395,8 +409,8 @@ def _apply_one(lines: list[str], add: AliasAdd) -> None:
     lines.insert(known_end, f"{child}{_yaml_key(add.brand)}: [{_yaml_flow_item(add.alias)}]")
 
 
-def sync_market_yaml(market: Market, fixes: dict[str, FixRow]) -> SyncReport:
-    report = propose_aliases(market, fixes)
+def sync_market_yaml(market: Market, fixes: dict[str, FixRow], llm: Any = None) -> SyncReport:
+    report = propose_aliases(market, fixes, llm=llm)
     if report.added:
         apply_aliases(market.path, report.added)
     return report

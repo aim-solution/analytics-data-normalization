@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from adn.group import fold
+from adn.group import TextStat, add_text, build_clusters, fold
 from adn.market import KNOWN_KINDS, MEASURE_KINDS, MarketError
 from adn.source import ResolvedSource, detect_source_kind, resolve_source
 from adn.sync_yaml import _norm_phonetic, _translit_to_lat, _words, extract_alias
@@ -23,7 +23,7 @@ INIT_PROMPT = """Ти допомагаєш ініціалізувати конф
 
 Твоє завдання — повернути JSON такої структури:
 {{
-  "title": "Коротка назва ринку українською (наприклад: Корм для тварин, Теплоізоляція)",
+  "title": "Коротка назва ринку або товарної групи українською",
   "description": "Точна назва колонки опису/номенклатури",
   "hs_code": "Точна назва колонки коду УКТЗЕД/TNVED (або null, якщо немає)",
   "keep": ["Список сирих технічних/бухгалтерських колонок документа, які треба зберегти в результат без змін"],
@@ -46,7 +46,7 @@ INIT_PROMPT = """Ти допомагаєш ініціалізувати конф
 - "thickness_mm": товщина в мм.
 - "length_m": лінійна довжина виробу в метрах (не плутати з поличками чи товщиною перерізу).
 - "dims": тривимірні габарити (товщина, ширина, довжина через х).
-- "section": фасонний прокат / вироби зі складеним перерізом з координатною серією поличок (d1..d5 або Shape/Thickness). Якщо в таблиці є група d1..d5 або Shape, використовуй одне поле kind: "section".
+- "section": вироби зі складеним перерізом або координатною серією поличок (d1..d5 або Shape/Thickness). Якщо в таблиці є група координатних слотів d1..d5 або Shape, використовуй одне поле kind: "section".
 - "quantity": фасовка або кількість в упаковці.
 - "text": інший вільний текст аналітика.
 
@@ -60,46 +60,83 @@ INIT_PROMPT = """Ти допомагаєш ініціалізувати конф
 {sample}
 """
 
-RAW_INIT_PROMPT = """Ти допомагаєш налаштувати конфігурацію ринку для нормалізації товарних описів з сирого файлу (без попередньої розмітки аналітика).
-Тобі надано зразок реальних товарних описів з документів:
+RAW_SCOPE_PROMPT = """Ти допомагаєш визначити межу ринку (scope) для товарних описів.
+Користувач надав фокус цільового ринку: "{prompt}".
+Ось зразок товарних описів з документів:
 
 {descriptions}
 
-Твоє завдання — проаналізувати ці описи і запропонувати структуру цільових полів для нормалізації:
-1. Назва ринку ("title", коротка українською, наприклад: Корм для тварин, Теплоізоляція, Гнутий профіль, Шини).
-2. Рядок ключових слів для фільтра ринку ("include", слова через | для регулярного виразу, наприклад: "собак|кіш|дог").
-3. Список рекомендованих полів ("fields"):
-   - Торгова марка / бренд ("kind": "brand") — якщо в товарах є бренди.
-   - Категорія / Вид / Тип товару ("kind": "values", "values": ["Варіант 1", "Варіант 2"] — запропонуй 2-6 типових значень категорій, які видно з описів).
-   - Фізичні вимірники за потреби ("kind": "weight_kg" для ваги, "thickness_mm" для товщини, "volume_l" для об'єму, "quantity" для кількості/фасовки).
-   - Багатовимірні та складені геометричні поля:
-     - "kind": "dims" для 3D габаритів виробів (товщина/ширина/довжина, наприклад 1200х600х50).
-     - "kind": "section" для виробів зі складеним перерізом чи координатною серією поличок (наприклад формули 32х100х32).
+Твоє завдання:
+1. "title": коротка зрозуміла назва цього ринку українською мовою.
+2. "include": точний регулярний вираз (regex) для відбору ТІЛЬКИ товарів цього ринку з описів.
+3. "exclude": регулярний вираз для відсікання небажаних супутніх товарів, аксесуарів чи послуг, або "" якщо немає.
 
 Поверни виключно валідний JSON. Без коментарів і без markdown backticks:
 {{
   "title": "Назва ринку",
-  "include": "ключові|слова",
+  "include": "регулярний|вираз",
+  "exclude": ""
+}}
+"""
+
+RAW_INIT_PROMPT = """Ти допомагаєш налаштувати конфігурацію ринку для нормалізації товарних описів з сирого файлу (без попередньої розмітки аналітика).
+Тобі надано зразок реальних товарних описів з документів:
+
+{descriptions}
+{fields_hint_section}
+Твоє завдання — проаналізувати ці описи і запропонувати структуру цільових полів для нормалізації:
+1. Назва ринку ("title", коротка назва українською мовою за змістом товарної групи в описах).
+2. Рядок ключових слів для фільтра ринку ("include", характерні основи слів товарної групи через | для регулярного виразу).
+3. Список рекомендованих полів ("fields"):
+   - Торгова марка / бренд ("kind": "brand") — якщо в товарах є бренди чи виробники. Вкажи виявлені в описах власні назви брендів ("candidates": ["BrandA", "BrandB"]).
+   - Категорія / Вид / Тип товару ("kind": "values", "values": ["Клас 1", "Клас 2"] — запропонуй 2-6 типових значень категорій, які чітко розрізняються в описах).
+   - Фізичні вимірники за потреби ("kind": "weight_kg" для ваги, "thickness_mm" для товщини, "volume_l" для об'єму, "quantity" для кількості/фасовки).
+   - Багатовимірні та складені геометричні поля:
+     - "kind": "dims" для 3D габаритів виробів (товщина/ширина/довжина).
+     - "kind": "section" для виробів зі складеним перерізом чи координатною серією поличок.
+
+Поверни виключно валідний JSON. Без коментарів і без markdown backticks:
+{{
+  "title": "Назва ринку",
+  "include": "основа1|основа2",
   "fields": [
-    {{"name": "ТМ", "kind": "brand"}},
+    {{"name": "ТМ", "kind": "brand", "candidates": ["BrandA", "BrandB"]}},
     {{"name": "Type", "kind": "values", "values": ["Значення 1", "Значення 2"]}}
   ]
 }}
 """
 
-GOLD_ALIAS_PROMPT = """Ти експерт з нормалізації товарних ринків та торгових марок товарів.
+RAW_PSEUDO_LABEL_PROMPT = """Ти допомагаєш розмітити зразок товарних описів для автоматичного виведення правил фільтрації.
+Нижче надано перелік цільових категоріальних полів та їх дозволених значень:
+{spec}
+
+Описи товарів:
+{items}
+
+Для кожного елемента списку зі своїм id визнач значення для кожного поля.
+Значення обирай ВИКЛЮЧНО з дозволеного списку значень цього поля.
+Якщо опис не відповідає жодному значенню або є сумніви — поверни порожній рядок "".
+
+Поверни виключно JSON об'єкт виду:
+{{
+  "0": {{"Type": "Значення 1"}},
+  "1": {{"Type": "Значення 2"}}
+}}
+"""
+
+GOLD_ALIAS_PROMPT = """Ти експерт з нормалізації товарних описів та торгових марок.
 Нижче наведено перелік брендів з еталонного файлу, знайдені аліаси, підозрілі слова з описів та зразки реальних описів товару.
 
-Для кожного бренду поверни масив валідних торгових марок, їх прямих транслітерацій або офіційних суббрендів/лінійок (наприклад, для "Farmina" валідні "Farmina", "Фарміна", "Фармина", "Vet Life", "N&D", "Cibau").
+Для кожного бренду поверни масив валідних торгових марок, їх прямих мовних транслітерацій або офіційних суббрендів чи продуктових лінійок.
 
 ПРАВИЛА:
-1. Включай ТІЛЬКИ власні назви брендів, торгових марок, офіційних лінійок (наприклад N&D, Vet Life) та мовні варіанти / транслітерації.
+1. Включай ТІЛЬКИ власні назви брендів, торгових марок, офіційних лінійок та їхні прямі мовні транслітерації/варіанти написання.
 2. СУВОРО ЗАБОРОНЕНО включати:
-   - Інгредієнти та смаки (курка, ягня, гарбуз, гранат, чорниця, chicken, lamb, pumpkin, blueberry, pomegranate тощо).
-   - Вік, породу та розмір тварини (adult, puppy, kitten, mini, maxi, medium, дрібних порід тощо).
-   - Характеристики рецептури чи типу (grain free, low grain, snack, ласощі, паштет, консерви, корм, сухий, вологий тощо).
-   - Родові слова на позначення тварин (собака, кішка, кіт, тварини, dog, cat тощо).
-3. Якщо для бренду немає суббрендів чи транслітерацій крім уже знайдених — повертай тільки сам бренд або його правильні варіанти написання.
+   - Загальні родові назви товарів, категорій, типів чи видів продукції.
+   - Фізичні характеристики, параметри, розміри, одиниці виміру чи кольори.
+   - Складники, матеріали, компоненти, сировину чи технологічні властивості.
+   - Якісні прикметники, маркетингові слова чи умови пакування/постачання.
+3. Якщо для бренду немає суббрендів чи транслітерацій крім уже знайдених — повертай тільки сам бренд або його точні варіанти написання.
 4. Поверни виключно валідний JSON-об'єкт, де ключ — назва бренду, а значення — список знайдених назв:
 {{
   "BrandName": ["BrandName", "Alias1"]
@@ -157,6 +194,7 @@ class MarketBootstrapData:
     positive_rows: int
     split: bool = False
     include: str = ""
+    exclude: str = ""
     mode: str = "gold"
     keep_omitted: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
@@ -204,19 +242,69 @@ _INCLUDE_STOP = {
     "назва", "опис", "код", "упаков", "упаковка",
 }
 
-_BRAND_ALIAS_STOP = _INCLUDE_STOP | {
-    "корм", "корми", "сухий", "сухі", "вологий", "вологі", "консерви", "пауч", "ласощі",
-    "наповнювач", "собак", "собака", "собаки", "котів", "кіт", "кішка", "кішок", "кошенят", "кошеня",
-    "цуценят", "цуценя", "тварин", "тварини",
-    "пакет", "мішок", "банка", "штук", "штука", "набір", "смак", "розмір",
-    "food", "feed", "pet", "dry", "wet", "pouch", "can", "dog", "dogs", "cat", "cats", "puppy", "kitten",
-    "курка", "куркою", "індичка", "лосось", "яловичина", "телятина", "качка", "тунець", "риба", "мʼясо", "м'ясо",
-    "ягня", "гарбуз", "чорниця", "гранат", "яблуко", "шпинат",
-    "chicken", "lamb", "pomegranate", "blueberry", "pumpkin", "duck", "salmon", "beef", "turkey",
-    "fish", "meat", "tuna",
-    "adult", "starter", "senior", "junior", "mini", "medium", "maxi",
-    "grain", "free", "low", "snack", "treats", "pate",
+_GENERIC_BRAND_STOP = _INCLUDE_STOP | {
+    "товар", "товари", "послуг", "послуга", "послуги", "виріб", "вироби", "продукція",
+    "опис", "назва", "код", "партія", "зразок", "пакет", "пакети", "мішок", "мішки",
+    "ящик", "ящики", "коробка", "коробки", "банка", "банки", "упаков", "упаковка", "упаковки",
+    "штук", "штука", "штуки", "набір", "комплект", "розмір", "габарит", "вага", "маса",
+    "ціна", "вартість", "сума", "дата", "номер", "тип", "вид", "сорт", "клас", "група", "категорія",
+    "призначення", "матеріал", "модель", "серія", "стандарт", "форма", "бонус", "подарунок", "акція", "промо",
+    "item", "items", "product", "products", "good", "goods", "service", "services", "sample",
+    "pack", "package", "packaging", "box", "bag", "set", "size", "weight", "mass",
+    "price", "cost", "amount", "date", "number", "type", "kind", "class", "sort",
+    "group", "category", "purpose", "material", "model", "series", "standard", "form",
+    "bonus", "gift", "promo", "snack", "treat", "free", "mini", "maxi", "medium",
 }
+_BRAND_ALIAS_STOP = _GENERIC_BRAND_STOP
+
+
+def _collect_brand_stop_words(
+    title: str = "",
+    fields: list[Any] | None = None,
+    exclude: str = "",
+    extra_stops: list[str] | set[str] | None = None,
+) -> set[str]:
+    """Збирає динамічні стоп-слова для брендів з контексту ринку, розмітки та YAML без хардкоду."""
+    stops = set(_GENERIC_BRAND_STOP)
+    if title:
+        for w in _words(title):
+            if len(w) >= 3:
+                stops.add(w.lower())
+    if exclude:
+        for w in re.findall(r"[A-Za-zА-Яа-яіІїЇєЄ0-9]+", exclude):
+            if len(w) >= 3:
+                stops.add(w.lower())
+    if fields:
+        for f in fields:
+            kind = getattr(f, "kind", None) or (f.get("kind") if isinstance(f, dict) else None)
+            extra = getattr(f, "extra", {}) or (f.get("extra") if isinstance(f, dict) else {})
+            if not isinstance(extra, dict):
+                extra = {}
+            custom_stops = extra.get("stop_words") or extra.get("ignore") or []
+            if isinstance(custom_stops, str):
+                custom_stops = re.findall(r"[A-Za-zА-Яа-яіІїЇєЄ0-9]+", custom_stops)
+            for cs in custom_stops:
+                stops.add(str(cs).strip().lower())
+
+            if kind == "values":
+                vals = getattr(f, "values", []) or (f.get("values") if isinstance(f, dict) else [])
+                for v in vals:
+                    for w in _words(str(v)):
+                        if len(w) >= 3:
+                            stops.add(w.lower())
+            elif kind == "section":
+                shapes = extra.get("shapes") or {}
+                for sh in shapes:
+                    stops.add(str(sh).lower())
+                type_val = extra.get("type_value")
+                if type_val:
+                    for w in _words(str(type_val)):
+                        if len(w) >= 3:
+                            stops.add(w.lower())
+    if extra_stops:
+        for es in extra_stops:
+            stops.add(str(es).strip().lower())
+    return stops
 
 _MONITOR_HEADERS = {
     "brand", "product name", "hs code", "subbrand", "form type",
@@ -447,6 +535,7 @@ def _call_llm_json(llm: Any, prompt: str) -> dict | None:
 def refine_gold_aliases_with_llm(
     brand_data: list[dict[str, Any]],
     llm: Any = None,
+    stop_words: set[str] | None = None,
 ) -> dict[str, list[str]]:
     """Пакує всі бренди у компактний JSON та викликає LLM за 1 (або мінімум) викликів.
 
@@ -458,6 +547,7 @@ def refine_gold_aliases_with_llm(
 
     out: dict[str, list[str]] = {}
     chunk_size = 30  # До 30 брендів на один компактний запит для збереження лімітів
+    stops = stop_words if stop_words is not None else _GENERIC_BRAND_STOP
 
     for i in range(0, len(brand_data), chunk_size):
         chunk = brand_data[i:i + chunk_size]
@@ -490,11 +580,11 @@ def refine_gold_aliases_with_llm(
             valid_aliases: list[str] = []
             for a in aliases_val:
                 a_str = str(a).strip()
-                if len(a_str) < 2 or a_str.lower() in _BRAND_ALIAS_STOP:
+                if len(a_str) < 2 or a_str.lower() in stops:
                     continue
                 # Перевірка: окремі токени аліасу не мають бути стоп-словами
                 a_toks = _words(a_str)
-                if any(t.lower() in _BRAND_ALIAS_STOP for t in a_toks):
+                if any(t.lower() in stops for t in a_toks):
                     continue
                 # Валідація: аліас або транслітерація бренду, або реально присутній в описі (якщо це власна назва)
                 if _words_match_brand(a_str, matched_b):
@@ -623,17 +713,126 @@ def propose_schema_with_llm(
     return _heuristic_schema_proposal(header_strs, sample, sheet_name)
 
 
+_SCOPE_WORD = re.compile(r"[A-Za-zА-Яа-яіІїЇєЄ0-9]+")
+_SCOPE_SHAPE_DASH = re.compile(
+    r"\b([A-ZА-ЯІЇЄҐ0-9][A-Za-zА-Яа-яіІїЇєЄ0-9]{0,4})\s*[-–—]\s*([A-Za-zА-Яа-яіІїЇєЄ]+)"
+)
+
+
+def _scope_prompt_words(prompt: str) -> list[str]:
+    """Слова фокусу довжиною від 3 символів, у порядку введення."""
+    return [w for w in _SCOPE_WORD.findall(prompt) if len(w) >= 3]
+
+
+def _pattern_match_count(pattern: str, descriptions: list[str]) -> int:
+    try:
+        rx = re.compile(pattern, re.I)
+    except re.error:
+        return -1
+    return sum(1 for desc in descriptions if rx.search(desc))
+
+
+def _include_from_scope_prompt(descriptions: list[str], words: list[str]) -> str:
+    """Чернетка include з токенів фокусу і синтаксису вибірки.
+
+    Слово після дефісу форми береться з рядків, де воно збігається з токеном фокусу.
+    Перший токен промпта не підставляється на це місце, якщо в даних там інше слово.
+    Токен, якого немає у вибірці, у шаблон не потрапляє.
+    """
+    if not words:
+        return ""
+    word_rx = [(w, re.compile(re.escape(w), re.I)) for w in words]
+    hits: Counter[str] = Counter()
+    suffix_hits: Counter[str] = Counter()
+    shapes: set[str] = set()
+    for desc in descriptions:
+        matched = [w for w, rx in word_rx if rx.search(desc)]
+        if not matched:
+            continue
+        hits.update(matched)
+        found = _SCOPE_SHAPE_DASH.search(desc)
+        if not found:
+            continue
+        suffix_words = [w for w, rx in word_rx if rx.search(found.group(2))]
+        if not suffix_words:
+            continue
+        shapes.add(found.group(1))
+        suffix_hits.update(suffix_words)
+
+    present = [w for w in words if hits[w]]
+    if shapes and suffix_hits:
+        order = {w: i for i, w in enumerate(words)}
+        suffixes = sorted(suffix_hits, key=lambda w: (-suffix_hits[w], order.get(w, 0)))
+        shape_pat = "|".join(re.escape(s) for s in sorted(shapes))
+        suffix_pat = (
+            re.escape(suffixes[0])
+            if len(suffixes) == 1
+            else "(?:" + "|".join(re.escape(w) for w in suffixes) + ")"
+        )
+        bare_pat = "|".join(re.escape(w) for w in (present or suffixes))
+        return f"(?:{shape_pat})\\s*-\\s*{suffix_pat}|{bare_pat}"
+    return "|".join(re.escape(w) for w in (present or words))
+
+
+def resolve_raw_market_scope(
+    descriptions: list[str],
+    scope_prompt: str | None = None,
+    include_override: str | None = None,
+    exclude_override: str | None = None,
+    llm: Any = None,
+) -> tuple[str, str, str]:
+    """Визначає title, include та exclude для сирого ринку (гібридно: prompt користувача, LLM або синтаксис)."""
+    if include_override is not None:
+        title = scope_prompt.strip().capitalize() if scope_prompt else "Новий ринок"
+        return title, include_override.strip(), (exclude_override or "").strip()
+
+    if scope_prompt and str(scope_prompt).strip():
+        sp = str(scope_prompt).strip()
+        words = _scope_prompt_words(sp)
+        offline_inc = _include_from_scope_prompt(descriptions, words) if words else sp
+        if llm and getattr(llm, "name", None) not in {"none", "noop", None}:
+            prompt_text = RAW_SCOPE_PROMPT.format(
+                prompt=sp,
+                descriptions=_format_sample_descriptions(descriptions[:40]),
+            )
+            data = _call_llm_json(llm, prompt_text)
+            if data and isinstance(data, dict):
+                title = str(data.get("title") or sp.capitalize())
+                inc = str(data.get("include") or "").strip()
+                exc = str(data.get("exclude") or (exclude_override or "")).strip()
+                if inc:
+                    offline_hits = _pattern_match_count(offline_inc, descriptions)
+                    llm_hits = _pattern_match_count(inc, descriptions)
+                    if llm_hits <= 0 < offline_hits:
+                        inc = offline_inc
+                    return title, inc, exc
+
+        return sp.capitalize(), offline_inc, (exclude_override or "").strip()
+
+    title, inc = draft_title_and_include(descriptions)
+    return title, inc, (exclude_override or "").strip()
+
+
 def propose_raw_fields_with_llm(
     descriptions: list[str],
     llm: Any = None,
+    fields_hint: list[str] | None = None,
 ) -> tuple[str, str, list[InitializedField]]:
     """Викликає LLM (або евристику) для формування рекомендованих полів для сирого файлу."""
     if not descriptions:
-        return _heuristic_raw_fields(descriptions)
+        return _heuristic_raw_fields(descriptions, fields_hint=fields_hint)
 
     if llm and getattr(llm, "name", None) not in {"none", "noop", None}:
+        hint_sec = ""
+        if fields_hint:
+            hint_sec = (
+                "Користувач просить обов'язково включити такі категоріальні поля:\n"
+                + "\n".join(f"- {f}" for f in fields_hint)
+                + "\nДля кожного з них обов'язково створи kind: values та запропонуй типовий список значень values.\n\n"
+            )
         prompt = RAW_INIT_PROMPT.format(
-            descriptions=_format_sample_descriptions(descriptions)
+            descriptions=_format_sample_descriptions(descriptions),
+            fields_hint_section=hint_sec,
         )
         data = _call_llm_json(llm, prompt)
         if data and isinstance(data, dict) and "fields" in data:
@@ -654,6 +853,11 @@ def propose_raw_fields_with_llm(
                     if comp and comp.kind == kind:
                         extra = dict(comp.extra)
                 fields.append(InitializedField(name=fname, kind=kind, values=vals, extra=extra))
+            if fields_hint:
+                for fh in fields_hint:
+                    fh_clean = str(fh).strip()
+                    if fh_clean and not any(f.name.lower() == fh_clean.lower() for f in fields):
+                        fields.append(InitializedField(name=fh_clean, kind="values", values=[]))
             if fields:
                 if not include_hint:
                     _title, include_hint = draft_title_and_include(descriptions)
@@ -661,7 +865,7 @@ def propose_raw_fields_with_llm(
                         title = _title
                 return title, include_hint, fields
 
-    return _heuristic_raw_fields(descriptions)
+    return _heuristic_raw_fields(descriptions, fields_hint=fields_hint)
 
 
 def _detect_composite_raw_field(descriptions: list[str]) -> InitializedField | None:
@@ -672,26 +876,36 @@ def _detect_composite_raw_field(descriptions: list[str]) -> InitializedField | N
 
     chain_section_matches = 0
     discovered_shapes: set[str] = set()
+    dominant_words: Counter[str] = Counter()
     max_segments = 3
+    box_matches = 0
 
     for d in descriptions:
         m_chain = re.search(r"(\d+(?:[.,]\d+)?(?:\s*[xх×*]\s*\d+(?:[.,]\d+)?){2,})", d)
+        has_len_m = bool(re.search(r"\b\d+(?:[.,]\d+)?\s*м(?![а-яa-z])", d, re.I))
+        m_pref = re.search(
+            r"\b([A-ZА-ЯІЇЄҐ0-9][A-Za-zА-Яа-яіІїЇєЄ0-9]{0,4})\s*[-–—]\s*([A-Za-zА-Яа-яіІїЇєЄ]{3,})",
+            d,
+        )
+        shape = m_pref.group(1) if m_pref else None
+
         if m_chain:
             segs = re.split(r"\s*[xх×*]\s*", m_chain.group(1))
             if len(segs) > max_segments:
                 max_segments = len(segs)
-            m_pref = re.search(
-                r"([A-Za-zА-Яа-яіІїЇєЄ0-9]+)\s*-\s*([A-Za-zА-Яа-яіІїЇєЄ]+)",
-                d,
-                re.I,
-            )
-            has_len_m = bool(re.search(r"\b\d+(?:[.,]\d+)?\s*м(?![а-яa-z])", d, re.I))
-            if m_pref or has_len_m or len(segs) >= 4:
+            if len(segs) >= 4 or (len(segs) >= 3 and (has_len_m or shape)):
                 chain_section_matches += 1
+                if shape:
+                    discovered_shapes.add(shape)
                 if m_pref:
-                    discovered_shapes.add(m_pref.group(1))
+                    dominant_words[m_pref.group(2).capitalize()] += 1
+            elif len(segs) == 3 and not has_len_m:
+                box_matches += 1
 
-    if n > 0 and (chain_section_matches / n) >= 0.15:
+    is_section = (chain_section_matches >= 8) or (
+        n > 0 and (chain_section_matches / n) >= 0.05 and chain_section_matches >= 3
+    )
+    if is_section and (discovered_shapes or max_segments >= 4):
         shapes: dict[str, str] = {}
         for s in sorted(discovered_shapes):
             if len(s) == 1 and s.lower() in ("c", "с"):
@@ -702,9 +916,10 @@ def _detect_composite_raw_field(descriptions: list[str]) -> InitializedField | N
                 shapes[s] = s.lower()
 
         dims_count = min(max_segments, 5)
+        type_val = dominant_words.most_common(1)[0][0] if dominant_words else ""
         extra = {
             "type_column": "Type",
-            "type_value": "",
+            "type_value": type_val,
             "shape_column": "Shape",
             "shapes": shapes,
             "thickness_column": "Thickness, m",
@@ -713,10 +928,10 @@ def _detect_composite_raw_field(descriptions: list[str]) -> InitializedField | N
         }
         return InitializedField(name="section", kind="section", extra=extra)
 
-    box_matches = sum(
-        1 for d in descriptions if re.search(r"\b\d+\s*[xх×*]\s*\d+\s*[xх×*]\s*\d+\b", d)
+    is_box = (box_matches >= 8) or (
+        n > 0 and (box_matches / n) >= 0.05 and box_matches >= 3
     )
-    if n > 0 and (box_matches / n) >= 0.15:
+    if is_box:
         extra = {
             "thickness": "Thickness, mm",
             "width": "Width, mm",
@@ -730,13 +945,22 @@ def _detect_composite_raw_field(descriptions: list[str]) -> InitializedField | N
     return None
 
 
-def _heuristic_raw_fields(descriptions: list[str]) -> tuple[str, str, list[InitializedField]]:
+def _heuristic_raw_fields(
+    descriptions: list[str],
+    fields_hint: list[str] | None = None,
+) -> tuple[str, str, list[InitializedField]]:
     """Евристичний шаблон полів для сирого ринку."""
     title, include = draft_title_and_include(descriptions)
     fields = [
         InitializedField(name="ТМ", kind="brand", known={}),
-        InitializedField(name="Type", kind="values", values=[]),
     ]
+    if fields_hint:
+        for fh in fields_hint:
+            fh_clean = str(fh).strip()
+            if fh_clean and not any(f.name.lower() == fh_clean.lower() for f in fields):
+                fields.append(InitializedField(name=fh_clean, kind="values", values=[]))
+    else:
+        fields.append(InitializedField(name="Type", kind="values", values=[]))
 
     composite = _detect_composite_raw_field(descriptions)
     if composite:
@@ -827,7 +1051,7 @@ def _words_match_brand(word: str, brand: str) -> bool:
     if wf == bf:
         return True
 
-    # Для багатослівних брендів (напр. "Моя собака") не дозволяємо одне коротке слово (напр. "собака")
+    # Для багатослівних брендів (напр. "Alpha Beta") не дозволяємо одне коротке слово (напр. "Alpha")
     b_toks = _words(brand)
     w_toks = _words(word)
     if len(b_toks) > 1 and len(w_toks) == 1:
@@ -1094,6 +1318,10 @@ def bootstrap_raw_dataset(
     llm: Any = None,
     split: bool | None = None,
     canonical_keep: bool = False,
+    fields_hint: list[str] | None = None,
+    scope_prompt: str | None = None,
+    include_override: str | None = None,
+    exclude_override: str | None = None,
 ) -> MarketBootstrapData:
     """Створює конфігурацію ринку для сирого файлу (без розмітки аналітика)."""
     from adn.read import _index_headers, _sheet_rows
@@ -1104,35 +1332,174 @@ def bootstrap_raw_dataset(
     is_customs = is_customs_source(all_headers, description) if split is None else split
     from_template = canonical_keep or detect_source_kind(all_headers) != "unknown"
 
-    title, include_hint, fields = propose_raw_fields_with_llm(sample_descriptions, llm=llm)
-
     selected_hs: list[str] = []
     warnings: list[str] = []
     rows_scanned = 0
-    if hs_code:
+    raw_descriptions: list[str] = []
+    raw_rows_meta: list[tuple[str, str | None]] = []
+
+    try:
         _name, data = _sheet_rows(path, sheet)
-        if data:
-            headers = list(data[0])
-            pos = _index_headers(headers)
-            hs_idx = pos.get(hs_code)
-            if hs_idx is not None:
-                hs_counter: Counter[str] = Counter()
-                for raw in data[1:1500]:
-                    if raw is None:
+    except Exception:  # noqa: BLE001
+        data = []
+
+    if data:
+        headers = list(data[0])
+        pos = _index_headers(headers)
+        desc_idx = pos.get(description)
+        hs_idx = pos.get(hs_code) if hs_code else None
+
+        for raw in data[1:1500]:
+            if raw is None:
+                continue
+            row = list(raw) if not isinstance(raw, list) else raw
+            rows_scanned += 1
+            d_val = ""
+            if desc_idx is not None and desc_idx < len(row):
+                val = row[desc_idx]
+                if val is not None and str(val).strip():
+                    d_val = str(val).strip()
+                    raw_descriptions.append(d_val)
+            h_val = None
+            if hs_idx is not None and hs_idx < len(row):
+                raw_h = row[hs_idx]
+                if raw_h is not None:
+                    h_val = str(raw_h)
+            raw_rows_meta.append((d_val, h_val))
+
+    if not raw_descriptions and sample_descriptions:
+        raw_descriptions = list(sample_descriptions)
+
+    # 1. Визначення межі ринку (scope: title, include, exclude)
+    title, include_hint, exclude_hint = resolve_raw_market_scope(
+        raw_descriptions,
+        scope_prompt=scope_prompt,
+        include_override=include_override,
+        exclude_override=exclude_override,
+        llm=llm,
+    )
+
+    # 2. Фільтрація описів та рядків за межею ринку
+    target_descriptions = raw_descriptions
+    is_scoped = bool(scope_prompt or include_override)
+    inc_rx = None
+    exc_rx = None
+    if include_hint:
+        try:
+            inc_rx = re.compile(include_hint, re.I)
+            exc_rx = re.compile(exclude_hint, re.I) if exclude_hint else None
+            scoped = [
+                d for d in raw_descriptions
+                if inc_rx.search(d) and (not exc_rx or not exc_rx.search(d))
+            ]
+            if len(scoped) >= 3 or is_scoped:
+                target_descriptions = scoped or raw_descriptions
+        except re.error:
+            pass
+
+    # 3. Підрахунок частот кодів УКТЗЕД для цільових рядків
+    hs_counter: Counter[str] = Counter()
+    for d_val, h_val in raw_rows_meta:
+        if h_val:
+            if is_scoped and inc_rx:
+                if not inc_rx.search(d_val) or (exc_rx and exc_rx.search(d_val)):
+                    continue
+            hs_clean = re.sub(r"\D", "", h_val.split(".")[0])
+            if len(hs_clean) >= 4:
+                pref = hs_clean[:6] if len(hs_clean) >= 6 else hs_clean[:4]
+                hs_counter[pref] += 1
+
+    if hs_counter:
+        selected_hs, hs_warn = select_hs_prefixes(hs_counter)
+        if hs_warn:
+            warnings.append(hs_warn)
+
+    # 4. Кластеризація зібраних цільових описів
+    texts: dict[str, TextStat] = {}
+    for d in target_descriptions:
+        add_text(texts, d)
+    clusters = build_clusters(texts)
+    top_clusters = clusters[:50]
+    cluster_reps = [cl.representative for cl in top_clusters] or target_descriptions
+
+    # 5. Пропозиція полів схеми
+    _prop_title, _prop_inc, fields = propose_raw_fields_with_llm(
+        cluster_reps,
+        llm=llm,
+        fields_hint=fields_hint,
+    )
+    if not is_scoped:
+        if _prop_title and _prop_title != "Новий ринок":
+            title = _prop_title
+        if _prop_inc:
+            include_hint = _prop_inc
+
+    # 6. Гарантована детекція багатовимірних розмірів / перерізів (section / dims)
+    comp = _detect_composite_raw_field(target_descriptions)
+    if comp:
+        existing_comp = next((f for f in fields if f.kind == comp.kind), None)
+        if existing_comp:
+            if not existing_comp.extra:
+                existing_comp.extra = dict(comp.extra)
+        else:
+            fields.append(comp)
+        if comp.kind == "section":
+            fields = [f for f in fields if f.kind != "thickness_mm"]
+
+    brand_stops = _collect_brand_stop_words(
+        title=title,
+        fields=fields,
+        exclude=exclude_hint,
+    )
+
+    if llm and getattr(llm, "name", None) not in {"none", "noop", None}:
+        # 1. Аліаси брендів (known) з кандидатів LLM та синтаксису описів
+        for f in fields:
+            if f.kind == "brand":
+                cands = f.extra.get("candidates") or f.extra.get("candidate_brands") or []
+                known_brands: dict[str, list[str]] = {}
+                for cand in cands:
+                    b_str = str(cand).strip()
+                    if len(b_str) < 2 or b_str.lower() in brand_stops:
                         continue
-                    row = list(raw) if not isinstance(raw, list) else raw
-                    rows_scanned += 1
-                    if hs_idx < len(row):
-                        hs_val = row[hs_idx]
-                        if hs_val is not None:
-                            hs_clean = re.sub(r"\D", "", str(hs_val).split(".")[0])
-                            if len(hs_clean) >= 4:
-                                pref = hs_clean[:6] if len(hs_clean) >= 6 else hs_clean[:4]
-                                hs_counter[pref] += 1
-                if hs_counter:
-                    selected_hs, hs_warn = select_hs_prefixes(hs_counter)
-                    if hs_warn:
-                        warnings.append(hs_warn)
+                    aliases = [b_str]
+                    trans_lat = _translit_to_lat(b_str)
+                    if trans_lat and trans_lat.lower() != b_str.lower():
+                        if any(trans_lat.lower() in d.lower() for d in raw_descriptions):
+                            aliases.append(trans_lat.title())
+                    known_brands[b_str] = list(dict.fromkeys(aliases))
+                f.known = known_brands
+
+        # 2. Псевдорозмітка топ-кластерів та індукція keywords для категорій kind: values
+        values_fields = [f for f in fields if f.kind == "values" and f.values]
+        if values_fields and top_clusters:
+            clusters_to_label = top_clusters[:35]
+            items_lines = [f"id={i}: {cl.representative}" for i, cl in enumerate(clusters_to_label)]
+            spec_lines = [f"- {f.name}: одне зі значень {f.values}" for f in values_fields]
+            label_prompt = RAW_PSEUDO_LABEL_PROMPT.format(
+                spec="\n".join(spec_lines),
+                items="\n".join(items_lines),
+            )
+            label_resp = _call_llm_json(llm, label_prompt)
+            if label_resp and isinstance(label_resp, dict):
+                for vf in values_fields:
+                    pairs: list[tuple[str, str, str]] = []
+                    for i, cl in enumerate(clusters_to_label):
+                        item_label = label_resp.get(str(i)) or label_resp.get(i)
+                        if isinstance(item_label, dict):
+                            val_str = str(item_label.get(vf.name) or "").strip()
+                            matched = next((v for v in vf.values if v.casefold() == val_str.casefold()), None)
+                            if matched:
+                                weight = max(1, min(cl.count, 50))
+                                for _ in range(weight):
+                                    pairs.append((cl.representative, matched, ""))
+                    if pairs:
+                        kw_res = induce_value_keywords(pairs)
+                        vf.keywords = kw_res.keywords
+                        vf.default = kw_res.default
+                        vf.keyword_note = kw_res.note
+                        if kw_res.warning:
+                            warnings.append(f"{vf.name}: {kw_res.warning}")
 
     if from_template:
         short_keep, omitted = list(keep), []
@@ -1154,6 +1521,7 @@ def bootstrap_raw_dataset(
         positive_rows=0,
         split=is_customs,
         include=include_hint,
+        exclude=exclude_hint,
         mode="raw",
         keep_omitted=omitted,
         warnings=warnings,
@@ -1289,6 +1657,19 @@ def scan_gold_dataset(
                 break
 
     # Обробка брендів та їхніх аліасів для кожного brand поля
+    cat_words = [
+        w
+        for cat_counter in values_sets.values()
+        for cat_name in cat_counter
+        for w in _words(cat_name)
+        if len(w) >= 3
+    ]
+    brand_stops = _collect_brand_stop_words(
+        title=proposal.title,
+        fields=proposal.fields,
+        extra_stops=cat_words,
+    )
+
     field_brand_known: dict[str, dict[str, list[str]]] = {}
     for fname in brand_field_names:
         b_counts = brand_counts_by_field[fname]
@@ -1308,20 +1689,20 @@ def scan_gold_dataset(
             aliases: set[str] = {brand}
             for desc in sample_descs:
                 alias = extract_alias(desc, brand, cutoff=0.86, known_aliases=list(aliases))
-                if alias and alias.lower() not in _BRAND_ALIAS_STOP:
+                if alias and alias.lower() not in brand_stops:
                     # Для багатослівного бренду не дозволяємо одне слово
                     if len(_words(brand)) > 1 and len(_words(alias)) == 1:
                         pass
                     else:
                         aliases.add(alias)
                 for w in _words(desc):
-                    if len(w) >= 3 and w.lower() not in _BRAND_ALIAS_STOP and _words_match_brand(w, brand):
+                    if len(w) >= 3 and w.lower() not in brand_stops and _words_match_brand(w, brand):
                         aliases.add(w)
 
             # Статистичний відбір специфічних токенів (лінійки / суббренди)
             candidates: list[str] = []
             for tok_lower, count_for_brand in b_tokens.get(brand, Counter()).most_common(25):
-                if tok_lower in _BRAND_ALIAS_STOP or _INCLUDE_UNIT.search(tok_lower):
+                if tok_lower in brand_stops or _INCLUDE_UNIT.search(tok_lower):
                     continue
                 total_cnt = all_toks.get(tok_lower, 0)
                 if total_cnt == 0:
@@ -1338,8 +1719,6 @@ def scan_gold_dataset(
                     and spec >= 0.85
                     and count_for_brand >= 3
                 ):
-                    # Статистичні токени пропонуємо тільки як кандидати для перевірки LLM,
-                    # але НЕ додаємо сліпо в аліаси, щоб уникнути потрапляння смаків/порід
                     candidates.append(best_cased)
 
             brand_known[brand] = sorted(aliases, key=lambda a: (-len(a), a))
@@ -1354,7 +1733,7 @@ def scan_gold_dataset(
 
         # Пакетне уточнення аліасів через LLM (якщо прапорець --llm передано)
         if llm_batch_data:
-            refined = refine_gold_aliases_with_llm(llm_batch_data, llm=llm)
+            refined = refine_gold_aliases_with_llm(llm_batch_data, llm=llm, stop_words=brand_stops)
             for brand, extra_aliases in refined.items():
                 if brand in brand_known:
                     cur_set = set(brand_known[brand])
@@ -1384,7 +1763,7 @@ def scan_gold_dataset(
                 )
             }
             initialized_fields.append(
-                InitializedField(name=f.name, kind=f.kind, known=sorted_known)
+                InitializedField(name=f.name, kind=f.kind, known=sorted_known, extra=f.extra)
             )
         elif f.kind == "values":
             common_vals = [
@@ -1496,7 +1875,8 @@ def dump_market_yaml(data: MarketBootstrapData) -> str:
     else:
         comment = "  # ключові слова ринку"
     lines.append(f"  include: {inc_val}{comment}")
-    lines.append('  exclude: ""')
+    exc_val = json.dumps(data.exclude, ensure_ascii=False) if getattr(data, "exclude", None) else '""'
+    lines.append(f"  exclude: {exc_val}")
 
     if data.split:
         lines.append("split: true")
@@ -1513,6 +1893,12 @@ def dump_market_yaml(data: MarketBootstrapData) -> str:
         lines.append(f"  {field_key}:")
         if f.kind == "brand":
             lines.append("    kind: brand")
+            if f.extra.get("stop_words"):
+                sw_str = json.dumps(f.extra["stop_words"], ensure_ascii=False)
+                lines.append(f"    stop_words: {sw_str}")
+            elif f.extra.get("ignore"):
+                ign_str = json.dumps(f.extra["ignore"], ensure_ascii=False)
+                lines.append(f"    ignore: {ign_str}")
             if f.known:
                 lines.append("    known:")
                 for b, aliases in f.known.items():
