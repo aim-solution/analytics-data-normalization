@@ -1194,3 +1194,62 @@ def test_vertex_json_records_last_error(monkeypatch):
     llm = _Llm()
     assert _vertex_json(llm, "q") is None
     assert llm.last_error == "HTTP 403: Permission denied"
+
+
+def test_is_overfitted_include():
+    from adn.init_market import _is_overfitted_include
+
+    # Overfitted regexes with dimensions/numbers
+    assert _is_overfitted_include(r"[UZ]-профіль \d+,\d+ мм т\(\d+х\d+х\d+ \d+,\d+м\.\)")
+    assert _is_overfitted_include(r"профіль \d+х\d+")
+    assert _is_overfitted_include(r"лист \d+,\d+ мм")
+    assert _is_overfitted_include(r"балка \d+м")
+
+    # Valid categorical includes
+    assert not _is_overfitted_include(r"(?:C|U|Z|Омега|С)\s*[-–—]\s*профіль")
+    assert not _is_overfitted_include(r"корм|farmina")
+    assert not _is_overfitted_include(r"сендвіч|панель")
+    assert not _is_overfitted_include("")
+
+
+def test_clean_duplicate_section_fields():
+    from adn.init_market import InitializedField, _clean_duplicate_section_fields
+
+    comp = InitializedField(
+        name="section",
+        kind="section",
+        extra={
+            "type_column": "Type",
+            "type_value": "Профіль",
+            "shape_column": "Shape",
+            "shapes": {"U": "u", "Z": "z", "Омега": "омега", "С": "с"},
+            "thickness_column": "Thickness, m",
+            "length_column": "Length, m",
+            "dims": ["d1, m", "d2, m", "d3, m", "d4, m", "d5, m"],
+        },
+    )
+
+    fields = [
+        InitializedField(name="Тип профілю", kind="values", values=["Z-профіль", "U-профіль"]),
+        InitializedField(name="Розміри перерізу", kind="section", extra={"shapes": {"U": "u", "Z": "z"}}),
+        InitializedField(name="Довжина", kind="length_m"),
+        InitializedField(name="Товщина виробу", kind="thickness_mm"),
+        InitializedField(name="ТМ", kind="brand"),
+        InitializedField(name="Покриття", kind="values", values=["Оцинкований", "Поліестер"]),
+    ]
+
+    cleaned = _clean_duplicate_section_fields(fields, comp)
+    names = [f.name for f in cleaned]
+    assert "Тип профілю" not in names
+    assert "Розміри перерізу" not in names
+    assert "Довжина" not in names
+    assert "Товщина виробу" not in names
+
+    assert "ТМ" in names
+    assert "Покриття" in names
+    assert "section" in names
+
+    sec = next(f for f in cleaned if f.name == "section")
+    assert len(sec.extra["shapes"]) == 4
+    assert len(sec.extra["dims"]) == 5
+

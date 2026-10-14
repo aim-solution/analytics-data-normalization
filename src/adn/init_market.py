@@ -69,6 +69,7 @@ RAW_SCOPE_PROMPT = """Ти допомагаєш визначити межу ри
 Твоє завдання:
 1. "title": коротка зрозуміла назва цього ринку українською мовою.
 2. "include": точний регулярний вираз (regex) для відбору ТІЛЬКИ товарів цього ринку з описів.
+   КРИТИЧНО: НЕ включай конкретні числа, розміри, довжини, товщини чи коми (\\d+, мм, м, х, *). Include має містити лише основи слів чи назви форм товарної категорії.
 3. "exclude": регулярний вираз для відсікання небажаних супутніх товарів, аксесуарів чи послуг, або "" якщо немає.
 
 Поверни виключно валідний JSON. Без коментарів і без markdown backticks:
@@ -104,9 +105,11 @@ RAW_INIT_PROMPT = """Ти допомагаєш налаштувати конфі
 
 {descriptions}
 {fields_hint_section}
+{composite_section}
 Твоє завдання — проаналізувати ці описи і запропонувати структуру цільових полів для нормалізації:
-1. Назва ринку ("title", коротка назва українською мовою за змістом товарної групи в описах).
+1. Назва ринку ("title", коротка, професійна назва українською мовою за змістом товарної групи в описах).
 2. Рядок ключових слів для фільтра ринку ("include", характерні основи слів товарної групи через | для регулярного виразу).
+   КРИТИЧНО: НЕ включай конкретні числа, розміри, довжини, товщини чи одиниці виміру (\\d+, мм, м, х, *). Include — це категоріальний фільтр ринку, а не артикул товару.
 3. Список рекомендованих полів ("fields"):
    - Торгова марка / бренд ("kind": "brand") — якщо в товарах є бренди чи виробники. Вкажи виявлені в описах власні назви брендів ("candidates": ["BrandA", "BrandB"]).
    - Категорія / Вид / Тип товару ("kind": "values", "values": ["Клас 1", "Клас 2"] — запропонуй 2-6 типових значень категорій, які чітко розрізняються в описах).
@@ -829,6 +832,40 @@ def _include_from_scope_prompt(
     return "|".join(re.escape(w) for w in (present or words))
 
 
+def _is_overfitted_include(pattern: str) -> bool:
+    """Виявляє, чи regex містить оверфітинг на конкретні розміри/числа артикулу замість категорії."""
+    if not pattern:
+        return False
+    # Числа з комами (\d+,\d+), розмірні ланцюжки (\d+х\d+), або одиниці з числами (\d+.*мм, \d+.*м)
+    if re.search(r"\\d\+?[,.]\\d\+?", pattern):
+        return True
+    if re.search(r"\\d\+?\s*[xх×*]\s*\\d\+?", pattern):
+        return True
+    if re.search(r"\\d\+?\s*(?:мм|mm|м|m)\b", pattern, re.I):
+        return True
+    # Наявність екранованих дужок зі специфікацією чисел
+    return bool(r"\(" in pattern and r"\)" in pattern and r"\d" in pattern)
+
+
+def _composite_section_include(comp: InitializedField) -> str:
+    """Генерує структурний include з виявлених форм і суфікса перерізу."""
+    if comp.kind != "section":
+        return ""
+    extra = comp.extra or {}
+    shapes = sorted(extra.get("shapes", {}).keys())
+    type_val = extra.get("type_value") or ""
+    if not shapes:
+        return ""
+    all_shapes = set(shapes)
+    for s in list(all_shapes):
+        if len(s) == 1 and s.lower() in ("c", "с"):
+            all_shapes.add("C")
+            all_shapes.add("С")
+    shape_pat = "|".join(re.escape(s) for s in sorted(all_shapes))
+    suffix_pat = re.escape(type_val.lower()) if type_val else r"[A-Za-zА-Яа-яіІїЇєЄ]+"
+    return f"(?:{shape_pat})\\s*[-–—]\\s*{suffix_pat}"
+
+
 def resolve_raw_market_scope(
     descriptions: list[str],
     scope_prompt: str | None = None,
@@ -862,7 +899,9 @@ def resolve_raw_market_scope(
                 if inc:
                     offline_hits = _pattern_match_count(offline_inc, descriptions)
                     llm_hits = _pattern_match_count(inc, descriptions)
-                    if llm_hits <= 0 < offline_hits:
+                    if _is_overfitted_include(inc) or (
+                        offline_hits > 0 and llm_hits < int(offline_hits * 0.75)
+                    ):
                         inc = offline_inc
                     return title, inc, exc
 
@@ -876,10 +915,14 @@ def propose_raw_fields_with_llm(
     descriptions: list[str],
     llm: Any = None,
     fields_hint: list[str] | None = None,
+    comp: InitializedField | None = None,
 ) -> tuple[str, str, list[InitializedField]]:
     """Викликає LLM (або евристику) для формування рекомендованих полів для сирого файлу."""
     if not descriptions:
         return _heuristic_raw_fields(descriptions, fields_hint=fields_hint)
+
+    if comp is None:
+        comp = _detect_composite_raw_field(descriptions)
 
     if llm and getattr(llm, "name", None) not in {"none", "noop", None}:
         hint_sec = ""
@@ -889,14 +932,27 @@ def propose_raw_fields_with_llm(
                 + "\n".join(f"- {f}" for f in fields_hint)
                 + "\nДля кожного з них обов'язково створи kind: values та запропонуй типовий список значень values.\n\n"
             )
+        composite_sec = ""
+        if comp and comp.kind == "section":
+            composite_sec = (
+                "УВАГА: В описах виявлено параметричний геометричний переріз (kind: section), "
+                "який уже автоматично витягує форму виробу (Shape), товщину (Thickness, m), "
+                "довжину (Length, m) та розміри поличок (d1..dn).\n"
+                "СУВОРО ЗАБОРОНЕНО створювати окремі поля для довжини, товщини, форми чи типу виробу.\n"
+                "Запропонуй торгову марку (kind: brand) та ДОДАТКОВІ якісні характеристики товару "
+                "(наприклад, покриття, матеріал чи марка, kind: values).\n\n"
+            )
         prompt = RAW_INIT_PROMPT.format(
             descriptions=_format_sample_descriptions(descriptions),
             fields_hint_section=hint_sec,
+            composite_section=composite_sec,
         )
         data = _call_llm_json(llm, prompt)
         if data and isinstance(data, dict) and "fields" in data:
             title = str(data.get("title") or "Новий ринок")
-            include_hint = str(data.get("include") or "")
+            include_hint = str(data.get("include") or "").strip()
+            if _is_overfitted_include(include_hint):
+                include_hint = ""
             fields = []
             for f in data.get("fields") or []:
                 if not isinstance(f, dict) or not f.get("name"):
@@ -907,21 +963,24 @@ def propose_raw_fields_with_llm(
                     kind = "text"
                 vals = [str(v) for v in (f.get("values") or []) if str(v).strip()]
                 extra = {k: v for k, v in f.items() if k not in ("name", "kind", "values")}
-                if kind in ("section", "dims") and not extra:
-                    comp = _detect_composite_raw_field(descriptions)
-                    if comp and comp.kind == kind:
-                        extra = dict(comp.extra)
                 fields.append(InitializedField(name=fname, kind=kind, values=vals, extra=extra))
             if fields_hint:
                 for fh in fields_hint:
                     fh_clean = str(fh).strip()
                     if fh_clean and not any(f.name.lower() == fh_clean.lower() for f in fields):
                         fields.append(InitializedField(name=fh_clean, kind="values", values=[]))
+
+            if comp:
+                fields = _clean_duplicate_section_fields(fields, comp)
+
             if fields:
                 if not include_hint:
-                    _title, include_hint = draft_title_and_include(descriptions)
-                    if title in {"", "Новий ринок"}:
-                        title = _title
+                    if comp and comp.kind == "section":
+                        include_hint = _composite_section_include(comp)
+                    else:
+                        _title, include_hint = draft_title_and_include(descriptions)
+                        if title in {"", "Новий ринок"}:
+                            title = _title
                 return title, include_hint, fields
 
     return _heuristic_raw_fields(descriptions, fields_hint=fields_hint)
@@ -950,8 +1009,7 @@ def _detect_composite_raw_field(descriptions: list[str]) -> InitializedField | N
 
         if m_chain:
             segs = re.split(r"\s*[xх×*]\s*", m_chain.group(1))
-            if len(segs) > max_segments:
-                max_segments = len(segs)
+            max_segments = max(max_segments, len(segs))
             if len(segs) >= 4 or (len(segs) >= 3 and (has_len_m or shape)):
                 chain_section_matches += 1
                 if shape:
@@ -1004,6 +1062,73 @@ def _detect_composite_raw_field(descriptions: list[str]) -> InitializedField | N
     return None
 
 
+def _clean_duplicate_section_fields(
+    fields: list[InitializedField],
+    comp: InitializedField,
+) -> list[InitializedField]:
+    """Видаляє поля, які дублюють витяг параметрів складеного перерізу (section).
+
+    Поле section вже містить:
+    - Type (type_column / type_value)
+    - Shape (shape_column / shapes)
+    - Thickness, m (thickness_column)
+    - Length, m (length_column)
+    - d1..dn, m (dims)
+    Окремі поля length_m, thickness_mm, повторні values з формами перерізу видаляються,
+    а канонічне поле section отримує повний extra з синтаксичного аналізу даних.
+    """
+    if comp.kind != "section":
+        return fields
+
+    extra = comp.extra or {}
+    type_col = str(extra.get("type_column") or "").strip().lower()
+    shape_col = str(extra.get("shape_column") or "").strip().lower()
+    len_col = str(extra.get("length_column") or "").strip().lower()
+    thick_col = str(extra.get("thickness_column") or "").strip().lower()
+    known_shapes = {str(s).strip().lower() for s in (extra.get("shapes") or {})}
+    dims = {str(d).strip().lower() for d in (extra.get("dims") or [])}
+
+    blocked_kinds = {"length_m", "thickness_mm"}
+    cleaned: list[InitializedField] = []
+
+    for f in fields:
+        if f.kind == "section":
+            continue
+        if f.kind in blocked_kinds:
+            continue
+
+        fname_l = f.name.strip().lower()
+        if fname_l in (type_col, shape_col, len_col, thick_col) or fname_l in dims:
+            continue
+
+        # Якщо values дублюють форми перерізу (наприклад ["Z-профіль", "U-профіль"] або ["Z", "U"])
+        if f.kind in ("values", "text") and f.values:
+            val_shapes = 0
+            for v in f.values:
+                v_clean = str(v).strip().lower()
+                prefix = v_clean.split("-")[0].strip()
+                if v_clean in known_shapes or prefix in known_shapes:
+                    val_shapes += 1
+            if val_shapes >= max(1, len(f.values) // 2):
+                continue
+
+        # Перевірка на назву поля, пов'язану з довжиною чи товщиною
+        if any(w in fname_l for w in ("довжин", "товщин", "length", "thickness")):
+            continue
+
+        cleaned.append(f)
+
+    # Канонічне поле section з повним extra від синтаксичного аналізатора
+    cleaned.append(
+        InitializedField(
+            name="section",
+            kind="section",
+            extra=dict(comp.extra),
+        )
+    )
+    return cleaned
+
+
 def _heuristic_raw_fields(
     descriptions: list[str],
     fields_hint: list[str] | None = None,
@@ -1023,7 +1148,10 @@ def _heuristic_raw_fields(
 
     composite = _detect_composite_raw_field(descriptions)
     if composite:
-        fields.append(composite)
+        if composite.kind == "section":
+            fields = _clean_duplicate_section_fields(fields, composite)
+        else:
+            fields.append(composite)
     else:
         has_weight = any(re.search(r"(?:^|[^\wа-яіїєґ])(кг|kg|кілограм\w*)(?:[^\wа-яіїєґ]|$)", d, re.I) for d in descriptions)
         has_dims = any(re.search(r"(?:^|[^\wа-яіїєґ])(мм|mm|міліметр\w*)(?:[^\wа-яіїєґ]|$)", d, re.I) for d in descriptions)
@@ -1429,6 +1557,9 @@ def bootstrap_raw_dataset(
     if not raw_descriptions and sample_descriptions:
         raw_descriptions = list(sample_descriptions)
 
+    # 0. Попереднє синтаксичне виявлення композитної геометрії (section / dims)
+    comp = _detect_composite_raw_field(raw_descriptions)
+
     # 1. Визначення межі ринку (scope: title, include, exclude)
     title, include_hint, exclude_hint = resolve_raw_market_scope(
         raw_descriptions,
@@ -1437,6 +1568,11 @@ def bootstrap_raw_dataset(
         exclude_override=exclude_override,
         llm=llm,
     )
+    if not (scope_prompt or include_override) and comp and comp.kind == "section":
+        include_hint = _composite_section_include(comp)
+        type_v = comp.extra.get("type_value")
+        if type_v and title in {"", "Новий ринок"}:
+            title = str(type_v).capitalize()
 
     # 2. Фільтрація описів та рядків за межею ринку
     target_descriptions = raw_descriptions
@@ -1460,9 +1596,8 @@ def bootstrap_raw_dataset(
     hs_counter: Counter[str] = Counter()
     for d_val, h_val in raw_rows_meta:
         if h_val:
-            if is_scoped and inc_rx:
-                if not inc_rx.search(d_val) or (exc_rx and exc_rx.search(d_val)):
-                    continue
+            if is_scoped and inc_rx and (not inc_rx.search(d_val) or (exc_rx and exc_rx.search(d_val))):
+                continue
             hs_clean = re.sub(r"\D", "", h_val.split(".")[0])
             if len(hs_clean) >= 4:
                 pref = hs_clean[:6] if len(hs_clean) >= 6 else hs_clean[:4]
@@ -1481,29 +1616,48 @@ def bootstrap_raw_dataset(
     top_clusters = clusters[:50]
     cluster_reps = [cl.representative for cl in top_clusters] or target_descriptions
 
-    # 5. Пропозиція полів схеми
+    # 5. Пропозиція полів схеми (гібридно: офлайн-база + LLM refinement)
     _prop_title, _prop_inc, fields = propose_raw_fields_with_llm(
         cluster_reps,
         llm=llm,
         fields_hint=fields_hint,
+        comp=comp,
     )
     if not is_scoped:
         if _prop_title and _prop_title != "Новий ринок":
             title = _prop_title
-        if _prop_inc:
-            include_hint = _prop_inc
+        if comp and comp.kind == "section":
+            include_hint = _composite_section_include(comp)
+        elif _prop_inc and not _is_overfitted_include(_prop_inc):
+            offline_hits = _pattern_match_count(include_hint, raw_descriptions)
+            llm_hits = _pattern_match_count(_prop_inc, raw_descriptions)
+            if offline_hits <= 0 or llm_hits >= int(offline_hits * 0.75):
+                include_hint = _prop_inc
 
-    # 6. Гарантована детекція багатовимірних розмірів / перерізів (section / dims)
-    comp = _detect_composite_raw_field(target_descriptions)
+    # 6. Гарантоване очищення та застосування композитних полів
     if comp:
-        existing_comp = next((f for f in fields if f.kind == comp.kind), None)
-        if existing_comp:
-            if not existing_comp.extra:
-                existing_comp.extra = dict(comp.extra)
-        else:
-            fields.append(comp)
-        if comp.kind == "section":
-            fields = [f for f in fields if f.kind != "thickness_mm"]
+        fields = _clean_duplicate_section_fields(fields, comp)
+
+    # 7. Узгодження кодів УКТЗЕД з фінальним include_hint
+    if include_hint:
+        try:
+            final_inc_rx = re.compile(include_hint, re.I)
+            final_exc_rx = re.compile(exclude_hint, re.I) if exclude_hint else None
+            scoped_hs: Counter[str] = Counter()
+            for d_val, h_val in raw_rows_meta:
+                if h_val and final_inc_rx.search(d_val) and (not final_exc_rx or not final_exc_rx.search(d_val)):
+                    hs_clean = re.sub(r"\D", "", h_val.split(".")[0])
+                    if len(hs_clean) >= 4:
+                        pref = hs_clean[:6] if len(hs_clean) >= 6 else hs_clean[:4]
+                        scoped_hs[pref] += 1
+            if scoped_hs:
+                re_hs, re_warn = select_hs_prefixes(scoped_hs)
+                if re_hs:
+                    selected_hs = re_hs
+                    if re_warn and re_warn not in warnings:
+                        warnings.append(re_warn)
+        except re.error:
+            pass
 
     brand_stops = _collect_brand_stop_words(
         title=title,
@@ -1523,9 +1677,8 @@ def bootstrap_raw_dataset(
                         continue
                     aliases = [b_str]
                     trans_lat = _translit_to_lat(b_str)
-                    if trans_lat and trans_lat.lower() != b_str.lower():
-                        if any(trans_lat.lower() in d.lower() for d in raw_descriptions):
-                            aliases.append(trans_lat.title())
+                    if trans_lat and trans_lat.lower() != b_str.lower() and any(trans_lat.lower() in d.lower() for d in raw_descriptions):
+                        aliases.append(trans_lat.title())
                     known_brands[b_str] = list(dict.fromkeys(aliases))
                 f.known = known_brands
 

@@ -300,9 +300,7 @@ def _brandish(stem: str, hits: Counter, precision: float, label_rows: int, n_bra
     outside = total - top_n
     if top_n / total < BRAND_SHARE or outside >= 12:
         return False
-    if len(stem) <= 3 and precision >= 0.98 and top_n >= 0.15 * label_rows:
-        return False
-    return True
+    return not (len(stem) <= 3 and precision >= 0.98 and top_n >= 0.15 * label_rows)
 
 
 def _names_brand(stem: str, brand: str) -> bool:

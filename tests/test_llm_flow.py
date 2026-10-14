@@ -1,20 +1,18 @@
 from __future__ import annotations
 
-import os
-from pathlib import Path
+import re
+
 from openpyxl import Workbook
 
-from adn.llm import (
-    MockLLM,
-    NoopLLM,
-    UsageTracker,
-    estimate_cost,
-    estimate_fill_tokens,
-    estimate_tokens,
-)
 from adn.init_market import (
     bootstrap_raw_dataset,
     dump_market_yaml,
+)
+from adn.llm import (
+    MockLLM,
+    UsageTracker,
+    estimate_fill_tokens,
+    estimate_tokens,
 )
 from adn.market import Field, load_market
 from adn.parse import FixRow
@@ -133,7 +131,7 @@ def test_bootstrap_raw_dataset_with_llm(tmp_path):
 
 
 def test_sync_yaml_with_llm_alias_discovery(tmp_path):
-    from adn.init_market import ColumnSpec, MarketSchemaProposal, MarketBootstrapData, dump_market_yaml
+    from adn.init_market import ColumnSpec, MarketBootstrapData, MarketSchemaProposal, dump_market_yaml
 
     # Ринок з брендом Farmina без суббренду Cibau
     proposal = MarketSchemaProposal(
@@ -175,3 +173,71 @@ def test_sync_yaml_with_llm_alias_discovery(tmp_path):
     report = sync_market_yaml(m, fixes, llm=mock_llm)
     assert report.added_count == 1
     assert report.added[0].alias == "Cibau"
+
+
+def test_bootstrap_raw_dataset_llm_refines_offline_core_on_sections(tmp_path):
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "data"
+    ws.append(["Номенклатура", "УКТЗЕД", "Сума"])
+
+    # 10 profiles of different shapes
+    for s in ["U", "Z", "С", "Омега"]:
+        ws.append([f"{s}-профіль 1,5 мм т(32х200х32 3,000м.)", "7216910000", 300])
+    for _ in range(5):
+        ws.append(["Металопрофіль ТП 20 СО поліестер 0,7 мм", "7216910000", 150])
+
+    fpath = tmp_path / "raw.xlsx"
+    wb.save(fpath)
+
+    # LLM tries to return an overfitted include and duplicate length/shape fields
+    mock_llm = MockLLM(responses={
+        "проаналізувати ці описи і запропонувати структуру": {
+            "title": "Гнуті сталеві профілі",
+            "include": r"[UZ]-профіль \d+,\d+ мм т\(\d+х\d+х\d+ \d+,\d+м\.\)",
+            "fields": [
+                {"name": "Тип профілю", "kind": "values", "values": ["Z-профіль", "U-профіль"]},
+                {"name": "Розміри перерізу", "kind": "section", "shapes": {"U": "(?i)^U", "Z": "(?i)^Z"}, "dims": ["d1, m"]},
+                {"name": "Довжина", "kind": "length_m"},
+                {"name": "ТМ", "kind": "brand", "candidates": ["ТПК"]},
+                {"name": "Покриття", "kind": "values", "values": ["Оцинкований", "Поліестер"]},
+            ],
+        },
+    })
+
+    b_data = bootstrap_raw_dataset(
+        path=fpath,
+        sheet="data",
+        description="Номенклатура",
+        hs_code="УКТЗЕД",
+        keep=["Сума"],
+        sample_descriptions=[],
+        llm=mock_llm,
+    )
+
+    # Title is refined by LLM
+    assert b_data.proposal.title == "Гнуті сталеві профілі"
+
+    # Overfitted include from LLM must be rejected in favor of the clean structural pattern
+    assert not re.search(r"\\d\+", b_data.include)
+    rx = re.compile(b_data.include, re.I)
+    assert rx.search("U-профіль 1,5 мм т(32х200х32 3,000м.)")
+    assert rx.search("Омега-профіль 1,00 мм т(20х20х40х20х20 3,000м.)")
+    assert not rx.search("Металопрофіль ТП 20 СО поліестер 0,7 мм")
+
+    # Duplicate fields (Тип профілю, Довжина, Розміри перерізу) must be removed
+    names = [f.name for f in b_data.fields]
+    assert "Тип профілю" not in names
+    assert "Довжина" not in names
+    assert "Розміри перерізу" not in names
+
+    # Useful new fields from LLM and canonical section must be kept
+    assert "ТМ" in names
+    assert "Покриття" in names
+    assert "section" in names
+
+    sec_f = next(f for f in b_data.fields if f.name == "section")
+    # All discovered shapes must be retained (not just U and Z from LLM)
+    assert "Омега" in sec_f.extra["shapes"]
+    assert "С" in sec_f.extra["shapes"]
+
