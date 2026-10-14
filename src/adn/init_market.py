@@ -79,6 +79,26 @@ RAW_SCOPE_PROMPT = """Ти допомагаєш визначити межу ри
 }}
 """
 
+GOLD_INCLUDE_PROMPT = """Ти допомагаєш задати межу ринку (include) для нормалізації товарних описів.
+Аналітик розмітив поле "{field}" значеннями: {values}.
+Зараз межа виведена лише зі слів, які трапились у вибірці: {current}
+
+Описи, що НЕ потрапляють під поточну межу, хоча є цільовими:
+{missed}
+
+Приклади цільових описів, що вже потрапляють:
+{hits}
+{negatives_section}
+Завдання: запропонуй список коротких фрагментів регулярного виразу (основ слів), які у товарних описах ознаменовують ці значення. Враховуй відмінки й форми слова, синоніми, російські та англійські варіанти, скорочення, транслітерацію.
+Правила:
+- без брендів, ваг, одиниць, чисел;
+- фрагмент без символу | та без груп; \\b дозволено на початку або в кінці;
+- кожен фрагмент має реально траплятись у товарних описах цього ринку.
+
+Поверни виключно валідний JSON без markdown:
+{{"stems": ["основа1", "основа2"]}}
+"""
+
 RAW_INIT_PROMPT = """Ти допомагаєш налаштувати конфігурацію ринку для нормалізації товарних описів з сирого файлу (без попередньої розмітки аналітика).
 Тобі надано зразок реальних товарних описів з документів:
 
@@ -195,6 +215,7 @@ class MarketBootstrapData:
     split: bool = False
     include: str = ""
     exclude: str = ""
+    include_note: str = ""
     mode: str = "gold"
     keep_omitted: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
@@ -502,9 +523,16 @@ def _vertex_json(llm: Any, prompt: str) -> str | None:
             },
         }
         response = requests.post(url, headers=headers_http, json=body, timeout=llm.timeout)
-        response.raise_for_status()
+        if response.status_code >= 400:
+            try:
+                reason = response.json()["error"]["message"]
+            except Exception:  # noqa: BLE001
+                reason = response.text
+            llm.last_error = f"HTTP {response.status_code}: {str(reason).splitlines()[0][:200]}"
+            return None
         return response.json()["candidates"][0]["content"]["parts"][0]["text"]
-    except Exception:  # noqa: BLE001
+    except Exception as e:  # noqa: BLE001
+        llm.last_error = f"{type(e).__name__}: {str(e)[:200]}"
         return None
 
 
@@ -1528,11 +1556,242 @@ def bootstrap_raw_dataset(
     )
 
 
+_LABEL_INCLUDE_MIN_SHARE = 0.02  # слово має траплятись щонайменше у 2% розмічених рядків
+_LABEL_INCLUDE_PRECISION = 0.85  # і майже не траплятись у нерозмічених
+_LABEL_INCLUDE_TARGET_RECALL = 0.95
+_LABEL_INCLUDE_MAX_TERMS = 8
+_GOLD_FULL_LABEL_SHARE = 0.75  # частка заповнених колонок розмітки, щоб рядок вважався цільовим
+
+
+def _desc_token_keys(desc: str) -> dict[str, str]:
+    """Ключ (fold) → поверхнева форма для значущих слів опису."""
+    out: dict[str, str] = {}
+    for m in _INCLUDE_WORD.finditer(str(desc).lower()):
+        tok = m.group(0)
+        if _INCLUDE_UNIT.match(tok) or tok in _INCLUDE_STOP:
+            continue
+        key = fold(tok)
+        if len(key) >= 4:
+            out.setdefault(key, tok)
+    return out
+
+
+def _hs_prefix(value: Any) -> str:
+    """Префікс коду УКТЗЕД (6 або 4 цифри) або порожній рядок."""
+    if value is None:
+        return ""
+    digits = re.sub(r"\D", "", str(value).split(".")[0])
+    if len(digits) < 4:
+        return ""
+    return digits[:6] if len(digits) >= 6 else digits[:4]
+
+
+def _match_share(rx: re.Pattern[str], descs: Counter[str]) -> float:
+    total = sum(descs.values())
+    if total == 0:
+        return 0.0
+    return sum(c for d, c in descs.items() if rx.search(d)) / total
+
+
+def include_from_value_keywords(
+    fields: list[InitializedField],
+    labeled: Counter[str],
+    rest: Counter[str],
+    min_recall: float = 0.9,
+) -> tuple[str, str] | None:
+    """include зі слів поля категорій, яке найповніше покриває розмічені описи.
+
+    Слова values-полів уже виведені з даних: вони розрізняють значення між собою.
+    Для поля, чиї слова разом покривають майже всі розмічені описи, їх об'єднання
+    і є описом «про що ринок». Повертає (include, назва поля) або None.
+    """
+    n_lab = sum(labeled.values())
+    if n_lab == 0:
+        return None
+    scored: list[tuple[float, float, str, str]] = []
+    for f in fields:
+        if f.kind != "values" or not f.keywords:
+            continue
+        pattern = "|".join(p for p in f.keywords.values() if p)
+        try:
+            rx = re.compile(pattern, re.I)
+        except re.error:
+            continue
+        scored.append((_match_share(rx, labeled), _match_share(rx, rest), f.name, pattern))
+    if not scored:
+        return None
+    best_recall = max(s[0] for s in scored)
+    if best_recall < min_recall:
+        return None
+    near_best = [s for s in scored if best_recall - s[0] <= 0.01]
+    _recall, _leak, name, pattern = min(near_best, key=lambda s: (s[1], len(s[3])))
+    return pattern, name
+
+
+def refine_include_with_llm(
+    llm: Any,
+    field: InitializedField,
+    current: str,
+    labeled: Counter[str],
+    rest: Counter[str],
+    max_stems: int = 16,
+) -> tuple[str, str | None]:
+    """LLM розширює include формами слів і синонімами. Кожен фрагмент перевіряється даними.
+
+    Фрагмент залишається, лише якщо трапляється в цільових описах і не потрапляє
+    переважно в нецільові. Результат приймається, коли не гірший за поточний за охопленням.
+    Повертає (include, попередження або None).
+    """
+    try:
+        cur_rx = re.compile(current, re.I)
+    except re.error:
+        return current, None
+    missed = [d for d, _c in labeled.most_common(5000) if not cur_rx.search(d)][:12]
+    hits = [d for d, _c in labeled.most_common(200) if cur_rx.search(d)][:8]
+    negatives = [d for d, _c in rest.most_common(10)]
+    negatives_section = ""
+    if negatives:
+        negatives_section = (
+            "\nНецільові описи (у межах тих самих кодів, їх потрапляти в межу не повинно):\n"
+            + _format_sample_descriptions(negatives)
+            + "\n"
+        )
+    prompt = GOLD_INCLUDE_PROMPT.format(
+        field=field.name,
+        values=json.dumps(field.values[:12], ensure_ascii=False),
+        current=current,
+        missed=_format_sample_descriptions(missed) if missed else "(немає)",
+        hits=_format_sample_descriptions(hits),
+        negatives_section=negatives_section,
+    )
+    data = _call_llm_json(llm, prompt)
+    stems = data.get("stems") if isinstance(data, dict) else None
+    if not isinstance(stems, list):
+        return current, "LLM не повернув основи для include — лишено виведене з даних"
+
+    n_lab = sum(labeled.values())
+    verified: list[str] = []
+    for item in stems:
+        frag = str(item).strip()
+        if not frag or "|" in frag or "(" in frag or frag in verified:
+            continue
+        try:
+            rx = re.compile(frag, re.I)
+        except re.error:
+            continue
+        hit_lab = sum(c for d, c in labeled.items() if rx.search(d))
+        hit_rest = sum(c for d, c in rest.items() if rx.search(d))
+        if hit_lab == 0 or hit_lab / n_lab < 0.001:
+            continue
+        if hit_rest / (hit_lab + hit_rest) > 0.3:
+            continue
+        verified.append(frag)
+        if len(verified) >= max_stems:
+            break
+    if not verified:
+        return current, "жоден фрагмент LLM не підтверджено даними — лишено виведене з даних"
+
+    candidate = "|".join(verified)
+    cand_rx = re.compile(candidate, re.I)
+    if _match_share(cand_rx, labeled) < _match_share(cur_rx, labeled):
+        candidate = "|".join([*verified, *(p for p in current.split("|") if p not in verified)])
+    return candidate, None
+
+
+def learn_include_from_labels(
+    labeled: Counter[str],
+    unlabeled: Counter[str],
+    max_terms: int = _LABEL_INCLUDE_MAX_TERMS,
+    skip_keys: set[str] | None = None,
+) -> tuple[str, str | None]:
+    """Виводить include з пари «розмічені / нерозмічені описи» еталону.
+
+    Слово потрапляє в шаблон, якщо воно часте серед розмічених рядків і майже не
+    трапляється серед нерозмічених. Слова добираються жадібно, поки не покриють
+    майже всі розмічені описи. Лічильники — «опис → кількість рядків».
+    Повертає (include, попередження або None).
+    """
+    n_lab = sum(labeled.values())
+    n_unl = sum(unlabeled.values())
+    if n_lab == 0:
+        return "", None
+
+    lab_keys: list[tuple[dict[str, str], int]] = []
+    df_lab: Counter[str] = Counter()
+    surface: dict[str, Counter[str]] = {}
+    skip = skip_keys or set()
+    for desc, cnt in labeled.items():
+        keys = {k: t for k, t in _desc_token_keys(desc).items() if k not in skip}
+        lab_keys.append((keys, cnt))
+        for key, tok in keys.items():
+            df_lab[key] += cnt
+            surface.setdefault(key, Counter())[tok] += cnt
+
+    if n_unl == 0:
+        _title, inc = draft_title_and_include(list(labeled)[:2000])
+        return inc, None
+
+    df_unl: Counter[str] = Counter()
+    for desc, cnt in unlabeled.items():
+        for key in _desc_token_keys(desc):
+            if key in df_lab:
+                df_unl[key] += cnt
+
+    candidates = {
+        key
+        for key, c in df_lab.items()
+        if c / n_lab >= _LABEL_INCLUDE_MIN_SHARE
+        and c / (c + df_unl.get(key, 0)) >= _LABEL_INCLUDE_PRECISION
+    }
+    if not candidates:
+        return "", "не знайдено слів, що відрізняють розмічені рядки від нерозмічених — задайте --prompt або --include"
+
+    chosen: list[str] = []
+    uncovered = list(lab_keys)
+    covered = 0
+    while uncovered and len(chosen) < max_terms and candidates:
+        best_key, best_gain = None, 0
+        for key in candidates:
+            gain = sum(cnt for keys, cnt in uncovered if key in keys)
+            if gain > best_gain or (gain == best_gain and best_key and key < best_key):
+                best_key, best_gain = key, gain
+        if best_key is None or best_gain == 0:
+            break
+        chosen.append(best_key)
+        candidates.discard(best_key)
+        covered += best_gain
+        uncovered = [(keys, cnt) for keys, cnt in uncovered if best_key not in keys]
+        if covered / n_lab >= _LABEL_INCLUDE_TARGET_RECALL:
+            break
+
+    words = [surface[key].most_common(1)[0][0] for key in chosen]
+    include = "|".join(re.escape(w) for w in words)
+
+    warning = None
+    try:
+        rx = re.compile(include, re.I)
+        hit_lab = sum(cnt for desc, cnt in labeled.items() if rx.search(desc))
+        hit_unl = sum(cnt for desc, cnt in unlabeled.items() if rx.search(desc))
+        recall = hit_lab / n_lab
+        leak = hit_unl / n_unl
+        if recall < 0.8 or leak > 0.2:
+            warning = (
+                f"include охоплює {recall:.0%} розмічених і {leak:.0%} нерозмічених рядків — "
+                "перевірте або звузьте через --prompt"
+            )
+    except re.error:
+        return "", "не вдалося зібрати include з розмічених рядків"
+    return include, warning
+
+
 def scan_gold_dataset(
     path: Path,
     proposal: MarketSchemaProposal,
     min_brand_count: int = 2,
     llm: Any = None,
+    scope_prompt: str | None = None,
+    include_override: str | None = None,
+    exclude_override: str | None = None,
 ) -> MarketBootstrapData:
     """Швидко читає таблицю через calamine та наповнює значеннями (бренди, коди, values)."""
     from adn.read import _index_headers, _sheet_rows
@@ -1588,6 +1847,13 @@ def scan_gold_dataset(
 
     rows_scanned = 0
     positives = 0
+    # (опис, чи рядок розмічено повністю, префікс УКТЗЕД) → кількість рядків
+    desc_rows: Counter[tuple[str, bool, str]] = Counter()
+    categorical_indices = [
+        field_indices[f.name]
+        for f in proposal.fields
+        if f.kind in ("brand", "values") and f.name in field_indices
+    ]
 
     for raw in data[1:]:
         if raw is None:
@@ -1604,15 +1870,22 @@ def scan_gold_dataset(
             if val is not None and str(val).strip() != "":
                 is_positive = True
 
+        row_hs = _hs_prefix(row[hs_idx]) if hs_idx is not None and hs_idx < len(row) else ""
+
+        if desc_str:
+            # Цільовий рядок — розмічений повністю. Часткова розмітка (заповнена лише
+            # частина колонок) означає, що аналітик віднесе рядок до «решти».
+            filled = sum(
+                1 for i in categorical_indices
+                if i < len(row) and row[i] is not None and str(row[i]).strip() != ""
+            )
+            is_full = bool(categorical_indices) and filled / len(categorical_indices) >= _GOLD_FULL_LABEL_SHARE
+            desc_rows[(desc_str, is_full or (not categorical_indices and is_positive), row_hs)] += 1
+
         if is_positive:
             positives += 1
-            if hs_idx is not None and hs_idx < len(row):
-                hs_val = row[hs_idx]
-                if hs_val is not None:
-                    hs_clean = re.sub(r"\D", "", str(hs_val).split(".")[0])
-                    if len(hs_clean) >= 4:
-                        pref = hs_clean[:6] if len(hs_clean) >= 6 else hs_clean[:4]
-                        hs_counter[pref] += 1
+            if row_hs:
+                hs_counter[row_hs] += 1
 
         # Збір брендів окремо для кожного brand поля
         for fname in brand_field_names:
@@ -1818,6 +2091,78 @@ def scan_gold_dataset(
                 InitializedField(name=f.name, kind=f.kind, extra=f.extra)
             )
 
+    # Межа ринку: фокус користувача, інакше слова, що відрізняють розмічені рядки від решти
+    scope_warnings: list[str] = []
+    include_note = ""
+    labeled_descs: Counter[str] = Counter()
+    rest_descs: Counter[str] = Counter()
+    for (desc, is_full, row_hs), cnt in desc_rows.items():
+        (labeled_descs if is_full else rest_descs)[desc] += cnt
+    # Нецільові рядки, що все одно проходять фільтр за кодом: саме їх include має відсіяти
+    in_scope_rest: Counter[str] = Counter()
+    if selected_hs:
+        for (desc, is_full, row_hs), cnt in desc_rows.items():
+            if is_full or not row_hs:
+                continue
+            if any(row_hs.startswith(code) or code.startswith(row_hs) for code in selected_hs):
+                in_scope_rest[desc] += cnt
+    rest_for_scope = in_scope_rest if selected_hs else rest_descs
+
+    if include_override is not None or (scope_prompt and scope_prompt.strip()):
+        focus_sample = [d for d, _c in labeled_descs.most_common(2000)] or [
+            d for d, _c in rest_descs.most_common(2000)
+        ]
+        _t, include_hint, exclude_hint = resolve_raw_market_scope(
+            focus_sample,
+            scope_prompt=scope_prompt,
+            include_override=include_override,
+            exclude_override=exclude_override,
+            llm=llm,
+        )
+    else:
+        exclude_hint = (exclude_override or "").strip()
+        from_values = include_from_value_keywords(initialized_fields, labeled_descs, rest_for_scope)
+        if from_values:
+            include_hint, source_field = from_values
+            include_note = f"слова поля {source_field}, виведені з розмітки еталону"
+            if llm and getattr(llm, "name", None) not in {"none", "noop", None}:
+                src_field = next(f for f in initialized_fields if f.name == source_field)
+                refined, refine_warning = refine_include_with_llm(
+                    llm, src_field, include_hint, labeled_descs, rest_for_scope
+                )
+                if refined != include_hint:
+                    include_hint = refined
+                    include_note += ", розширені LLM і перевірені на даних"
+                if refine_warning:
+                    scope_warnings.append(refine_warning)
+        else:
+            brand_keys = {
+                fold(w)
+                for f in initialized_fields
+                if f.kind == "brand"
+                for aliases in f.known.values()
+                for alias in aliases
+                for w in _words(alias)
+            }
+            include_hint, inc_warning = learn_include_from_labels(
+                labeled_descs, rest_for_scope, skip_keys=brand_keys
+            )
+            include_note = "частіші слова повністю розмічених рядків"
+            if inc_warning:
+                scope_warnings.append(inc_warning)
+        if include_hint:
+            try:
+                rx = re.compile(include_hint, re.I)
+                recall = _match_share(rx, labeled_descs)
+                leak = _match_share(rx, rest_for_scope)
+                if recall < 0.9 or leak > 0.2:
+                    scope_warnings.append(
+                        f"include охоплює {recall:.0%} розмічених і {leak:.0%} нецільових рядків у межах кодів — "
+                        "перевірте або звузьте через --prompt"
+                    )
+            except re.error:
+                scope_warnings.append("include не компілюється — виправте вручну")
+
     return MarketBootstrapData(
         proposal=proposal,
         hs_codes=selected_hs,
@@ -1825,9 +2170,11 @@ def scan_gold_dataset(
         rows_scanned=rows_scanned,
         positive_rows=positives,
         split=is_customs,
-        include="",
+        include=include_hint,
+        exclude=exclude_hint,
+        include_note=include_note,
         mode="gold",
-        warnings=keyword_warnings,
+        warnings=[*scope_warnings, *keyword_warnings],
     )
 
 
@@ -1873,7 +2220,8 @@ def dump_market_yaml(data: MarketBootstrapData) -> str:
     elif data.mode == "raw":
         comment = "  # чернетка з описів — перевірте перед parse"
     else:
-        comment = "  # ключові слова ринку"
+        note = data.include_note or "виведено з розмічених рядків еталону"
+        comment = f"  # {note} — перевірте перед parse"
     lines.append(f"  include: {inc_val}{comment}")
     exc_val = json.dumps(data.exclude, ensure_ascii=False) if getattr(data, "exclude", None) else '""'
     lines.append(f"  exclude: {exc_val}")

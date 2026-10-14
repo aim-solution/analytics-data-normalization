@@ -118,6 +118,13 @@ def _resolve_market(raw: Path) -> Path:
     return extra or raw
 
 
+def _is_interactive() -> bool:
+    """Чи можна ставити користувачу запитання в терміналі."""
+    import sys
+
+    return bool(sys.stdin and sys.stdin.isatty())
+
+
 def _resolve_init_output(raw: Path) -> Path:
     """-o my-market пише markets/my-market.yaml. Шлях із папкою не чіпаємо."""
     raw = Path(raw)
@@ -401,7 +408,7 @@ def init_cmd(
     raw: bool = typer.Option(False, "--raw", help="примусово режим сирого файлу (без розмітки аналітика)"),
     gold: bool = typer.Option(False, "--gold", help="примусово режим еталону (з розміткою аналітика)"),
     use_llm: bool = typer.Option(False, "--llm", help="запропонувати схему через LLM; без прапорця — евристика"),
-    fields: str | None = typer.Option(None, "--fields", help="підказка для категоріальних полів через кому, наприклад: Type, Appointment"),
+    fields: str | None = typer.Option(None, "--fields", help="підказка для категоріальних полів через кому, наприклад: Category, Kind"),
     prompt: str | None = typer.Option(
         None, "--prompt", "-p", help="фокус/промпт для звуження межі ринку (ключове слово цільового товару з опису)"
     ),
@@ -522,9 +529,9 @@ def init_cmd(
 
     if llm and getattr(llm, "name", "none") != "none":
         from adn.llm import estimate_cost
-        est_p = 2500 if mode == "gold" else 3000
-        est_c = 600 if mode == "gold" else 800
-        est_calls = 2 if mode == "gold" else 2
+        est_p = 3800 if mode == "gold" else 3000
+        est_c = 700 if mode == "gold" else 800
+        est_calls = 3 if mode == "gold" else 2
         cost = estimate_cost(est_p, est_c)
         cost_str = f" (~${cost:.4f})" if cost > 0 else ""
         model_name = getattr(llm, "model", getattr(llm, "name", "vertex"))
@@ -532,6 +539,20 @@ def init_cmd(
             f"  [cyan]Оцінка LLM ({model_name}):[/cyan] ~{est_p:,} prompt + ~{est_c:,} output токенів "
             f"({est_calls} виклики){cost_str}"
         )
+
+    if not prompt and include is None:
+        if _is_interactive():
+            console.print("\n[bold cyan]Межа ринку (scope):[/bold cyan]")
+            console.print(
+                "[dim]Введіть одне-два ключові слова цільового товару з опису "
+                "(через пробіл) або Enter, щоб ADN визначив межу сам:[/dim]"
+            )
+            prompt = typer.prompt("Фокус ринку", default="", show_default=False).strip() or None
+        else:
+            console.print(
+                "[dim]Фокус ринку не задано й діалог недоступний (не інтерактивний термінал). "
+                "Передайте --prompt \"слово\" або --include \"regex\", щоб звузити межу.[/dim]"
+            )
 
     if mode == "gold":
         proposal = propose_schema_with_llm(headers, sample, sheet_name, llm=llm)
@@ -548,9 +569,16 @@ def init_cmd(
         for f in proposal.fields:
             console.print(f"    • {f.name} → [bold green]{f.kind}[/bold green]")
 
-        console.print("  [dim]Сканування всього датасету для витягу брендів та кодів...[/dim]")
+        console.print("  [dim]Сканування всього датасету для витягу брендів, кодів і межі ринку...[/dim]")
         try:
-            bootstrap_data = scan_gold_dataset(input, proposal, llm=llm)
+            bootstrap_data = scan_gold_dataset(
+                input,
+                proposal,
+                llm=llm,
+                scope_prompt=prompt,
+                include_override=include,
+                exclude_override=exclude,
+            )
         except Exception as e:  # noqa: BLE001
             _fail(f"помилка сканування датасету: {e}")
         bootstrap_data.keep_omitted = omitted_keep
@@ -571,15 +599,6 @@ def init_cmd(
         console.print(f"  Опис товару : [cyan]{desc_guess}[/cyan]")
         console.print(f"  Код УКТЗЕД  : [cyan]{hs_guess or 'не знайдено'}[/cyan]")
         console.print("  [dim]Формування рекомендованих полів для нормалізації...[/dim]")
-
-        if not prompt and not include:
-            import sys
-            if sys.stdin.isatty():
-                console.print("\n[bold cyan]Визначення межі ринку (scope):[/bold cyan]")
-                console.print("[dim]Введіть фокус цільового товару (ключове слово з опису) або натисніть Enter для авто-визначення:[/dim]")
-                user_input = typer.prompt("Фокус ринку", default="").strip()
-                if user_input:
-                    prompt = user_input
 
         try:
             bootstrap_data = bootstrap_raw_dataset(
@@ -624,6 +643,10 @@ def init_cmd(
         )
         if bootstrap_data.hs_codes:
             console.print(f"  Коди УКТЗЕД: {', '.join(bootstrap_data.hs_codes)}")
+        if bootstrap_data.include:
+            console.print(f"  Рекомендований include: [cyan]{bootstrap_data.include}[/cyan]", soft_wrap=True)
+        if bootstrap_data.exclude:
+            console.print(f"  Рекомендований exclude: [cyan]{bootstrap_data.exclude}[/cyan]", soft_wrap=True)
         for f in bootstrap_data.fields:
             if f.kind == "brand":
                 console.print(f"  Брендів у '{f.name}': {len(f.known)} торгових марок з аліасами")
@@ -658,6 +681,12 @@ def init_cmd(
         console.print("[yellow]  include порожній: parse не відсіє рядки за словами опису.[/yellow]")
     for warn in bootstrap_data.warnings:
         console.print(f"[yellow]  {warn}[/yellow]")
+    llm_error = getattr(llm, "last_error", None)
+    if llm_error:
+        console.print(
+            f"[red]  LLM не відповів ({llm_error}). Результат отримано без моделі: "
+            "перевірте доступ і повторіть з --llm.[/red]"
+        )
     if llm and hasattr(llm, "tracker") and llm.tracker.requests > 0:
         console.print(f"  [dim]LLM витрати: {llm.tracker.summary()}[/dim]")
 

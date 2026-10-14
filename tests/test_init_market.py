@@ -864,3 +864,280 @@ def test_dump_and_load_brand_stop_words(tmp_path):
 
 
 
+
+
+def test_learn_include_from_labels_prefers_discriminative_words():
+    from adn.init_market import learn_include_from_labels
+
+    labeled = Counter({
+        "zorvex alpha 10 kg": 40,
+        "zorvex beta 5 kg": 30,
+        "kelmar gamma 2 kg": 25,
+        "kelmar delta 1 kg": 5,
+    })
+    unlabeled = Counter({
+        "common service fee": 50,
+        "common packaging box": 60,
+        "zorvex alpha 10 kg": 1,
+    })
+    include, warning = learn_include_from_labels(labeled, unlabeled)
+    rx = re.compile(include, re.I)
+    assert "zorvex" in include and "kelmar" in include
+    assert "common" not in include
+    assert rx.search("zorvex beta 5 kg") and rx.search("kelmar delta 1 kg")
+    assert not rx.search("common service fee")
+    assert warning is None
+
+
+def test_learn_include_from_labels_without_discriminative_words():
+    from adn.init_market import learn_include_from_labels
+
+    both = Counter({"shared token alpha": 10, "shared token beta": 10})
+    include, warning = learn_include_from_labels(both, both)
+    assert include == ""
+    assert warning and "--prompt" in warning
+
+
+def test_scan_gold_dataset_learns_include_from_labeled_rows(tmp_path):
+    gold_path = _make_gold_xlsx(tmp_path / "gold.xlsx")
+    proposal = MarketSchemaProposal(
+        title="Ринок",
+        sheet="2024_ПЗ_1",
+        description="Номенклатура товарів/послуг",
+        hs_code="Код УКТЗЕД",
+        keep=["Дата виписки"],
+        fields=[
+            ColumnSpec(name="ТМ", kind="brand"),
+            ColumnSpec(name="Appointment", kind="values"),
+        ],
+    )
+    data = scan_gold_dataset(gold_path, proposal, min_brand_count=1)
+    assert data.include
+    rx = re.compile(data.include, re.I)
+    assert rx.search("Корм для собак Farmina 10 кг")
+    assert not rx.search("Борошно пшеничне")
+
+    out = tmp_path / "market.yaml"
+    out.write_text(dump_market_yaml(data), encoding="utf-8")
+    market = load_market(out)
+    assert market.include == data.include
+
+
+def test_scan_gold_dataset_scope_overrides(tmp_path):
+    gold_path = _make_gold_xlsx(tmp_path / "gold.xlsx")
+    proposal = MarketSchemaProposal(
+        title="Ринок",
+        sheet="2024_ПЗ_1",
+        description="Номенклатура товарів/послуг",
+        hs_code="Код УКТЗЕД",
+        keep=[],
+        fields=[ColumnSpec(name="ТМ", kind="brand")],
+    )
+    forced = scan_gold_dataset(
+        gold_path, proposal, min_brand_count=1,
+        include_override="animall|анималл", exclude_override="ласощ",
+    )
+    assert forced.include == "animall|анималл"
+    assert forced.exclude == "ласощ"
+
+    focused = scan_gold_dataset(gold_path, proposal, min_brand_count=1, scope_prompt="farmina")
+    assert re.compile(focused.include, re.I).search("Корм для собак Farmina 10 кг")
+    assert not re.compile(focused.include, re.I).search("AnimAll консерви")
+
+    only_exclude = scan_gold_dataset(
+        gold_path, proposal, min_brand_count=1, exclude_override="ласощ"
+    )
+    assert only_exclude.exclude == "ласощ"
+    assert only_exclude.include
+
+
+def test_cli_init_gold_prints_include_and_scope_hint(tmp_path):
+    gold_path = _make_gold_xlsx(tmp_path / "gold.xlsx")
+    out_yaml = tmp_path / "markets" / "learned.yaml"
+    res = runner.invoke(app, ["init", str(gold_path), "-o", str(out_yaml)])
+    assert res.exit_code == 0, res.stdout
+    assert "Рекомендований include" in res.stdout
+    assert "--prompt" in res.stdout  # підказка, коли діалог недоступний
+    assert load_market(out_yaml).include
+
+    forced_yaml = tmp_path / "markets" / "forced.yaml"
+    res = runner.invoke(app, [
+        "init", str(gold_path), "-o", str(forced_yaml), "--include", "farmina", "--exclude", "ласощ",
+    ])
+    assert res.exit_code == 0, res.stdout
+    market = load_market(forced_yaml)
+    assert market.include == "farmina"
+    assert market.exclude == "ласощ"
+
+
+def test_cli_init_asks_scope_focus_in_gold_and_raw(tmp_path, monkeypatch):
+    import adn.cli as cli_mod
+
+    monkeypatch.setattr(cli_mod, "_is_interactive", lambda: True)
+
+    gold_path = _make_gold_xlsx(tmp_path / "gold.xlsx")
+    gold_yaml = tmp_path / "markets" / "gold_focus.yaml"
+    res = runner.invoke(app, ["init", str(gold_path), "-o", str(gold_yaml)], input="farmina\n")
+    assert res.exit_code == 0, res.stdout
+    assert "Фокус ринку" in res.stdout
+    inc = load_market(gold_yaml).include
+    assert re.compile(inc, re.I).search("Корм для собак Farmina 10 кг")
+    assert not re.compile(inc, re.I).search("AnimAll консерви")
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "data"
+    ws.append(["Номенклатура товарів/послуг", "Код УКТЗЕД"])
+    for _ in range(6):
+        ws.append(["Z-профіль 32х100х32 1.5мм L=3.000м", "7216910000"])
+    for _ in range(6):
+        ws.append(["Сендвіч-панель стінова 100мм", "7308900000"])
+    raw_path = tmp_path / "raw.xlsx"
+    wb.save(raw_path)
+    raw_yaml = tmp_path / "markets" / "raw_focus.yaml"
+    res = runner.invoke(app, ["init", str(raw_path), "-o", str(raw_yaml), "--raw"], input="профіль\n")
+    assert res.exit_code == 0, res.stdout
+    assert "Фокус ринку" in res.stdout
+    market = load_market(raw_yaml)
+    assert re.compile(market.include, re.I).search("Z-профіль 32х100х32 1.5мм L=3.000м")
+    assert not re.compile(market.include, re.I).search("Сендвіч-панель стінова 100мм")
+    assert market.hs_codes == ["721691"]
+
+    # Enter без тексту — діалог не блокує, межа визначається автоматично
+    skip_yaml = tmp_path / "markets" / "skip.yaml"
+    res = runner.invoke(app, ["init", str(gold_path), "-o", str(skip_yaml)], input="\n")
+    assert res.exit_code == 0, res.stdout
+    assert load_market(skip_yaml).include
+
+
+def _make_scope_xlsx(path: Path) -> Path:
+    """Цільові рядки розмічені повністю, «решта» — лише бренд. Слова вигадані."""
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "data"
+    ws.append(["Номенклатура", "Код УКТЗЕД", "ТМ", "Тип", "Призначення"])
+    kinds = {"Рекс": "rexor", "Мяу": "mewtra", "Птах": "birdix"}
+    for label, word in kinds.items():
+        for i in range(60):
+            ws.append([f"Продукт {word} Nova{i % 5} {100 + i} г", "230910", "Нова", "Основний", label])
+    for i in range(40):
+        ws.append([f"Супутній zorplex сервіс {i}", "230910", "Нова", None, None])
+    wb.save(path)
+    return path
+
+
+def _scope_proposal() -> MarketSchemaProposal:
+    return MarketSchemaProposal(
+        title="Ринок",
+        sheet="data",
+        description="Номенклатура",
+        hs_code="Код УКТЗЕД",
+        keep=[],
+        fields=[
+            ColumnSpec(name="ТМ", kind="brand"),
+            ColumnSpec(name="Тип", kind="values"),
+            ColumnSpec(name="Призначення", kind="values"),
+        ],
+    )
+
+
+def test_gold_include_uses_fully_labeled_rows_and_value_words(tmp_path):
+    path = _make_scope_xlsx(tmp_path / "scope.xlsx")
+    data = scan_gold_dataset(path, _scope_proposal(), min_brand_count=1)
+    rx = re.compile(data.include, re.I)
+    assert rx.search("Продукт rexor Nova1 100 г")
+    assert rx.search("Продукт mewtra Nova2 120 г")
+    assert not rx.search("Супутній zorplex сервіс 3")
+    assert "Призначення" in data.include_note
+    assert "нова" not in data.include.lower()  # бренд не потрапляє в межу
+
+
+def test_include_from_value_keywords_prefers_field_with_best_recall():
+    from adn.init_market import InitializedField, include_from_value_keywords
+
+    labeled = Counter({"alpha one": 10, "beta two": 10, "gamma three": 10})
+    rest = Counter({"other thing": 10})
+    broad = InitializedField(name="Audience", kind="values", keywords={"a": "alpha", "b": "beta|gamma"})
+    narrow = InitializedField(name="Form", kind="values", keywords={"x": "one"})
+    res = include_from_value_keywords([narrow, broad], labeled, rest)
+    assert res == ("alpha|beta|gamma", "Audience")
+    assert include_from_value_keywords([narrow], labeled, rest) is None  # recall 33% < 90%
+
+
+class _StemLLM:
+    name = "stub"
+
+    def __init__(self, stems):
+        self.stems = stems
+        self.prompts: list[str] = []
+
+    def generate_json(self, prompt):
+        self.prompts.append(prompt)
+        return {"stems": self.stems}
+
+
+def test_refine_include_with_llm_keeps_only_data_verified_stems():
+    from adn.init_market import InitializedField, refine_include_with_llm
+
+    labeled = Counter({
+        "rexor food 1 kg": 50,
+        "rexorik snack": 30,
+        "mewtra food 2 kg": 40,
+        "mewtrix snack": 30,
+    })
+    rest = Counter({"service fee": 10})
+    field = InitializedField(name="Audience", kind="values", values=["Рекс", "Мяу"])
+    llm = _StemLLM(["rexor", "mewtr", "invented", "(broken", "a|b", "service"])
+    inc, warn = refine_include_with_llm(llm, field, r"\brexor|\bmewtra", labeled, rest)
+    assert inc == "rexor|mewtr"  # вигадане, зламане, складене й нецільове відкинуто
+    assert warn is None
+    missed_block = llm.prompts[0].split("Приклади цільових описів")[0]
+    assert "mewtrix snack" in missed_block  # непокритий поточною межею опис показано моделі
+    assert "rexor food" not in missed_block
+
+
+def test_refine_include_with_llm_falls_back_when_nothing_verified():
+    from adn.init_market import InitializedField, refine_include_with_llm
+
+    labeled = Counter({"rexor food": 10})
+    field = InitializedField(name="Audience", kind="values", values=["Рекс"])
+    inc, warn = refine_include_with_llm(_StemLLM(["nothing"]), field, "rexor", labeled, Counter())
+    assert inc == "rexor"
+    assert warn and "лишено" in warn
+
+
+def test_scan_gold_dataset_with_llm_extends_include(tmp_path):
+    path = _make_scope_xlsx(tmp_path / "scope.xlsx")
+    llm = _StemLLM(["rexo", "mewtr", "birdi", "ghost"])
+    data = scan_gold_dataset(path, _scope_proposal(), min_brand_count=1, llm=llm)
+    assert "ghost" not in data.include
+    assert "розширені LLM" in data.include_note
+    assert re.compile(data.include, re.I).search("Продукт birdix Nova1 100 г")
+
+
+def test_vertex_json_records_last_error(monkeypatch):
+    import requests
+
+    from adn.init_market import _vertex_json
+
+    class _Resp:
+        status_code = 403
+        text = "denied"
+
+        def json(self):
+            return {"error": {"message": "Permission denied\nsecond line"}}
+
+    class _Llm:
+        endpoint = "https://x"
+        project = "p"
+        location = "l"
+        model = "m"
+        timeout = 1
+
+        def _token(self):
+            return "t"
+
+    monkeypatch.setattr(requests, "post", lambda *a, **k: _Resp())
+    llm = _Llm()
+    assert _vertex_json(llm, "q") is None
+    assert llm.last_error == "HTTP 403: Permission denied"
