@@ -170,7 +170,13 @@ def _display_path(path: Path) -> str:
         shown = resolved.relative_to(Path.cwd().resolve()).as_posix()
     except ValueError:
         shown = path.as_posix()
-    return f'[link={resolved.as_uri()}]"{escape(shown)}"[/link]'
+    escaped_shown = escape(shown)
+    # На Windows термінали (Windows Terminal / PowerShell / cmd) при відкритті OSC 8 посилання,
+    # якщо подвійні лапки знаходяться всередині тегу [link], намагаються запустити або відкрити
+    # файл включно із символами лапок у назві шляху ("file.xlsx"), що викликає системну
+    # помилку Windows: "The system cannot find the file specified".
+    # Тому лапки виносяться за межі тегу лінка: "[link=file://...]шлях[/link]".
+    return f'"[link={resolved.as_uri()}]{escaped_shown}[/link]"'
 
 
 def _market_arg(path: Path) -> str:

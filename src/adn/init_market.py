@@ -748,8 +748,11 @@ _SCOPE_SHAPE_DASH = re.compile(
 
 
 def _scope_prompt_words(prompt: str) -> list[str]:
-    """Слова фокусу довжиною від 3 символів, у порядку введення."""
-    return [w for w in _SCOPE_WORD.findall(prompt) if len(w) >= 3]
+    """Слова фокусу довжиною від 3 символів, у порядку введення (без стоп-слів)."""
+    return [
+        w for w in _SCOPE_WORD.findall(prompt)
+        if len(w) >= 3 and w.lower() not in _INCLUDE_STOP
+    ]
 
 
 def _pattern_match_count(pattern: str, descriptions: list[str]) -> int:
@@ -760,12 +763,19 @@ def _pattern_match_count(pattern: str, descriptions: list[str]) -> int:
     return sum(1 for desc in descriptions if rx.search(desc))
 
 
-def _include_from_scope_prompt(descriptions: list[str], words: list[str]) -> str:
+def _include_from_scope_prompt(
+    descriptions: list[str],
+    words: list[str],
+    scope_prompt: str = "",
+) -> str:
     """Чернетка include з токенів фокусу і синтаксису вибірки.
 
     Слово після дефісу форми береться з рядків, де воно збігається з токеном фокусу.
     Перший токен промпта не підставляється на це місце, якщо в даних там інше слово.
     Токен, якого немає у вибірці, у шаблон не потрапляє.
+    Для структурних товарів (форма + дефіс + суфікс) генерується точний синтаксичний
+    шаблон без широких одиночних слів, щоб уникнути вибірки сторонніх товарів
+    з порожніми полями розмітки перерізу.
     """
     if not words:
         return ""
@@ -791,14 +801,31 @@ def _include_from_scope_prompt(descriptions: list[str], words: list[str]) -> str
     if shapes and suffix_hits:
         order = {w: i for i, w in enumerate(words)}
         suffixes = sorted(suffix_hits, key=lambda w: (-suffix_hits[w], order.get(w, 0)))
-        shape_pat = "|".join(re.escape(s) for s in sorted(shapes))
+
+        all_shapes = set(shapes)
+        for s in list(all_shapes):
+            if len(s) == 1 and s.lower() in ("c", "с"):
+                all_shapes.add("C")
+                all_shapes.add("С")
+
+        prompt_tokens = _SCOPE_WORD.findall(scope_prompt or "")
+        prompt_shapes = {
+            s for s in all_shapes
+            if any(p.lower() == s.lower() for p in prompt_tokens)
+        }
+        active_shapes = prompt_shapes if prompt_shapes else all_shapes
+
+        shape_pat = (
+            re.escape(next(iter(active_shapes)))
+            if len(active_shapes) == 1
+            else "(?:" + "|".join(re.escape(s) for s in sorted(active_shapes)) + ")"
+        )
         suffix_pat = (
             re.escape(suffixes[0])
             if len(suffixes) == 1
             else "(?:" + "|".join(re.escape(w) for w in suffixes) + ")"
         )
-        bare_pat = "|".join(re.escape(w) for w in (present or suffixes))
-        return f"(?:{shape_pat})\\s*-\\s*{suffix_pat}|{bare_pat}"
+        return f"{shape_pat}\\s*[-–—]\\s*{suffix_pat}"
     return "|".join(re.escape(w) for w in (present or words))
 
 
@@ -817,7 +844,11 @@ def resolve_raw_market_scope(
     if scope_prompt and str(scope_prompt).strip():
         sp = str(scope_prompt).strip()
         words = _scope_prompt_words(sp)
-        offline_inc = _include_from_scope_prompt(descriptions, words) if words else sp
+        offline_inc = (
+            _include_from_scope_prompt(descriptions, words, scope_prompt=sp)
+            if words
+            else sp
+        )
         if llm and getattr(llm, "name", None) not in {"none", "noop", None}:
             prompt_text = RAW_SCOPE_PROMPT.format(
                 prompt=sp,

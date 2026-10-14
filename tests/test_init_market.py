@@ -585,7 +585,7 @@ def test_heuristic_raw_fields_detects_section(tmp_path):
         "С-профіль 1,5 мм(32х150х32 3,000м.)",
         "Омега-профіль 1,00 мм т(20х20х40х20х20 3,000м.)",
     ]
-    title, include, fields = _heuristic_raw_fields(descs)
+    _title, _include, fields = _heuristic_raw_fields(descs)
     kinds = [f.kind for f in fields]
     assert "section" in kinds
     sec_field = next(f for f in fields if f.kind == "section")
@@ -689,18 +689,21 @@ def test_scope_prompt_uses_observed_word_after_shape():
     assert re.compile(inc_rev, re.I).search(descs[0])
     assert not re.search(r"-\\s\*гнутий", inc_rev)
 
-    with_extra = descs + ["гнутий елемент без форми 3м"]
+    with_extra = descs + ["гнутий елемент без форми 3м", "Металопрофіль ТП 20 СО"]
     _title, inc_or, _exc = resolve_raw_market_scope(with_extra, scope_prompt="гнутий профіль")
     rx_or = re.compile(inc_or, re.I)
     assert rx_or.search(descs[0])
-    assert rx_or.search("гнутий елемент без форми 3м")
+    # Структурний шаблон форми не повинен матчити безформні елементи чи профнастил,
+    # щоб у результатах нормалізації не виникало рядків із порожніми section-полями
+    assert not rx_or.search("гнутий елемент без форми 3м")
+    assert not rx_or.search("Металопрофіль ТП 20 СО")
     assert not rx_or.search(descs[-1])
     assert not re.search(r"-\\s\*гнутий", inc_or)
 
 
 def test_scope_llm_include_falls_back_when_it_matches_nothing():
-    from adn.llm import MockLLM
     from adn.init_market import resolve_raw_market_scope
+    from adn.llm import MockLLM
 
     descs = [
         "U-профіль 1,5 мм т(32х200х32 3,000м.)",
@@ -777,6 +780,56 @@ def test_bootstrap_raw_dataset_with_scope_prompt(tmp_path):
     # Section field must be detected
     kinds = [f.kind for f in b_data.fields]
     assert "section" in kinds
+
+
+def test_bootstrap_raw_dataset_scope_excludes_sheet_profiles_and_prevents_empty_sections(tmp_path):
+    from adn.init_market import bootstrap_raw_dataset
+    from adn.measures import section_fields
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "data"
+    ws.append(["Номенклатура", "УКТЗЕД", "Сума"])
+
+    # Real profiles with geometry (U, Z, C, Омега)
+    for shape in ["U", "Z", "С", "Омега"]:
+        ws.append([f"{shape}-профіль 1,5 мм т(32х200х32 3,000м.)", "7216910000", 300])
+
+    # Sheet profiles (metal sheeting) under same HS code but without section shapes
+    for i in range(10):
+        ws.append([f"Металопрофіль ТП {i} СО поліестер 0,7 мм(5,250м.)", "7216910000", 200])
+
+    # Other non-target items
+    ws.append(["Сендвіч-панель стінова 100мм", "7308900000", 500])
+
+    fpath = tmp_path / "mixed_raw.xlsx"
+    wb.save(fpath)
+
+    b_data = bootstrap_raw_dataset(
+        path=fpath,
+        sheet="data",
+        description="Номенклатура",
+        hs_code="УКТЗЕД",
+        keep=["Сума"],
+        sample_descriptions=[],
+        scope_prompt="гнутий сталевий профіль",
+    )
+
+    # Include pattern must only match structural profiles, not sheeting
+    rx = re.compile(b_data.include, re.I)
+    assert rx.search("U-профіль 1,5 мм т(32х200х32 3,000м.)")
+    assert rx.search("Z-профіль 2,0 мм т(35х76х35 2,000м.)")
+    assert rx.search("С-профіль 1,5 мм(32х150х32 3,000м.)")
+    assert not rx.search("Металопрофіль ТП 20 СО поліестер 0,7 мм")
+    assert not rx.search("Сендвіч-панель стінова 100мм")
+
+    # Every item matching include must parse section fields successfully without being empty
+    sec_field = next(f for f in b_data.fields if f.kind == "section")
+    for shape in ["U", "Z", "С", "Омега"]:
+        res = section_fields(f"{shape}-профіль 1,5 мм т(32х200х32 3,000м.)", sec_field.extra)
+        assert res.get("Shape")
+        assert res.get("Thickness, m") == 0.0015
+        assert res.get("Length, m") == 3.0
 
 
 def test_brand_stop_words_collection_is_market_agnostic():

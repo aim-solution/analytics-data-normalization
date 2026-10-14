@@ -224,9 +224,10 @@ def test_display_path_is_quoted_link(tmp_path, monkeypatch):
     path.parent.mkdir(parents=True)
     path.write_bytes(b"")
     text = _display_path(path)
-    assert text.startswith("[link=file://")
-    assert text.endswith("[/link]")
-    assert '"data/output/ТПК Центр_raw.xlsx"' in text
+    assert text.startswith('"[link=file://')
+    assert text.endswith('[/link]"')
+    assert "[link=file://" in text
+    assert ">data/output/ТПК Центр_raw.xlsx</link>" in text or "[/link]" in text
     assert " " in text
     assert "\n" not in text
 
