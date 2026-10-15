@@ -1,0 +1,48 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "adn"
+version = "0.4.0"
+description = "ADN: LLM-first нормалізація описів товарів за config.yaml ринку"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "AIM analytics" }]
+dependencies = [
+    "typer>=0.15",
+    "rich>=13.7",
+    "polars>=1.20",
+    "fastexcel>=0.12",
+    "openpyxl>=3.1",
+    "lxml>=5.0",
+    "pydantic>=2.7",
+    "pydantic-settings>=2.4",
+    "pyyaml>=6.0",
+    "google-genai>=1.20",
+    "rapidfuzz>=3.9",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.6",
+]
+
+[project.scripts]
+adn = "adn.cli:app"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/adn"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
+ignore = ["B008", "RUF001", "RUF002", "RUF003"]

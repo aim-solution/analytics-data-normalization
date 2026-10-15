@@ -1,0 +1,72 @@
+from __future__ import annotations
+
+import json
+from collections.abc import Callable
+from typing import Any
+
+import polars as pl
+import pytest
+
+from adn.config import MarketConfig
+from adn.llm import Usage
+
+Responder = Callable[[str, str], dict[str, Any] | str]
+
+
+def row_of(prompt: str) -> str:
+    """Рядок ROW із промпту, який бачить модель."""
+    return prompt.split("ROW:\n", 1)[1].split("\n\n", 1)[0]
+
+
+class FakeLLM:
+    """Скриптована «модель»: responder(row, prompt) → dict (JSON) або сирий текст."""
+
+    model = "fake"
+
+    def __init__(self, responder: Responder) -> None:
+        self.responder = responder
+        self.usage = Usage()
+        self.prompts: list[str] = []
+
+    def generate(self, *, system: str, prompt: str, schema: type) -> str:
+        self.prompts.append(prompt)
+        self.usage.add(input_tokens=len(system + prompt) // 3, output_tokens=20)
+        reply = self.responder(row_of(prompt), prompt)
+        return reply if isinstance(reply, str) else json.dumps(reply, ensure_ascii=False)
+
+    def cost(self) -> float:
+        return self.usage.cost(0.30, 2.50)
+
+
+@pytest.fixture
+def config() -> MarketConfig:
+    return MarketConfig.model_validate(
+        {
+            "name": "Тестовий ринок",
+            "description": "Тестовий опис ринку.",
+            "fields": {
+                "бренд": "торгова марка",
+                "вага": "вага товару",
+                "тип": ["вологий", "сухий"],
+            },
+        }
+    )
+
+
+@pytest.fixture
+def frame() -> pl.DataFrame:
+    return pl.DataFrame(
+        {
+            "id": [1, 2, 3, 4, 5, 6, 7, 8],
+            "Номенклатура": [
+                "Корм сухий Alpha для собак 400 г",
+                "Корм сухий Alpha для собак 1,5 кг",
+                "Корм вологий Beta для котів 85 г",
+                "Корм  вологий  Beta для котів 85 г",  # дубль після нормалізації
+                "Послуги доставки",
+                "Доставка вантажу",
+                "",
+                None,
+            ],
+        }
+    )
