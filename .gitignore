@@ -3,17 +3,26 @@
 *.json.key
 service-account*.json
 
-# Результати прогонів і кеш
-projects/*/cache/
+# Результати прогонів і кеш розбору
+markets/*.cache.jsonl
+/var/
 
 # Робочі файли
 __pycache__/
 *.pyc
+*.egg-info/
+.venv/
+uv.lock
+.pytest_cache/
+.ruff_cache/
 .DS_Store
 .idea/
 ~$*.xlsx
 
-./data/input/*
-./data/output/*
+data/input/*
+data/output/*
+
+# Локальна симуляція (скрипт нарізки, чернетки ринків, прогони). Не частина продукту.
+temp/
 
 AIM_Data_TIM_2024_01-12.xlsx

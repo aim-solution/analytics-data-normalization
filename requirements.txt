@@ -1,6 +1,0 @@
-openpyxl>=3.1
-PyYAML>=6.0
-
-# Тільки для треку Б (LLM_PROVIDER=vertex):
-requests>=2.31
-google-auth>=2.30      # ADC; без нього токен береться через gcloud
