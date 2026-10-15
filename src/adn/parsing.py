@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
 import polars as pl
@@ -25,6 +26,7 @@ from adn.rules import (
     ValuePatterns,
     check_pattern,
     clean_pattern,
+    full_pattern,
     has_digits,
     literal_pattern,
     match_mask,
@@ -50,13 +52,51 @@ class ParseResult:
     stats: list[FieldStats]
 
 
+_TOKEN = re.compile(r"[\w/]+", re.UNICODE)
+
+_NULL_RECHECK = (
+    "value null: перевір опис ринку ще раз. Якщо в самому рядку є ознака, яку цей опис "
+    "відносить до дозволеного значення, — поверни його. Не вгадуй. Якщо ознаки немає — знову поверни null."
+)
+_UNKNOWN_EVIDENCE = (
+    "pattern збігається з фрагментом, якого немає серед ознак в описі ринку "
+    "(слова опису і дозволені значення). Узагальнюй лише таку ознаку. "
+    "Якщо в рядку немає ознаки — поверни null."
+)
+
+
+def _evidence_tokens(config: MarketConfig, spec: FieldSpec) -> set[str]:
+    """Слова, якими опис ринку й перелік значень називають ознаку. Без ринкових винятків."""
+    raw = " ".join((config.description, spec.hint, *spec.values)).casefold()
+    return {token for token in _TOKEN.findall(raw) if len(token) >= 2}
+
+
+def _evidence_supported(match: str, tokens: set[str]) -> bool:
+    folded = match.casefold().strip()
+    if not folded:
+        return False
+    if folded in tokens:
+        return True
+    parts = [part for part in _TOKEN.findall(folded) if len(part) >= 3 and not part.isdigit()]
+    if not parts:
+        return False
+    long = [token for token in tokens if len(token) >= 3]
+    return any(part == token or token.startswith(part) for part in parts for token in long)
+
+
+def _matched_text(text: str, pattern: str) -> str:
+    extracted = pl.Series([text]).str.extract(full_pattern(pattern), 0)
+    return str(extracted[0] or "")
+
+
 def replay(catalog: Catalog, rules: list[tuple[str, str]]) -> Ledger:
     """Значення — чиста функція від patterns.yml, порядок патернів нічого не вирішує.
 
     Рядок отримує конкретне значення лише коли збігається рівно одне. Немає збігу або
     кілька різних значень — рядок лишається невирішеним, його знову питають у LLM.
-    Точний патерн повного рядка сильніший за загальний. Порожнє значення закриває лише
-    рядки, де не збіглось жодне конкретне.
+    Точний патерн повного рядка сильніший за загальний. Точне «значення немає» для повного
+    рядка теж сильніше за загальний патерн: підтверджену відсутність ознаки нічим не перекрити.
+    Порожнє значення без точного рядка закриває лише рядки, де не збіглось жодне конкретне.
     """
     ledger = Ledger(catalog)
     n = len(ledger.texts)
@@ -80,12 +120,17 @@ def replay(catalog: Catalog, rules: list[tuple[str, str]]) -> Ledger:
 
     exact_count, exact_value = _unique_choice(exact_masks, n)
     general_count, general_value = _unique_choice(general_masks, n)
+    exact_empty = pl.Series("exact_empty", [False] * n, dtype=pl.Boolean)
+    for pattern in empty:
+        hit = match_mask(ledger.texts, pattern)
+        exact_empty = exact_empty | (hit & (literals == pattern))
     choice = pl.DataFrame(
         {
             "exact_count": exact_count,
             "exact_value": exact_value,
             "general_count": general_count,
             "general_value": general_value,
+            "exact_empty": exact_empty,
         }
     )
     chosen = choice.select(
@@ -93,6 +138,8 @@ def replay(catalog: Catalog, rules: list[tuple[str, str]]) -> Ledger:
         .then(pl.col("exact_value"))
         .when(pl.col("exact_count") > 1)
         .then(pl.lit(None, dtype=pl.String))
+        .when(pl.col("exact_empty"))
+        .then(pl.lit(EMPTY_VALUE))
         .when(pl.col("general_count") == 1)
         .then(pl.col("general_value"))
         .otherwise(pl.lit(None, dtype=pl.String))
@@ -221,19 +268,24 @@ def _run_field(
         known = (
             [v for v in patterns.data.get(spec.name, {}) if v != EMPTY_VALUE] if not spec.is_closed else []
         )
+        null_gate = [False]
+        evidence = _evidence_tokens(config, spec)
         asked: Asked[tuple[str, str]] = ask(
             llm,
             system=system,
             text=text,
             similar=ledger.similar(idx, options.examples),
             schema=ExtractAnswer,
-            validate=lambda a, t=text, s=spec, current=ledger: _validate(a, t, s, current),
+            validate=lambda a, t=text, s=spec, current=ledger, gate=null_gate, tokens=evidence: _validate(
+                a, t, s, current, gate, tokens
+            ),
             retries=options.retries,
             known_values=known,
         )
         rule, kind, note = asked.answer, "value", ""
         if rule is None:
-            rule = _fallback(asked.partial, text, spec)
+            # Значення без ознаки з опису ринку не зберігаємо: це здогад.
+            rule = None if _discard_guess(asked.error) else _fallback(asked.partial, text, spec)
             if rule:
                 kind, note = "fallback", f"патерн відхилено ({asked.error}); збережено точний збіг"
             else:
@@ -278,15 +330,19 @@ def _fresh(before: pl.Series, ledger: Ledger) -> tuple[int, int]:
     return int(fresh.sum()), int(ledger.counts.filter(fresh).sum() or 0)
 
 
-def _validate(answer: ExtractAnswer, text: str, spec: FieldSpec, ledger: Ledger) -> tuple[str, str]:
+def _validate(
+    answer: ExtractAnswer,
+    text: str,
+    spec: FieldSpec,
+    ledger: Ledger,
+    null_gate: list[bool],
+    evidence: set[str],
+) -> tuple[str, str]:
     value = normalize_value(answer.value, spec)
     if value == EMPTY_VALUE:
-        if spec.is_closed:
-            allowed = ", ".join(spec.values)
-            raise ResponseError(
-                "value null відхилено: для закритої характеристики обери значення зі списку "
-                f"({allowed}) за описом ринку. null лише якщо в рядку справді немає жодної ознаки."
-            )
+        if spec.is_closed and not null_gate[0]:
+            null_gate[0] = True
+            raise ResponseError(_NULL_RECHECK)
         # «Немає значення» не узагальнюється: лише ідентичний (повний) рядок, патерн моделі ігнорується.
         return literal_pattern(text), value
     pattern = clean_pattern(answer.pattern)
@@ -297,6 +353,10 @@ def _validate(answer: ExtractAnswer, text: str, spec: FieldSpec, ledger: Ledger)
     row = pl.Series([text])
     if not match_mask(row, pattern)[0]:
         raise ResponseError("pattern не збігається з наданим рядком (ROW)")
+    if spec.is_closed:
+        matched = _matched_text(text, pattern)
+        if matched and not _evidence_supported(matched, evidence):
+            raise ResponseError(_UNKNOWN_EVIDENCE)
     if not spec.is_closed and has_digits(value):
         mixed = mixed_numbers(ledger.texts, pattern)
         if mixed:
@@ -306,6 +366,10 @@ def _validate(answer: ExtractAnswer, text: str, spec: FieldSpec, ledger: Ledger)
                 f"значення {value!r} не підійде всім. Зафіксуй у pattern конкретне число для цього значення."
             )
     return pattern, value
+
+
+def _discard_guess(error: str | None) -> bool:
+    return bool(error) and error.startswith(_UNKNOWN_EVIDENCE)
 
 
 def _fallback(partial: object, text: str, spec: FieldSpec) -> tuple[str, str] | None:

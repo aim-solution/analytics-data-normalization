@@ -249,7 +249,7 @@ def test_include_scope_accepts_text_flags_and_rejects_empty_scope() -> None:
 def test_null_answer_is_stored_as_exact_row_not_as_model_pattern(tmp_path: Path) -> None:
     frame = pl.DataFrame({COLUMN: ["AnimAll Snack", "AnimAll Snack dog"]})
     spec = MarketConfig.model_validate(
-        {"name": "A", "description": "B", "fields": {"призначення": ["кіт", "собака"]}}
+        {"name": "A", "description": "dog — це собака", "fields": {"призначення": ["кіт", "собака"]}}
     )
 
     def respond(row: str, prompt: str) -> dict:
@@ -280,7 +280,7 @@ def test_empty_value_never_beats_concrete_value(tmp_path: Path) -> None:
 def test_concrete_pattern_found_later_overrides_weak_empty_rows(tmp_path: Path) -> None:
     frame = pl.DataFrame({COLUMN: ["Snack mix", "Snack dog"]})
     spec = MarketConfig.model_validate(
-        {"name": "A", "description": "B", "fields": {"призначення": ["кіт", "собака"]}}
+        {"name": "A", "description": "dog — це собака", "fields": {"призначення": ["кіт", "собака"]}}
     )
 
     def respond(row: str, prompt: str) -> dict:
@@ -387,7 +387,11 @@ def test_unique_assign_ignores_pattern_order_and_reasks_unmatched(tmp_path: Path
 def test_conflicting_patterns_are_reasked_instead_of_first_match(tmp_path: Path) -> None:
     frame = pl.DataFrame({COLUMN: ["печиво паштет", "печиво сухе"]})
     spec = MarketConfig.model_validate(
-        {"name": "A", "description": "B", "fields": {"тип": ["вологий", "сухий"]}}
+        {
+            "name": "A",
+            "description": "паштет це вологий, печиво це сухий",
+            "fields": {"тип": ["вологий", "сухий"]},
+        }
     )
     patterns = ValuePatterns(tmp_path / "patterns.yml")
     patterns.add("тип", "вологий", "паштет")
@@ -412,8 +416,8 @@ def test_closed_null_is_retried_then_stored_as_exact_empty(tmp_path: Path) -> No
     llm = FakeLLM(lambda row, prompt: {"pattern": "пакет", "value": None})
     patterns = ValuePatterns(tmp_path / "patterns.yml")
     result = parse_fields(frame, COLUMN, spec, llm, patterns, LoopOptions(retries=2))
-    assert llm.usage.calls == 3
-    assert "null відхилено" in llm.prompts[-1]
+    assert llm.usage.calls == 2
+    assert "знову поверни null" in llm.prompts[-1]
     assert result.frame["тип"].to_list() == [None]
     assert patterns.data["тип"][""] == ["^Пакет білий$"]
 
@@ -429,7 +433,10 @@ def test_closed_field_prompt_uses_market_description_as_classifier() -> None:
     system = extract_system(config, config.field_specs()[0])
     assert "печиво і snack — це сухий корм" in system
     assert "classifier" in system
-    assert "null is rejected" in system
+    assert "Do not guess" in system
+    assert "description itself names" in system
+    assert "dose" not in system
+    assert "logo" not in system
 
 
 def test_numeric_value_is_rejected_when_pattern_matches_different_numbers(config, tmp_path: Path) -> None:
@@ -512,3 +519,87 @@ def test_parse_passes_other_fields_and_existing_values_into_prompts(tmp_path: Pa
     # На другому кроці розбору TM модель бачить уже знайдене значення "Alpha"
     assert "EXISTING VALUES ALREADY EXTRACTED" in llm.prompts[1]
     assert '"Alpha"' in llm.prompts[1]
+
+
+def test_filter_prompt_follows_the_description_without_item_kinds() -> None:
+    from adn.prompts import filter_system
+
+    system = filter_system(MarketConfig.model_validate({"name": "A", "description": "не входить пакування"}))
+    assert "не входить пакування" in system
+    assert "out of scope" in system
+    assert "logo" not in system
+    assert "dose" not in system
+
+
+def test_brand_guess_is_not_stored_or_spread(tmp_path: Path) -> None:
+    frame = pl.DataFrame({COLUMN: ["Ловіт Блю С, 375г", "Ловіт Блю С великий"]})
+    spec = MarketConfig.model_validate(
+        {
+            "name": "Корми",
+            "description": "вологий: паштет. сухий: гранули. кіт: д/к. собака: д/с.",
+            "fields": {"тип": ["вологий", "сухий"]},
+        }
+    )
+
+    def respond(row: str, prompt: str) -> dict:
+        if "немає серед ознак" in prompt or "знову поверни null" in prompt:
+            return {"pattern": "x", "value": None}
+        return {"pattern": "ловіт", "value": "вологий"}
+
+    result = parse_fields(
+        frame, COLUMN, spec, FakeLLM(respond), ValuePatterns(tmp_path / "p.yml"), LoopOptions()
+    )
+    assert result.frame["тип"].to_list() == [None, None]
+    assert "вологий" not in result.frame["тип"].drop_nulls().to_list()
+
+
+def test_quotes_are_not_a_special_case_when_the_description_names_the_word(tmp_path: Path) -> None:
+    frame = pl.DataFrame({COLUMN: ["Паличка AnimAll Snack", 'Пакет білий з лого "AnimAll Snack"']})
+    spec = MarketConfig.model_validate(
+        {
+            "name": "Корми",
+            "description": "snack це сухий корм.",
+            "fields": {"тип": ["вологий", "сухий"]},
+        }
+    )
+    patterns = ValuePatterns(tmp_path / "p.yml")
+    patterns.add("тип", "сухий", "snack")
+    llm = FakeLLM(lambda row, prompt: (_ for _ in ()).throw(AssertionError("LLM не потрібна")))
+    result = parse_fields(frame, COLUMN, spec, llm, patterns, LoopOptions())
+    assert result.frame["тип"].to_list() == ["сухий", "сухий"]
+
+
+def test_lookalike_abbreviation_is_not_evidence(tmp_path: Path) -> None:
+    frame = pl.DataFrame({COLUMN: ["ВЕРОВЕД 10ds/дз", "Корм д/с 3 кг"]})
+    spec = MarketConfig.model_validate(
+        {
+            "name": "Корми",
+            "description": "собака: д/с, Dog. вологий: паштет.",
+            "fields": {"призначення": ["кіт", "собака"]},
+        }
+    )
+
+    def respond(row: str, prompt: str) -> dict:
+        if "д/с" in row:
+            return {"pattern": "д/с", "value": "собака"}
+        if "немає серед ознак" in prompt or "знову поверни null" in prompt:
+            return {"pattern": "x", "value": None}
+        return {"pattern": "дз", "value": "собака"}
+
+    result = parse_fields(
+        frame, COLUMN, spec, FakeLLM(respond), ValuePatterns(tmp_path / "p.yml"), LoopOptions()
+    )
+    assert result.frame["призначення"].to_list() == [None, "собака"]
+
+
+def test_exact_empty_beats_a_later_general_pattern(tmp_path: Path) -> None:
+    frame = pl.DataFrame({COLUMN: ["Паличка Snack", "Snack пакет"]})
+    spec = MarketConfig.model_validate(
+        {"name": "A", "description": "snack це сухий", "fields": {"тип": ["вологий", "сухий"]}}
+    )
+    patterns = ValuePatterns(tmp_path / "p.yml")
+    patterns.add("тип", "сухий", "snack")
+    patterns.add("тип", "", "^Snack пакет$")
+    llm = FakeLLM(lambda row, prompt: (_ for _ in ()).throw(AssertionError("LLM не потрібна")))
+    result = parse_fields(frame, COLUMN, spec, llm, patterns, LoopOptions())
+    assert result.frame["тип"].to_list() == ["сухий", None]

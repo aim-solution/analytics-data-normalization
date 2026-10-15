@@ -38,6 +38,8 @@ Answer with JSON {{"include_pattern": string|null, "exclude_pattern": string|nul
 - the row is NOT the object of study (other goods, services, accessories, packaging, \
 transport, …) -> exclude_pattern = regex, include_pattern = null
 - Exactly one of them is non-null. The pattern MUST match the given row.
+- Apply the description to the item the line sells. Exclude a row when the description puts that \
+kind of item out of scope, even if the row also contains a word that appears on in-scope items.
 - An include pattern must capture the distinctive evidence that a row IS the object of study \
 (do not match brand name or target user alone if that brand also sells non-target items).
 - An exclude pattern must capture the distinctive evidence that a row is NOT the object of study.
@@ -68,12 +70,13 @@ def extract_system(config: MarketConfig, spec: FieldSpec) -> str:
             'them, join them with "; " (e.g. "A; B").'
         )
         null_rule = (
-            "- The MARKET description above is the classifier. Map product form, synonyms and "
-            "related goods onto an allowed value whenever that description says so. Do not answer "
-            "null merely because the row does not contain the allowed word literally.\n"
-            "- `value` null is rejected: choose an allowed value. Use null only when the row has "
-            "no evidence of this characteristic at all (packaging, a service, an unrelated item). "
-            "Even then a null answer is kept for this exact row only and is not generalised."
+            "- The MARKET description above is the classifier. Map the row onto an allowed value "
+            "only when the row contains evidence that this description itself names. Do not infer "
+            "a value from anything the description does not name, and do not treat a similar "
+            "spelling as that evidence.\n"
+            "- If the row has no such evidence, set `value` to null. Do not guess a value. "
+            "The first null is checked once; a second null is accepted and stored for this exact "
+            "row only, and it is not generalised."
         )
     else:
         target = (
