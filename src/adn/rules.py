@@ -180,8 +180,8 @@ class ValuePatterns:
         return self
 
     def rules(self, field: str) -> list[tuple[str, str]]:
-        """Пари (патерн, значення): спершу конкретні значення (порядок файлу, перший збіг виграє),
-        наприкінці — «порожнє» значення: воно лише заповнює те, що не отримало значення."""
+        """Пари (патерн, значення). Конкретні значення спершу, порожнє — наприкінці.
+        Переможець визначається не порядком, а однозначністю збігу (див. parsing.replay)."""
         pairs = [(p, v) for v, patterns in self.data.get(field, {}).items() for p in patterns]
         return [r for r in pairs if r[1] != EMPTY_VALUE] + [r for r in pairs if r[1] == EMPTY_VALUE]
 

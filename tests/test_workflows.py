@@ -9,6 +9,7 @@ from adn.config import MarketConfig
 from adn.engine import LoopOptions, PickStrategy, StepEvent
 from adn.filtering import remove_redundant
 from adn.parsing import parse_fields
+from adn.prompts import extract_system
 from adn.rules import PatternList, ValuePatterns
 
 COLUMN = "Номенклатура"
@@ -118,7 +119,8 @@ def test_pick_frequent_takes_biggest_description_first(config, tmp_path: Path) -
         seen.append(row)
         return {"include_pattern": None, "exclude_pattern": row.lower()}
 
-    run_filter(frame, config, FakeLLM(responder), tmp_path, options=LoopOptions(pick=PickStrategy.FREQUENT))
+    assert LoopOptions().pick is PickStrategy.FREQUENT
+    run_filter(frame, config, FakeLLM(responder), tmp_path)
     assert seen == ["Частий", "Рідкісний"]
 
 
@@ -363,22 +365,71 @@ def test_include_that_contradicts_confirmed_exclude_is_sent_back(config, tmp_pat
     assert "Шампунь Alpha для котів" in llm.prompts[2]
 
 
-def test_parse_pattern_must_not_override_assigned_values(config, tmp_path: Path) -> None:
-    frame = pl.DataFrame({COLUMN: ["Alpha і Beta набір", "Beta окремо"]})
-    answers = iter(
-        [
-            {"pattern": "alpha", "value": "Alpha"},
-            {"pattern": "beta", "value": "Beta"},  # зачепить вже розібраний перший рядок
-            {"pattern": "окремо", "value": "Beta"},
-        ]
-    )
-    llm = FakeLLM(lambda row, prompt: next(answers))
+def test_unique_assign_ignores_pattern_order_and_reasks_unmatched(tmp_path: Path) -> None:
+    frame = pl.DataFrame({COLUMN: ["печиво для собак", "паштет яловичий", "миска металева"]})
     spec = MarketConfig.model_validate(
-        {"name": "A", "description": "B", "fields": {"бренд": "торгова марка"}}
+        {"name": "A", "description": "печиво це сухий", "fields": {"тип": ["вологий", "сухий"]}}
     )
-    result = parse_fields(frame, COLUMN, spec, llm, ValuePatterns(tmp_path / "patterns.yml"), LoopOptions())
-    assert result.frame["бренд"].to_list() == ["Alpha", "Beta"]
-    assert "вже мають інше значення" in llm.prompts[2]
+    patterns = ValuePatterns(tmp_path / "patterns.yml")
+    patterns.add("тип", "вологий", "паштет")  # раніше у файлі, але не збігається з «печиво»
+    patterns.add("тип", "сухий", "печиво")
+    seen: list[str] = []
+
+    def respond(row: str, prompt: str) -> dict:
+        seen.append(row)
+        return {"pattern": "миска", "value": None}
+
+    result = parse_fields(frame, COLUMN, spec, FakeLLM(respond), patterns, LoopOptions(retries=0))
+    assert result.frame["тип"].to_list() == ["сухий", "вологий", None]
+    assert seen == ["миска металева"]
+
+
+def test_conflicting_patterns_are_reasked_instead_of_first_match(tmp_path: Path) -> None:
+    frame = pl.DataFrame({COLUMN: ["печиво паштет", "печиво сухе"]})
+    spec = MarketConfig.model_validate(
+        {"name": "A", "description": "B", "fields": {"тип": ["вологий", "сухий"]}}
+    )
+    patterns = ValuePatterns(tmp_path / "patterns.yml")
+    patterns.add("тип", "вологий", "паштет")
+    patterns.add("тип", "сухий", "печиво")
+    seen: list[str] = []
+
+    def respond(row: str, prompt: str) -> dict:
+        seen.append(row)
+        return {"pattern": "паштет", "value": "вологий"}
+
+    result = parse_fields(frame, COLUMN, spec, FakeLLM(respond), patterns, LoopOptions())
+    assert seen == ["печиво паштет"]
+    assert result.frame["тип"].to_list() == ["вологий", "сухий"]
+    assert "^печиво паштет$" in patterns.data["тип"]["вологий"]
+
+
+def test_closed_null_is_retried_then_stored_as_exact_empty(tmp_path: Path) -> None:
+    frame = pl.DataFrame({COLUMN: ["Пакет білий"]})
+    spec = MarketConfig.model_validate(
+        {"name": "A", "description": "печиво це сухий корм", "fields": {"тип": ["вологий", "сухий"]}}
+    )
+    llm = FakeLLM(lambda row, prompt: {"pattern": "пакет", "value": None})
+    patterns = ValuePatterns(tmp_path / "patterns.yml")
+    result = parse_fields(frame, COLUMN, spec, llm, patterns, LoopOptions(retries=2))
+    assert llm.usage.calls == 3
+    assert "null відхилено" in llm.prompts[-1]
+    assert result.frame["тип"].to_list() == [None]
+    assert patterns.data["тип"][""] == ["^Пакет білий$"]
+
+
+def test_closed_field_prompt_uses_market_description_as_classifier() -> None:
+    config = MarketConfig.model_validate(
+        {
+            "name": "Корми",
+            "description": "печиво і snack — це сухий корм",
+            "fields": {"тип": ["вологий", "сухий"]},
+        }
+    )
+    system = extract_system(config, config.field_specs()[0])
+    assert "печиво і snack — це сухий корм" in system
+    assert "classifier" in system
+    assert "null is rejected" in system
 
 
 def test_numeric_value_is_rejected_when_pattern_matches_different_numbers(config, tmp_path: Path) -> None:

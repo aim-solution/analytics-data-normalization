@@ -34,7 +34,7 @@ class PickStrategy(StrEnum):
 class LoopOptions:
     max_calls: int = 500  # ліміт викликів LLM (разом із повторами) на одне завдання
     examples: int = 4  # скільки «схожих» незакритих рядків показати моделі
-    pick: PickStrategy = PickStrategy.FIRST
+    pick: PickStrategy = PickStrategy.FREQUENT
     retries: int = 2  # повторні спроби після відповіді, що не пройшла валідацію
 
 

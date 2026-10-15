@@ -67,12 +67,26 @@ def extract_system(config: MarketConfig, spec: FieldSpec) -> str:
             "- `value` must be one of the allowed values above. If the row clearly has several of "
             'them, join them with "; " (e.g. "A; B").'
         )
+        null_rule = (
+            "- The MARKET description above is the classifier. Map product form, synonyms and "
+            "related goods onto an allowed value whenever that description says so. Do not answer "
+            "null merely because the row does not contain the allowed word literally.\n"
+            "- `value` null is rejected: choose an allowed value. Use null only when the row has "
+            "no evidence of this characteristic at all (packaging, a service, an unrelated item). "
+            "Even then a null answer is kept for this exact row only and is not generalised."
+        )
     else:
         target = (
             f"TARGET CHARACTERISTIC: {spec.name}\nMEANING: {spec.hint}\n"
             "- `value` is a concrete normalised string for this row (never a regex or `$1` placeholder). "
             "Use ONE consistent format for the same kind of value across all rows "
             "(same spelling, same units, same case)."
+        )
+        null_rule = (
+            "- If the row says nothing about this characteristic, set `value` to null. "
+            "A null answer is never generalised: it is stored for this exact row only and `pattern` "
+            "is ignored (put any short regex there). Do not treat a brand, line or product name as "
+            "evidence that the characteristic is absent."
         )
     other_context = _other_fields_context(config, spec)
     return f"""\
@@ -86,15 +100,13 @@ MARKET: {config.name}
 
 Answer with JSON {{"pattern": string, "value": string|null}}:
 - `value`: the concrete value for this row. IMPORTANT: this exact `value` will be assigned \
-to EVERY row matched by `pattern`.
+to EVERY row matched by `pattern` — but only when that pattern is the row's only matching value. \
+A row matched by several different values is asked again instead of keeping the first pattern.
 - `pattern`: regex that MUST match the given row and matches ONLY rows that share this exact \
 `value` (you may use alternations for equivalent spellings/units of the same value). \
 When `value` represents a specific number/measure, `pattern` MUST lock that specific number \
 so it never matches rows with a different number.
-- If the row says nothing about this characteristic, set `value` to null. \
-A null answer is never generalised: it is stored for this exact row only and `pattern` is \
-ignored (put any short regex there). Do not treat a brand, line or product name as evidence \
-that the characteristic is absent.
+{null_rule}
 
 {_REGEX_RULES}"""
 

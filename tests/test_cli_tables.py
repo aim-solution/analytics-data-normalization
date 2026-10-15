@@ -41,7 +41,7 @@ def test_write_read_roundtrip_keeps_columns_and_types(tmp_path: Path) -> None:
 def test_resolve_column_tolerates_case_and_spaces_and_suggests() -> None:
     frame = pl.DataFrame({"Номенклатура  товарів/послуг": ["a"], "Інше": ["b"]})
     assert resolve_column(frame, "номенклатура товарів/послуг") == "Номенклатура  товарів/послуг"
-    with pytest.raises(TableError, match="--column"):
+    with pytest.raises(TableError, match="не знайдено"):
         resolve_column(frame, "нема такої")
 
 
@@ -79,7 +79,7 @@ def test_full_pipeline_updates_same_file_in_place(
             return {"include_pattern": None, "exclude_pattern": "послуг"}
         return {"include_pattern": "корм", "exclude_pattern": None}
 
-    monkeypatch.setattr(cli, "_llm", lambda model: FakeLLM(responder))
+    monkeypatch.setattr(cli, "_llm", lambda: FakeLLM(responder))
     args = [
         "pdv",
         "remove-redundant",
@@ -112,7 +112,7 @@ def test_full_pipeline_updates_same_file_in_place(
         return {"pattern": brand, "value": brand}
 
     llm = PerField(parse_responder)
-    monkeypatch.setattr(cli, "_llm", lambda model: llm)
+    monkeypatch.setattr(cli, "_llm", lambda: llm)
     # Передаємо ТОЙ ЖЕ --file у команду parse
     args = ["pdv", "parse", "demo", "--config", str(project["config"]), "--file", str(project["source"])]
     result = runner.invoke(cli.app, args)
@@ -128,8 +128,9 @@ def test_full_pipeline_updates_same_file_in_place(
 
 
 def test_cli_reports_errors_without_traceback(project: dict[str, Path]) -> None:
+    write_table(pl.DataFrame({"id": [1], "Інше": ["x"]}), project["source"])
     args = ["pdv", "remove-redundant", "demo", "-c", str(project["config"]), "-f", str(project["source"])]
-    result = runner.invoke(cli.app, [*args, "--column", "нема такої"])
+    result = runner.invoke(cli.app, args)
     assert result.exit_code == 1
     assert "Колонку" in result.output
     assert "Traceback" not in result.output

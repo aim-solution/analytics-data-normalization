@@ -25,7 +25,6 @@ from adn.rules import (
     ValuePatterns,
     check_pattern,
     clean_pattern,
-    extract_values,
     has_digits,
     literal_pattern,
     match_mask,
@@ -52,10 +51,87 @@ class ParseResult:
 
 
 def replay(catalog: Catalog, rules: list[tuple[str, str]]) -> Ledger:
-    """Значення — чиста функція від patterns.yml: перший збіг (у порядку файлу) виграє."""
+    """Значення — чиста функція від patterns.yml, порядок патернів нічого не вирішує.
+
+    Рядок отримує конкретне значення лише коли збігається рівно одне. Немає збігу або
+    кілька різних значень — рядок лишається невирішеним, його знову питають у LLM.
+    Точний патерн повного рядка сильніший за загальний. Порожнє значення закриває лише
+    рядки, де не збіглось жодне конкретне.
+    """
     ledger = Ledger(catalog)
-    for pattern, value in rules:
-        ledger.settle_values(extract_values(ledger.texts, pattern, value), weak=value == EMPTY_VALUE)
+    n = len(ledger.texts)
+    if n == 0:
+        return ledger
+
+    concrete = [(pattern, value) for pattern, value in rules if value != EMPTY_VALUE]
+    empty = [pattern for pattern, value in rules if value == EMPTY_VALUE]
+    literals = pl.Series([literal_pattern(text) for text in ledger.texts.to_list()])
+
+    exact_masks: dict[str, pl.Series] = {}
+    general_masks: dict[str, pl.Series] = {}
+    for pattern, value in concrete:
+        hit = match_mask(ledger.texts, pattern)
+        exact_hit = hit & (literals == pattern)
+        general_hit = hit & ~exact_hit
+        exact_masks[value] = exact_hit if value not in exact_masks else exact_masks[value] | exact_hit
+        general_masks[value] = (
+            general_hit if value not in general_masks else general_masks[value] | general_hit
+        )
+
+    exact_count, exact_value = _unique_choice(exact_masks, n)
+    general_count, general_value = _unique_choice(general_masks, n)
+    choice = pl.DataFrame(
+        {
+            "exact_count": exact_count,
+            "exact_value": exact_value,
+            "general_count": general_count,
+            "general_value": general_value,
+        }
+    )
+    chosen = choice.select(
+        pl.when(pl.col("exact_count") == 1)
+        .then(pl.col("exact_value"))
+        .when(pl.col("exact_count") > 1)
+        .then(pl.lit(None, dtype=pl.String))
+        .when(pl.col("general_count") == 1)
+        .then(pl.col("general_value"))
+        .otherwise(pl.lit(None, dtype=pl.String))
+        .alias("value")
+    ).to_series()
+    ledger.settle_values(chosen)
+
+    if empty:
+        empty_hit = pl.Series([False] * n)
+        for pattern in empty:
+            empty_hit = empty_hit | match_mask(ledger.texts, pattern)
+        no_concrete = (exact_count == 0) & (general_count == 0)
+        blanks = pl.select(
+            pl.when(empty_hit & no_concrete).then(pl.lit(EMPTY_VALUE)).otherwise(None).alias("value")
+        ).to_series()
+        ledger.settle_values(blanks, weak=True)
+    return ledger
+
+
+def _unique_choice(masks: dict[str, pl.Series], n: int) -> tuple[pl.Series, pl.Series]:
+    """Скільки різних значень збіглось на кожному рядку, і яке саме — якщо рівно одне."""
+    if not masks:
+        return (
+            pl.Series("count", [0] * n, dtype=pl.UInt32),
+            pl.Series("value", [None] * n, dtype=pl.String),
+        )
+    frame = pl.DataFrame({name: hit.cast(pl.UInt32) for name, hit in masks.items()})
+    count = frame.sum_horizontal().cast(pl.UInt32)
+    expr = pl.lit(None, dtype=pl.String)
+    for name in frame.columns:
+        expr = pl.when(pl.col(name) > 0).then(pl.lit(name)).otherwise(expr)
+    value = frame.select(expr.alias("value")).to_series()
+    return count, value
+
+
+def _replay_keeping(catalog: Catalog, rules: list[tuple[str, str]], given_up: pl.Series | None) -> Ledger:
+    ledger = replay(catalog, rules)
+    if given_up is not None:
+        ledger.given_up = given_up
     return ledger
 
 
@@ -131,14 +207,17 @@ def _run_field(
     options: LoopOptions,
     on_step: StepCallback | None,
 ) -> None:
-    ledger = replay(catalog, patterns.rules(spec.name))
+    given_up: pl.Series | None = None
     system = extract_system(config, spec)
     start_calls = llm.usage.calls
 
-    while (idx := ledger.pick(options.pick)) is not None:
-        if llm.usage.calls - start_calls >= options.max_calls:
+    while True:
+        ledger = _replay_keeping(catalog, patterns.rules(spec.name), given_up)
+        idx = ledger.pick(options.pick)
+        if idx is None or llm.usage.calls - start_calls >= options.max_calls:
             break
         text = ledger.texts[idx]
+        before = ledger.settled
         known = (
             [v for v in patterns.data.get(spec.name, {}) if v != EMPTY_VALUE] if not spec.is_closed else []
         )
@@ -148,7 +227,7 @@ def _run_field(
             text=text,
             similar=ledger.similar(idx, options.examples),
             schema=ExtractAnswer,
-            validate=lambda a, t=text, s=spec: _validate(a, t, s, ledger),
+            validate=lambda a, t=text, s=spec, current=ledger: _validate(a, t, s, current),
             retries=options.retries,
             known_values=known,
         )
@@ -164,10 +243,18 @@ def _run_field(
 
         pattern, value = rule
         patterns.add(spec.name, value, pattern)
-        newly = ledger.settle_values(
-            extract_values(ledger.texts, pattern, value), weak=value == EMPTY_VALUE
-        )
-        _emit(on_step, llm, ledger, spec, kind, pattern, value, newly, note)
+        ledger = _replay_keeping(catalog, patterns.rules(spec.name), given_up)
+        # Загальний патерн не дав однозначного значення цьому рядку (0 або 2+ збіги):
+        # фіксуємо рішення лише на повному рядку, решта неоднозначних лишається в черзі.
+        exact = literal_pattern(text)
+        if value != EMPTY_VALUE and exact != pattern and not bool(ledger.settled[idx]):
+            patterns.add(spec.name, value, exact)
+            note = note or "немає однозначного збігу; збережено точний рядок"
+            ledger = _replay_keeping(catalog, patterns.rules(spec.name), given_up)
+        if not bool(ledger.settled[idx]):
+            ledger.give_up(idx)
+        given_up = ledger.given_up
+        _emit(on_step, llm, ledger, spec, kind, pattern, value, _fresh(before, ledger), note)
 
 
 def normalize_value(raw: str | None, spec: FieldSpec) -> str:
@@ -186,9 +273,20 @@ def normalize_value(raw: str | None, spec: FieldSpec) -> str:
     return "; ".join(v for v in spec.values if v in chosen)
 
 
+def _fresh(before: pl.Series, ledger: Ledger) -> tuple[int, int]:
+    fresh = ledger.settled & ~before
+    return int(fresh.sum()), int(ledger.counts.filter(fresh).sum() or 0)
+
+
 def _validate(answer: ExtractAnswer, text: str, spec: FieldSpec, ledger: Ledger) -> tuple[str, str]:
     value = normalize_value(answer.value, spec)
     if value == EMPTY_VALUE:
+        if spec.is_closed:
+            allowed = ", ".join(spec.values)
+            raise ResponseError(
+                "value null відхилено: для закритої характеристики обери значення зі списку "
+                f"({allowed}) за описом ринку. null лише якщо в рядку справді немає жодної ознаки."
+            )
         # «Немає значення» не узагальнюється: лише ідентичний (повний) рядок, патерн моделі ігнорується.
         return literal_pattern(text), value
     pattern = clean_pattern(answer.pattern)
@@ -199,7 +297,7 @@ def _validate(answer: ExtractAnswer, text: str, spec: FieldSpec, ledger: Ledger)
     row = pl.Series([text])
     if not match_mask(row, pattern)[0]:
         raise ResponseError("pattern не збігається з наданим рядком (ROW)")
-    if not spec.is_closed and value != EMPTY_VALUE and has_digits(value):
+    if not spec.is_closed and has_digits(value):
         mixed = mixed_numbers(ledger.texts, pattern)
         if mixed:
             shown = ", ".join(f"«{m}»" for m in mixed)
@@ -207,15 +305,6 @@ def _validate(answer: ExtractAnswer, text: str, spec: FieldSpec, ledger: Ledger)
                 f"pattern збігається з фрагментами з різними числами ({shown}), тож конкретне "
                 f"значення {value!r} не підійде всім. Зафіксуй у pattern конкретне число для цього значення."
             )
-    # Нове правило не повинно переписувати значення, які вже ухвалено (результат не залежить
-    # від порядку патернів у файлі).
-    clash = ledger.clashes(extract_values(ledger.texts, pattern, value))
-    if clash:
-        shown = "; ".join(f"«{row}»: було {old!r}, дало б {new!r}" for row, old, new in clash)
-        raise ResponseError(
-            f"pattern збігається з рядками, що вже мають інше значення — {shown}. "
-            "Звузь pattern, щоб він їх не зачіпав."
-        )
     return pattern, value
 
 

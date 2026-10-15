@@ -11,7 +11,7 @@ import typer
 
 from adn import __version__
 from adn.config import INCLUDE_COLUMN, ConfigError, MarketConfig, load_config
-from adn.engine import LoopOptions, PickStrategy
+from adn.engine import LoopOptions
 from adn.filtering import remove_redundant
 from adn.llm import LLMClient, LLMError, create_client
 from adn.parsing import parse_fields
@@ -99,16 +99,6 @@ FileOpt = Annotated[
         help="Вхідний xlsx (за замовчуванням оновлюється на місці).",
     ),
 ]
-ColumnOpt = Annotated[str, typer.Option("--column", help="Колонка з описом товару.", show_default=True)]
-SheetOpt = Annotated[str | None, typer.Option("--sheet", help="Назва аркуша (за замовчуванням — перший).")]
-OutDirOpt = Annotated[
-    Path | None,
-    typer.Option(
-        "--out-dir",
-        file_okay=False,
-        help="Каталог збереження патернів [dim](типово data/output/PROJECT)[/].",
-    ),
-]
 OutputOpt = Annotated[
     Path | None,
     typer.Option(
@@ -118,10 +108,6 @@ OutputOpt = Annotated[
         help="Записати таблицю в інший xlsx (за замовчуванням оновлюється --file).",
     ),
 ]
-ModelOpt = Annotated[
-    str | None,
-    typer.Option("--model", "-m", help="Модель Gemini (перекриває LLM_MODEL / VERTEX_MODEL)."),
-]
 MaxCallsOpt = Annotated[
     int,
     typer.Option(
@@ -130,27 +116,6 @@ MaxCallsOpt = Annotated[
         help="Ліміт викликів LLM [dim](на завдання, з повторами)[/]. 0 — лише застосувати "
         "збережені патерни, без LLM.",
     ),
-]
-ExamplesOpt = Annotated[
-    int,
-    typer.Option(
-        "--examples",
-        min=0,
-        max=20,
-        help="Скільки схожих незакритих рядків показувати моделі (контекст для узагальнення).",
-    ),
-]
-PickOpt = Annotated[
-    PickStrategy,
-    typer.Option(
-        "--pick",
-        help="Який рядок брати наступним: [bold]first[/] — перший незакритий, "
-        "[bold]frequent[/] — найчастіший опис (менше викликів).",
-    ),
-]
-RetriesOpt = Annotated[
-    int,
-    typer.Option("--retries", min=0, max=5, help="Повтори, якщо відповідь не пройшла валідацію."),
 ]
 FreshOpt = Annotated[
     bool,
@@ -163,16 +128,20 @@ def _out_dir(project: str, out_dir: Path | None) -> Path:
 
 
 def _load(
-    config_path: Path, file: Path, column: str, sheet: str | None, *, require_fields: bool
+    config_path: Path, file: Path, *, require_fields: bool
 ) -> tuple[MarketConfig, pl.DataFrame, str]:
     config = load_config(config_path, require_fields=require_fields)
     with console.status(f"Читаю {file.name}…"):
-        frame = read_table(file, sheet)
-    return config, frame, resolve_column(frame, column)
+        frame = read_table(file, None)
+    return config, frame, resolve_column(frame, PDV_DESCRIPTION_COLUMN)
 
 
-def _llm(model: str | None) -> LLMClient:
-    return create_client(load_llm_settings(model=model))
+def _llm() -> LLMClient:
+    return create_client(load_llm_settings())
+
+
+def _options(max_calls: int) -> LoopOptions:
+    return LoopOptions(max_calls=max_calls)
 
 
 def _fail_exit(exc: Exception, saved_hint: str | None = None) -> typer.Exit:
@@ -187,15 +156,8 @@ def remove_redundant_cmd(
     project: ProjectArg,
     config: ConfigOpt,
     file: FileOpt,
-    column: ColumnOpt = PDV_DESCRIPTION_COLUMN,
-    sheet: SheetOpt = None,
-    out_dir: OutDirOpt = None,
     output: OutputOpt = None,
-    model: ModelOpt = None,
     max_calls: MaxCallsOpt = 500,
-    examples: ExamplesOpt = 4,
-    pick: PickOpt = PickStrategy.FIRST,
-    retries: RetriesOpt = 2,
     fresh: FreshOpt = False,
 ) -> None:
     """Відсіює рядки, що не описують об'єкт дослідження.
@@ -204,11 +166,11 @@ def remove_redundant_cmd(
     [bold]include_patterns.yml[/], [bold]exclude_patterns.yml[/].
     Повторний запуск продовжує з наявних патернів.
     """
-    target = _out_dir(project, out_dir)
+    target = _out_dir(project, None)
     include = PatternList(target / "include_patterns.yml")
     exclude = PatternList(target / "exclude_patterns.yml")
     try:
-        market, frame, col = _load(config, file, column, sheet, require_fields=False)
+        market, frame, col = _load(config, file, require_fields=False)
         if fresh:
             include.clear()
             exclude.clear()
@@ -219,8 +181,8 @@ def remove_redundant_cmd(
             f"[bold]{market.name}[/] · {n(frame.height)} рядків · колонка [cyan]{col}[/] · "
             f"патернів у проєкті: {len(include.items)} include / {len(exclude.items)} exclude"
         )
-        llm = _llm(model)
-        options = LoopOptions(max_calls=max_calls, examples=examples, pick=pick, retries=retries)
+        llm = _llm()
+        options = _options(max_calls)
         with step_progress("remove-redundant") as on_step:
             result = remove_redundant(frame, col, market, llm, include, exclude, options, on_step)
     except KeyboardInterrupt:
@@ -230,9 +192,8 @@ def remove_redundant_cmd(
         raise _fail_exit(exc, f"Знайдені патерни збережено в {target}; повторіть команду.") from exc
 
     destination = output or file
-    sheet_name = sheet or "data"
     with console.status(f"Записую {destination.name}…"):
-        write_table(result.frame, destination, sheet_name=sheet_name)
+        write_table(result.frame, destination, sheet_name="data")
 
     print_filter_stats(result.stats)
     print_usage(llm)
@@ -252,19 +213,12 @@ def parse_cmd(
     project: ProjectArg,
     config: ConfigOpt,
     file: FileOpt,
-    column: ColumnOpt = PDV_DESCRIPTION_COLUMN,
-    sheet: SheetOpt = None,
-    out_dir: OutDirOpt = None,
     output: OutputOpt = None,
-    model: ModelOpt = None,
     only: Annotated[
         list[str] | None,
         typer.Option("--only", help="Розібрати лише ці характеристики (можна повторювати)."),
     ] = None,
     max_calls: MaxCallsOpt = 500,
-    examples: ExamplesOpt = 4,
-    pick: PickOpt = PickStrategy.FIRST,
-    retries: RetriesOpt = 2,
     fresh: FreshOpt = False,
 ) -> None:
     """Витягує характеристики з поля опису за [bold]fields[/] із конфігу.
@@ -273,10 +227,10 @@ def parse_cmd(
     (характеристика → значення → патерни). Якщо у файлі є колонка [bold]include[/]
     (результат remove-redundant) — розбираються лише рядки з include = true.
     """
-    target = _out_dir(project, out_dir)
+    target = _out_dir(project, None)
     patterns = ValuePatterns(target / "patterns.yml")
     try:
-        market, frame, col = _load(config, file, column, sheet, require_fields=True)
+        market, frame, col = _load(config, file, require_fields=True)
         patterns.load()
         if fresh:
             wanted = {name.casefold() for name in only} if only else None
@@ -293,8 +247,8 @@ def parse_cmd(
                 f"[dim]Колонки '{INCLUDE_COLUMN}' немає — розбираються всі рядки. "
                 "Спершу запустіть remove-redundant, щоб не платити за зайве.[/]"
             )
-        llm = _llm(model)
-        options = LoopOptions(max_calls=max_calls, examples=examples, pick=pick, retries=retries)
+        llm = _llm()
+        options = _options(max_calls)
         with step_progress("parse") as on_step:
             result = parse_fields(frame, col, market, llm, patterns, options, on_step, only)
         patterns.save()  # файл існує навіть якщо нових патернів не було
@@ -305,9 +259,8 @@ def parse_cmd(
         raise _fail_exit(exc, f"Знайдені патерни збережено в {target}; повторіть команду.") from exc
 
     destination = output or file
-    sheet_name = sheet or "data"
     with console.status(f"Записую {destination.name}…"):
-        write_table(result.frame, destination, sheet_name=sheet_name)
+        write_table(result.frame, destination, sheet_name="data")
 
     print_parse_stats(result.scope_rows, result.stats)
     print_usage(llm)

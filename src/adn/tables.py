@@ -50,8 +50,7 @@ def resolve_column(frame: pl.DataFrame, wanted: str) -> str:
             return name
     close = [m[0] for m in process.extract(wanted, frame.columns, scorer=fuzz.WRatio, limit=3)]
     raise TableError(
-        f"Колонку {wanted!r} не знайдено. Схожі: {', '.join(map(repr, close))}. "
-        "Вкажіть правильну через --column."
+        f"Колонку {wanted!r} не знайдено. Схожі: {', '.join(map(repr, close))}."
     )
 
 
