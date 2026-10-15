@@ -18,7 +18,7 @@ def _blank_to_none(value: object) -> object:
 
 
 class FilterAnswer(BaseModel):
-    """remove-redundant: рівно один із патернів (що саме — рішення щодо рядка)."""
+    """filter: рівно один із патернів (що саме — рішення щодо рядка)."""
 
     model_config = ConfigDict(extra="ignore", str_strip_whitespace=True)
 

@@ -1,6 +1,6 @@
 # Приклад конфігу ринку. Аналітик заповнює його перед запуском `adn pdv ...`.
 #
-# adn pdv remove-redundant pet-feed --config examples/pet-feed.config.yaml --file data/input/<файл>.xlsx
+# adn pdv filter           pet-feed --config examples/pet-feed.config.yaml --file data/input/<файл>.xlsx
 # adn pdv parse            pet-feed --config examples/pet-feed.config.yaml --file data/input/<файл>.xlsx
 
 name: Корми для собак і котів

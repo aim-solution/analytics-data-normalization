@@ -1,4 +1,4 @@
-"""CLI: `adn pdv remove-redundant` і `adn pdv parse`."""
+"""CLI: `adn pdv filter` і `adn pdv parse`."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ import typer
 from adn import __version__
 from adn.config import INCLUDE_COLUMN, ConfigError, MarketConfig, load_config
 from adn.engine import LoopOptions
-from adn.filtering import remove_redundant
+from adn.filtering import filter_rows
 from adn.llm import LLMClient, LLMError, create_client
 from adn.parsing import parse_fields
 from adn.rules import PatternError, PatternList, ValuePatterns
@@ -151,8 +151,8 @@ def _fail_exit(exc: Exception, saved_hint: str | None = None) -> typer.Exit:
     return typer.Exit(1)
 
 
-@pdv_app.command("remove-redundant")
-def remove_redundant_cmd(
+@pdv_app.command("filter")
+def filter_cmd(
     project: ProjectArg,
     config: ConfigOpt,
     file: FileOpt,
@@ -183,8 +183,8 @@ def remove_redundant_cmd(
         )
         llm = _llm()
         options = _options(max_calls)
-        with step_progress("remove-redundant") as on_step:
-            result = remove_redundant(frame, col, market, llm, include, exclude, options, on_step)
+        with step_progress("filter") as on_step:
+            result = filter_rows(frame, col, market, llm, include, exclude, options, on_step)
     except KeyboardInterrupt:
         console.print("\n[yellow]Перервано.[/] Патерни збережено — повторіть команду, щоб продовжити.")
         raise typer.Exit(130) from None
@@ -225,7 +225,7 @@ def parse_cmd(
 
     Результат: ТОЙ ЖЕ ФАЙЛ (або -o) із колонкою на кожну характеристику та [bold]patterns.yml[/]
     (характеристика → значення → патерни). Якщо у файлі є колонка [bold]include[/]
-    (результат remove-redundant) — розбираються лише рядки з include = true.
+    (результат filter) — розбираються лише рядки з include = true.
     """
     target = _out_dir(project, None)
     patterns = ValuePatterns(target / "patterns.yml")
@@ -245,7 +245,7 @@ def parse_cmd(
         if not scoped:
             console.print(
                 f"[dim]Колонки '{INCLUDE_COLUMN}' немає — розбираються всі рядки. "
-                "Спершу запустіть remove-redundant, щоб не платити за зайве.[/]"
+                "Спершу запустіть filter, щоб не платити за зайве.[/]"
             )
         llm = _llm()
         options = _options(max_calls)

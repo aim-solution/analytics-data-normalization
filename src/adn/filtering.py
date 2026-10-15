@@ -1,4 +1,4 @@
-"""`remove-redundant`: відсіює рядки, що не описують об'єкт дослідження."""
+"""`filter`: відсіює рядки, що не описують об'єкт дослідження."""
 
 from __future__ import annotations
 
@@ -62,7 +62,7 @@ def replay(catalog: Catalog, include: PatternList, exclude: PatternList) -> Ledg
     return ledger
 
 
-def remove_redundant(
+def filter_rows(
     frame: pl.DataFrame,
     column: str,
     config: MarketConfig,

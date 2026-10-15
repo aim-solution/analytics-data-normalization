@@ -82,7 +82,7 @@ def test_full_pipeline_updates_same_file_in_place(
     monkeypatch.setattr(cli, "_llm", lambda: FakeLLM(responder))
     args = [
         "pdv",
-        "remove-redundant",
+        "filter",
         "demo",
         "--config",
         str(project["config"]),
@@ -129,7 +129,7 @@ def test_full_pipeline_updates_same_file_in_place(
 
 def test_cli_reports_errors_without_traceback(project: dict[str, Path]) -> None:
     write_table(pl.DataFrame({"id": [1], "Інше": ["x"]}), project["source"])
-    args = ["pdv", "remove-redundant", "demo", "-c", str(project["config"]), "-f", str(project["source"])]
+    args = ["pdv", "filter", "demo", "-c", str(project["config"]), "-f", str(project["source"])]
     result = runner.invoke(cli.app, args)
     assert result.exit_code == 1
     assert "Колонку" in result.output
@@ -137,7 +137,7 @@ def test_cli_reports_errors_without_traceback(project: dict[str, Path]) -> None:
 
 
 def test_cli_validates_project_name(project: dict[str, Path]) -> None:
-    args = ["pdv", "remove-redundant", "../evil", "-c", str(project["config"]), "-f", str(project["source"])]
+    args = ["pdv", "filter", "../evil", "-c", str(project["config"]), "-f", str(project["source"])]
     result = runner.invoke(cli.app, args)
     assert result.exit_code == 2
 
@@ -145,7 +145,7 @@ def test_cli_validates_project_name(project: dict[str, Path]) -> None:
 def test_max_calls_zero_needs_no_credentials(project: dict[str, Path], monkeypatch) -> None:
     monkeypatch.delenv("GOOGLE_CLOUD_PROJECT", raising=False)
     monkeypatch.delenv("LLM_PROVIDER", raising=False)
-    args = ["pdv", "remove-redundant", "demo", "-c", str(project["config"]), "-f", str(project["source"])]
+    args = ["pdv", "filter", "demo", "-c", str(project["config"]), "-f", str(project["source"])]
     result = runner.invoke(cli.app, [*args, "--max-calls", "0"])
     assert result.exit_code == 0, result.output
     assert "Не вирішено 4 рядків" in result.output

@@ -179,7 +179,7 @@ def include_scope(frame: pl.DataFrame) -> pl.Series | None:
     if not mask.any():
         raise ValueError(
             f"У колонці '{INCLUDE_COLUMN}' немає жодного рядка зі значенням true, тож розбирати нічого. "
-            "Запустіть remove-redundant або приберіть колонку, щоб розбирались усі рядки."
+            "Запустіть filter або приберіть колонку, щоб розбирались усі рядки."
         )
     return mask
 

@@ -7,7 +7,7 @@ from conftest import FakeLLM
 
 from adn.config import MarketConfig
 from adn.engine import LoopOptions, PickStrategy, StepEvent
-from adn.filtering import remove_redundant
+from adn.filtering import filter_rows
 from adn.parsing import parse_fields
 from adn.prompts import extract_system
 from adn.rules import PatternList, ValuePatterns
@@ -24,10 +24,10 @@ def filter_responder(row: str, prompt: str) -> dict:
 def run_filter(frame, config, llm, tmp_path, *, options=LoopOptions(), on_step=None):
     include = PatternList(tmp_path / "include_patterns.yml").load()
     exclude = PatternList(tmp_path / "exclude_patterns.yml").load()
-    return remove_redundant(frame, COLUMN, config, llm, include, exclude, options, on_step)
+    return filter_rows(frame, COLUMN, config, llm, include, exclude, options, on_step)
 
 
-def test_remove_redundant_generalises_and_marks_rows(frame, config, tmp_path: Path) -> None:
+def test_filter_generalises_and_marks_rows(frame, config, tmp_path: Path) -> None:
     llm = FakeLLM(filter_responder)
     events: list[StepEvent] = []
     result = run_filter(frame, config, llm, tmp_path, on_step=events.append)

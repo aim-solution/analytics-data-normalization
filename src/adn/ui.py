@@ -105,7 +105,7 @@ def print_usage(llm: LLMClient) -> None:
 
 
 def print_filter_stats(stats: FilterStats) -> None:
-    table = Table(title="remove-redundant", title_justify="left", show_header=False)
+    table = Table(title="filter", title_justify="left", show_header=False)
     table.add_column(style="dim")
     table.add_column(justify="right")
     table.add_row("рядків у файлі", n(stats.rows))
