@@ -55,7 +55,7 @@ def replay(catalog: Catalog, rules: list[tuple[str, str]]) -> Ledger:
     """Значення — чиста функція від patterns.yml: перший збіг (у порядку файлу) виграє."""
     ledger = Ledger(catalog)
     for pattern, value in rules:
-        ledger.settle_values(extract_values(ledger.texts, pattern, value))
+        ledger.settle_values(extract_values(ledger.texts, pattern, value), weak=value == EMPTY_VALUE)
     return ledger
 
 
@@ -70,7 +70,7 @@ def parse_fields(
     only: list[str] | None = None,
 ) -> ParseResult:
     specs = _select_specs(config, only)
-    scope = (frame[INCLUDE_COLUMN] == True) if INCLUDE_COLUMN in frame.columns else None  # noqa: E712
+    scope = include_scope(frame)
     catalog = build_catalog(frame, column, scope)
 
     out = frame
@@ -81,6 +81,31 @@ def parse_fields(
         out = _attach(out, catalog, final, spec.name)
         stats.append(_stats(spec, catalog, final, patterns))
     return ParseResult(frame=out, scope_rows=catalog.total_rows, stats=stats)
+
+
+_TRUE_WORDS = ("true", "1", "yes", "y", "так", "include")
+
+
+def include_scope(frame: pl.DataFrame) -> pl.Series | None:
+    """Маска рядків для розбору за колонкою `include` (None — колонки немає).
+
+    Колонка може бути булевою, або текстовою після Excel: true/1/так/yes/include.
+    Якщо жодного рядка не позначено — це помилка, а не мовчазне «нічого робити»."""
+    if INCLUDE_COLUMN not in frame.columns:
+        return None
+    column = frame[INCLUDE_COLUMN]
+    if column.dtype == pl.Boolean:
+        mask = column
+    else:
+        text = column.cast(pl.String).str.strip_chars().str.to_lowercase()
+        mask = text.is_in(_TRUE_WORDS)
+    mask = mask.fill_null(False)
+    if not mask.any():
+        raise ValueError(
+            f"У колонці '{INCLUDE_COLUMN}' немає жодного рядка зі значенням true, тож розбирати нічого. "
+            "Запустіть remove-redundant або приберіть колонку, щоб розбирались усі рядки."
+        )
+    return mask
 
 
 def _select_specs(config: MarketConfig, only: list[str] | None) -> list[FieldSpec]:
@@ -114,6 +139,9 @@ def _run_field(
         if llm.usage.calls - start_calls >= options.max_calls:
             break
         text = ledger.texts[idx]
+        known = (
+            [v for v in patterns.data.get(spec.name, {}) if v != EMPTY_VALUE] if not spec.is_closed else []
+        )
         asked: Asked[tuple[str, str]] = ask(
             llm,
             system=system,
@@ -122,6 +150,7 @@ def _run_field(
             schema=ExtractAnswer,
             validate=lambda a, t=text, s=spec: _validate(a, t, s, ledger),
             retries=options.retries,
+            known_values=known,
         )
         rule, kind, note = asked.answer, "value", ""
         if rule is None:
@@ -129,15 +158,15 @@ def _run_field(
             if rule:
                 kind, note = "fallback", f"патерн відхилено ({asked.error}); збережено точний збіг"
             else:
-                kind, note = "failed", asked.error or ""
-        if rule is None:
-            ledger.give_up(idx)
-            _emit(on_step, llm, ledger, spec, kind, "", None, (0, 0), note)
-            continue
+                # Патерн не знайдено: точний збіг повного рядка з порожнім значенням
+                rule = (literal_pattern(text), EMPTY_VALUE)
+                kind, note = "fallback", f"патерн не знайдено ({asked.error}); точний збіг, значення порожнє"
 
         pattern, value = rule
         patterns.add(spec.name, value, pattern)
-        newly = ledger.settle_values(extract_values(ledger.texts, pattern, value))
+        newly = ledger.settle_values(
+            extract_values(ledger.texts, pattern, value), weak=value == EMPTY_VALUE
+        )
         _emit(on_step, llm, ledger, spec, kind, pattern, value, newly, note)
 
 
@@ -159,6 +188,9 @@ def normalize_value(raw: str | None, spec: FieldSpec) -> str:
 
 def _validate(answer: ExtractAnswer, text: str, spec: FieldSpec, ledger: Ledger) -> tuple[str, str]:
     value = normalize_value(answer.value, spec)
+    if value == EMPTY_VALUE:
+        # «Немає значення» не узагальнюється: лише ідентичний (повний) рядок, патерн моделі ігнорується.
+        return literal_pattern(text), value
     pattern = clean_pattern(answer.pattern)
     try:
         check_pattern(pattern)

@@ -145,7 +145,7 @@ def test_parse_fills_fields_only_for_included_rows(frame, config, tmp_path: Path
         field = ""
 
         def generate(self, *, system: str, prompt: str, schema: type) -> str:
-            self.field = next(f for f in ("бренд", "вага", "тип") if f"CHARACTERISTIC: {f}" in system)
+            self.field = next(f for f in ("бренд", "вага", "тип") if f"TARGET CHARACTERISTIC: {f}" in system)
             return super().generate(system=system, prompt=prompt, schema=schema)
 
     def by_field(row: str, prompt: str) -> dict:
@@ -211,10 +211,87 @@ def test_parse_null_value_closes_rows_without_filling(config, tmp_path: Path) ->
         {"name": "A", "description": "B", "fields": {"бренд": "торгова марка"}}
     )
     result = parse_fields(frame, COLUMN, spec, llm, ValuePatterns(tmp_path / "patterns.yml"), LoopOptions())
-    assert llm.usage.calls == 1
+    assert llm.usage.calls == 2  # порожнє значення не узагальнюється: по виклику на кожен рядок
     assert result.frame["бренд"].null_count() == 2
     assert result.stats[0].empty == 2
     assert result.stats[0].undecided == 0
+
+
+def test_parse_row_without_usable_pattern_gets_exact_match_with_empty_value(tmp_path: Path) -> None:
+    frame = pl.DataFrame({COLUMN: ["Товар А", "Товар Б"]})
+    spec = MarketConfig.model_validate(
+        {"name": "A", "description": "B", "fields": {"призначення": ["кіт", "собака"]}}
+    )
+    llm = FakeLLM(lambda row, prompt: {"pattern": "(", "value": "ховрах"})
+    patterns = ValuePatterns(tmp_path / "patterns.yml")
+    events: list[StepEvent] = []
+    result = parse_fields(frame, COLUMN, spec, llm, patterns, LoopOptions(retries=0), events.append)
+    assert [e.kind for e in events] == ["fallback", "fallback"]
+    assert result.stats[0].undecided == 0
+    assert result.frame["призначення"].null_count() == 2
+    assert len(patterns.data["призначення"][""]) == 2
+
+
+def test_include_scope_accepts_text_flags_and_rejects_empty_scope() -> None:
+    import pytest
+
+    from adn.parsing import include_scope
+
+    frame = pl.DataFrame({"include": ["TRUE", "false", "так", None, "include"]})
+    assert include_scope(frame).to_list() == [True, False, True, False, True]
+    assert include_scope(pl.DataFrame({"a": [1]})) is None
+    with pytest.raises(ValueError, match="немає жодного рядка"):
+        include_scope(pl.DataFrame({"include": [False, None]}))
+
+
+def test_null_answer_is_stored_as_exact_row_not_as_model_pattern(tmp_path: Path) -> None:
+    frame = pl.DataFrame({COLUMN: ["AnimAll Snack", "AnimAll Snack dog"]})
+    spec = MarketConfig.model_validate(
+        {"name": "A", "description": "B", "fields": {"призначення": ["кіт", "собака"]}}
+    )
+
+    def respond(row: str, prompt: str) -> dict:
+        if row.endswith("dog"):
+            return {"pattern": r"\bdog\b", "value": "собака"}
+        return {"pattern": "AnimAll Snack", "value": None}
+
+    patterns = ValuePatterns(tmp_path / "patterns.yml")
+    result = parse_fields(frame, COLUMN, spec, FakeLLM(respond), patterns, LoopOptions())
+    assert result.frame["призначення"].to_list() == [None, "собака"]
+    assert patterns.data["призначення"][""] == ["^AnimAll Snack$"]
+
+
+def test_empty_value_never_beats_concrete_value(tmp_path: Path) -> None:
+    frame = pl.DataFrame({COLUMN: ["Snack mix", "Snack dog", "Корм Dog"]})
+    spec = MarketConfig.model_validate(
+        {"name": "A", "description": "B", "fields": {"призначення": ["кіт", "собака"]}}
+    )
+    patterns = ValuePatterns(tmp_path / "patterns.yml")
+    # порожнє значення стоїть у файлі першим і широке, але конкретне значення сильніше
+    patterns.add("призначення", "", "snack")
+    patterns.add("призначення", "собака", r"\bdog\b")
+    llm = FakeLLM(lambda row, prompt: (_ for _ in ()).throw(AssertionError("LLM не потрібна")))
+    result = parse_fields(frame, COLUMN, spec, llm, patterns, LoopOptions())
+    assert result.frame["призначення"].to_list() == [None, "собака", "собака"]
+
+
+def test_concrete_pattern_found_later_overrides_weak_empty_rows(tmp_path: Path) -> None:
+    frame = pl.DataFrame({COLUMN: ["Snack mix", "Snack dog"]})
+    spec = MarketConfig.model_validate(
+        {"name": "A", "description": "B", "fields": {"призначення": ["кіт", "собака"]}}
+    )
+
+    def respond(row: str, prompt: str) -> dict:
+        if "dog" in row:
+            return {"pattern": r"\bdog\b", "value": "собака"}
+        return {"pattern": "snack", "value": None}
+
+    llm = FakeLLM(respond)
+    result = parse_fields(frame, COLUMN, spec, llm, ValuePatterns(tmp_path / "p.yml"), LoopOptions())
+    # «Snack dog» закрито слабким порожнім правилом і не потрапляє до LLM; але вже збережені
+    # правила з конкретним значенням його перекривають при повторі.
+    again = parse_fields(frame, COLUMN, spec, llm, ValuePatterns(tmp_path / "p.yml").load(), LoopOptions())
+    assert again.frame["призначення"].to_list() == result.frame["призначення"].to_list()
 
 
 def test_parse_replay_is_deterministic_and_resumable(frame, config, tmp_path: Path) -> None:
@@ -345,3 +422,42 @@ def test_literal_value_is_fine_when_matches_share_the_same_number(config, tmp_pa
     result = parse_fields(frame, COLUMN, spec, llm, ValuePatterns(tmp_path / "patterns.yml"), LoopOptions())
     assert result.frame["вага"].to_list() == ["0.4 кг", "0.4 кг", "0.085 кг"]
     assert llm.usage.calls == 2
+
+
+def test_parse_passes_other_fields_and_existing_values_into_prompts(tmp_path: Path) -> None:
+    frame = pl.DataFrame({COLUMN: ["Alpha Snack паличка", "Beta Crunch кільце"]})
+    spec = MarketConfig.model_validate(
+        {
+            "name": "A",
+            "description": "B",
+            "fields": {
+                "TM": "основний бренд",
+                "лінійка": "суб-бренд або серія",
+            },
+        }
+    )
+    systems: list[str] = []
+
+    class InspectLLM(FakeLLM):
+        def generate(self, *, system: str, prompt: str, schema: type) -> str:
+            systems.append(system)
+            return super().generate(system=system, prompt=prompt, schema=schema)
+
+    answers = iter(
+        [
+            {"pattern": "alpha", "value": "Alpha"},
+            {"pattern": "beta", "value": "Beta"},
+            {"pattern": "snack", "value": "Snack"},
+            {"pattern": "crunch", "value": "Crunch"},
+        ]
+    )
+    llm = InspectLLM(lambda row, prompt: next(answers))
+    result = parse_fields(frame, COLUMN, spec, llm, ValuePatterns(tmp_path / "patterns.yml"), LoopOptions())
+    assert result.frame["TM"].to_list() == ["Alpha", "Beta"]
+    assert result.frame["лінійка"].to_list() == ["Snack", "Crunch"]
+    # При розборі TM модель бачить у system інше поле («лінійка») і його опис
+    assert "OTHER CHARACTERISTICS IN THIS MARKET CONFIG" in systems[0]
+    assert "- лінійка: суб-бренд або серія" in systems[0]
+    # На другому кроці розбору TM модель бачить уже знайдене значення "Alpha"
+    assert "EXISTING VALUES ALREADY EXTRACTED" in llm.prompts[1]
+    assert '"Alpha"' in llm.prompts[1]

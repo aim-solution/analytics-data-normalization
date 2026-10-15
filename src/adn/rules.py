@@ -180,8 +180,10 @@ class ValuePatterns:
         return self
 
     def rules(self, field: str) -> list[tuple[str, str]]:
-        """Пари (патерн, значення) у порядку файлу — перший збіг виграє."""
-        return [(p, v) for v, patterns in self.data.get(field, {}).items() for p in patterns]
+        """Пари (патерн, значення): спершу конкретні значення (порядок файлу, перший збіг виграє),
+        наприкінці — «порожнє» значення: воно лише заповнює те, що не отримало значення."""
+        pairs = [(p, v) for v, patterns in self.data.get(field, {}).items() for p in patterns]
+        return [r for r in pairs if r[1] != EMPTY_VALUE] + [r for r in pairs if r[1] == EMPTY_VALUE]
 
     def add(self, field: str, value: str, pattern: str) -> None:
         cleaned = clean_pattern(pattern)

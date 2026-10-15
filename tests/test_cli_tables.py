@@ -101,7 +101,7 @@ def test_full_pipeline_updates_same_file_in_place(
 
     class PerField(FakeLLM):
         def generate(self, *, system: str, prompt: str, schema: type) -> str:
-            self.is_type = "CHARACTERISTIC: тип" in system
+            self.is_type = "TARGET CHARACTERISTIC: тип" in system
             return super().generate(system=system, prompt=prompt, schema=schema)
 
     def parse_responder(row: str, prompt: str) -> dict:

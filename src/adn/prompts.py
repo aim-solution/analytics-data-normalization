@@ -7,6 +7,8 @@ from collections.abc import Sequence
 
 from adn.config import FieldSpec, MarketConfig
 
+MAX_KNOWN_VALUES = 80
+
 _REGEX_RULES = """\
 Regex rules (apply to every pattern you write):
 - Dialect: Rust `regex` crate. No lookahead/lookbehind, no backreferences.
@@ -43,22 +45,36 @@ transport, …) -> exclude_pattern = regex, include_pattern = null
 {_REGEX_RULES}"""
 
 
+def _other_fields_context(config: MarketConfig, current: FieldSpec) -> str:
+    others = [s for s in config.field_specs() if s.name != current.name]
+    if not others:
+        return ""
+    lines = [f"- {s.name}: {', '.join(s.values) if s.is_closed else s.hint}" for s in others]
+    return (
+        "OTHER CHARACTERISTICS IN THIS MARKET CONFIG (extract ONLY the target characteristic "
+        "below; never merge values that belong to these other characteristics into `value` or `pattern`):\n"
+        + "\n".join(lines)
+        + "\n\n"
+    )
+
+
 def extract_system(config: MarketConfig, spec: FieldSpec) -> str:
     if spec.is_closed:
         values = ", ".join(f'"{v}"' for v in spec.values)
         target = (
-            f"CHARACTERISTIC: {spec.name}\n"
+            f"TARGET CHARACTERISTIC: {spec.name}\n"
             f"ALLOWED VALUES: {values}\n"
             "- `value` must be one of the allowed values above. If the row clearly has several of "
             'them, join them with "; " (e.g. "A; B").'
         )
     else:
         target = (
-            f"CHARACTERISTIC: {spec.name}\nMEANING: {spec.hint}\n"
+            f"TARGET CHARACTERISTIC: {spec.name}\nMEANING: {spec.hint}\n"
             "- `value` is a concrete normalised string for this row (never a regex or `$1` placeholder). "
             "Use ONE consistent format for the same kind of value across all rows "
             "(same spelling, same units, same case)."
         )
+    other_context = _other_fields_context(config, spec)
     return f"""\
 You extract ONE characteristic from rows of a register of invoice line descriptions.
 Each row is one free-text description of an item of the market below.
@@ -66,7 +82,7 @@ Each row is one free-text description of an item of the market below.
 MARKET: {config.name}
 {config.description}
 
-{target}
+{other_context}{target}
 
 Answer with JSON {{"pattern": string, "value": string|null}}:
 - `value`: the concrete value for this row. IMPORTANT: this exact `value` will be assigned \
@@ -75,14 +91,27 @@ to EVERY row matched by `pattern`.
 `value` (you may use alternations for equivalent spellings/units of the same value). \
 When `value` represents a specific number/measure, `pattern` MUST lock that specific number \
 so it never matches rows with a different number.
-- If the row says nothing about this characteristic, set `value` to null and make `pattern` \
-match a stable, distinctive part of the row that is typical for such rows.
+- If the row says nothing about this characteristic, set `value` to null. \
+A null answer is never generalised: it is stored for this exact row only and `pattern` is \
+ignored (put any short regex there). Do not treat a brand, line or product name as evidence \
+that the characteristic is absent.
 
 {_REGEX_RULES}"""
 
 
-def row_prompt(text: str, similar: Sequence[str], feedback: str | None = None) -> str:
+def row_prompt(
+    text: str,
+    similar: Sequence[str],
+    feedback: str | None = None,
+    known_values: Sequence[str] = (),
+) -> str:
     parts = [f"ROW:\n{text}"]
+    if known_values:
+        shown = ", ".join(f'"{v}"' for v in known_values[:MAX_KNOWN_VALUES])
+        parts.append(
+            "EXISTING VALUES ALREADY EXTRACTED FOR THIS CHARACTERISTIC "
+            "(reuse the exact same canonical value and pattern scope if this row has one of them):\n" + shown
+        )
     if similar:
         listing = "\n".join(f"- {s}" for s in similar)
         parts.append(

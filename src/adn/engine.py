@@ -8,7 +8,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Generic, TypeVar
@@ -98,6 +98,7 @@ class Ledger:
         self.values = pl.Series("value", [None] * n, dtype=pl.String)
         self.settled = pl.Series("settled", [False] * n, dtype=pl.Boolean)
         self.given_up = pl.Series("given_up", [False] * n, dtype=pl.Boolean)
+        self.weak = pl.Series("weak", [False] * n, dtype=pl.Boolean)
 
     # -- запити
     def pending(self) -> pl.Series:
@@ -134,24 +135,38 @@ class Ledger:
         constant = pl.select(pl.when(hit).then(pl.lit(value)).otherwise(None)).to_series()
         return self._apply(hit, constant, overwrite)
 
-    def settle_values(self, values: pl.Series) -> tuple[int, int]:
-        """Фіксує значення з серії (null — немає збігу, не чіпаємо)."""
-        return self._apply(values.is_not_null(), values, overwrite=False)
+    def settle_values(self, values: pl.Series, *, weak: bool = False) -> tuple[int, int]:
+        """Фіксує значення з серії (null — немає збігу, не чіпаємо).
+
+        `weak=True` — «слабке» рішення (характеристики немає): будь-яке правило з конкретним
+        значенням його перекриває, і воно не рахується суперечністю."""
+        return self._apply(values.is_not_null(), values, overwrite=False, weak=weak)
 
     def clashes(self, new_values: pl.Series, limit: int = 2) -> list[tuple[str, str, str]]:
-        """Вже вирішені рядки, яким нове правило дало б ІНШЕ значення: (текст, було, стало)."""
-        mask = (self.settled & new_values.is_not_null() & (self.values != new_values)).fill_null(False)
+        """Вже вирішені (не слабкі) рядки, яким нове правило дало б ІНШЕ значення."""
+        firm = self.settled & ~self.weak
+        mask = (firm & new_values.is_not_null() & (self.values != new_values)).fill_null(False)
         hits = mask.arg_true().head(limit).to_list()
         return [(clip(self.texts[i], 150), self.values[i] or "", new_values[i]) for i in hits]
 
     def give_up(self, idx: int) -> None:
         self.given_up[idx] = True
 
-    def _apply(self, hit: pl.Series, values: pl.Series, overwrite: bool) -> tuple[int, int]:
-        writable = hit if overwrite else (hit & ~self.settled)
+    def _apply(
+        self, hit: pl.Series, values: pl.Series, overwrite: bool, weak: bool = False
+    ) -> tuple[int, int]:
+        if overwrite:
+            writable = hit
+        elif weak:
+            writable = hit & ~self.settled
+        else:
+            writable = hit & (~self.settled | self.weak)  # конкретне значення перекриває слабке
         fresh = writable & ~self.settled
         self.values = values.zip_with(writable, self.values).alias("value")
         self.settled = (self.settled | writable).alias("settled")
+        self.weak = pl.select(
+            pl.when(writable).then(pl.lit(weak)).otherwise(self.weak)
+        ).to_series().alias("weak")
         return int(fresh.sum()), int(self.counts.filter(fresh).sum() or 0)
 
 
@@ -181,12 +196,14 @@ def ask(
     schema: type[BaseModel],
     validate: Callable[[Any], T],
     retries: int,
+    known_values: Sequence[str] = (),
 ) -> Asked[T]:
     """Питає модель; відповідь, що не пройшла валідацію, повертається їй з поясненням помилки."""
     feedback: str | None = None
     partial: BaseModel | None = None
     for _ in range(retries + 1):
-        raw = llm.generate(system=system, prompt=row_prompt(clip(text), similar, feedback), schema=schema)
+        prompt = row_prompt(clip(text), similar, feedback, known_values=known_values)
+        raw = llm.generate(system=system, prompt=prompt, schema=schema)
         try:
             parsed = parse_answer(schema, raw)
             partial = parsed

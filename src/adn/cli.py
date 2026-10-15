@@ -297,6 +297,7 @@ def parse_cmd(
         options = LoopOptions(max_calls=max_calls, examples=examples, pick=pick, retries=retries)
         with step_progress("parse") as on_step:
             result = parse_fields(frame, col, market, llm, patterns, options, on_step, only)
+        patterns.save()  # файл існує навіть якщо нових патернів не було
     except KeyboardInterrupt:
         console.print("\n[yellow]Перервано.[/] Патерни збережено — повторіть команду, щоб продовжити.")
         raise typer.Exit(130) from None
