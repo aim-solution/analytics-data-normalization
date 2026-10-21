@@ -14,7 +14,9 @@ Responder = Callable[[str, str], dict[str, Any] | str]
 
 
 def row_of(prompt: str) -> str:
-    """Рядок ROW із промпту, який бачить модель."""
+    """Рядок ROW із промпту, який бачить модель ("" — промпт без ROW, як перевірка шаблону)."""
+    if "ROW:\n" not in prompt:
+        return ""
     return prompt.split("ROW:\n", 1)[1].split("\n\n", 1)[0]
 
 
@@ -27,9 +29,13 @@ class FakeLLM:
         self.responder = responder
         self.usage = Usage()
         self.prompts: list[str] = []
+        self.systems: list[str] = []
 
-    def generate(self, *, system: str, prompt: str, schema: type) -> str:
+    def generate(
+        self, *, system: str, prompt: str, schema: type, max_output_tokens: int | None = None
+    ) -> str:
         self.prompts.append(prompt)
+        self.systems.append(system)
         self.usage.add(input_tokens=len(system + prompt) // 3, output_tokens=20)
         reply = self.responder(row_of(prompt), prompt)
         return reply if isinstance(reply, str) else json.dumps(reply, ensure_ascii=False)

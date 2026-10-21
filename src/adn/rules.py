@@ -6,10 +6,12 @@ Unicode, без lookaround і backreferences. Усі патерни застос
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import tempfile
-from collections.abc import Iterable
+import threading
+from collections.abc import Callable, Iterable
 from pathlib import Path
 
 import polars as pl
@@ -18,9 +20,17 @@ import yaml
 CASE_INSENSITIVE = "(?i)"
 # Значення без характеристики. Ключ у patterns.yml для «значення немає».
 EMPTY_VALUE = ""
+# Довший патерн майже завжди копія рядка (митна декларація), а не ознака значення.
+MAX_PATTERN_CHARS = 80
+BULKY_PATTERN_MESSAGE = (
+    "pattern копіює рядок або довший за 80 символів. Залиш лише сталу ознаку "
+    "(слова самого рішення / еквівалентні написання), без хімії, виробника, "
+    "кількості та інших характеристик."
+)
 
 _LEADING_CI_FLAG = re.compile(r"^(?:\(\?i\))+")
 _HAS_DIGIT = re.compile(r"\d")
+_REGEX_META = re.compile(r"([\\.+*?()|\[\]{}^$#&~-])")
 
 
 class PatternError(ValueError):
@@ -36,9 +46,29 @@ def full_pattern(pattern: str) -> str:
     return CASE_INSENSITIVE + clean_pattern(pattern)
 
 
+def escape_literal(text: str) -> str:
+    """Екранує текст як літерал Rust regex (той самий набір метасимволів, що в Polars)."""
+    return _REGEX_META.sub(r"\\\1", text)
+
+
+def pattern_body(pattern: str) -> str:
+    """Тіло патерна без зовнішніх ^…$ (для оцінки, чи це копія рядка)."""
+    body = clean_pattern(pattern)
+    if body.startswith("^"):
+        body = body[1:]
+    if body.endswith("$") and not body.endswith(r"\$"):
+        body = body[:-1]
+    return body
+
+
+def is_bulky_pattern(pattern: str) -> bool:
+    """Патерн занадто довгий, щоб бути ознакою значення — типово копія всього опису."""
+    return len(pattern_body(pattern)) > MAX_PATTERN_CHARS
+
+
 def literal_pattern(text: str) -> str:
-    """Патерн повного точного збігу з рядком (запасний варіант, коли LLM не дала придатного)."""
-    return "^" + re.sub(r"([\\.+*?()|\[\]{}^$#&~-])", r"\\\1", text) + "$"
+    """Патерн повного точного збігу з рядком (лише короткі рядки або підтверджена відсутність)."""
+    return "^" + escape_literal(text) + "$"
 
 
 def check_pattern(pattern: str) -> None:
@@ -59,10 +89,184 @@ def match_mask(texts: pl.Series, pattern: str) -> pl.Series:
     return texts.str.contains(full_pattern(pattern)).fill_null(False)
 
 
+# Шаблон значення: `{}` замінюється числом, яке захоплює єдина група `(…)` патерна
+# («{} mm» + `(\d+)x\d+x\d+\s*mm`). Один патерн закриває всі рядки з такою ознакою.
+VALUE_SLOT = "{}"
+_NUMBER_TEXT = re.compile(r"^\d+(?:[.,]\d+)?$")
+
+
+def is_template(value: str) -> bool:
+    return VALUE_SLOT in value
+
+
+def canonical_number(raw: str | None) -> str | None:
+    """«050» → «50», «7,50» → «7.5»: одне число в одному написанні; не число — None."""
+    if raw is None or not _NUMBER_TEXT.match(raw.strip()):
+        return None
+    whole, _, fraction = raw.strip().replace(",", ".").partition(".")
+    whole = whole.lstrip("0") or "0"
+    fraction = fraction.rstrip("0")
+    return f"{whole}.{fraction}" if fraction else whole
+
+
+def _capturing_opens(pattern: str) -> list[int]:
+    """Позиції `(` груп, що захоплюють текст (`(…)`, `(?P<x>…)`), без `(?:…)` і класів `[…]`."""
+    opens: list[int] = []
+    i, in_class = 0, False
+    while i < len(pattern):
+        char = pattern[i]
+        if char == "\\":
+            i += 2
+            continue
+        if in_class:
+            in_class = char != "]"
+        elif char == "[":
+            in_class = True
+            if pattern[i + 1 : i + 2] == "^":
+                i += 1
+            if pattern[i + 1 : i + 2] == "]":
+                i += 1
+        elif char == "(":
+            rest = pattern[i + 1 : i + 4]
+            if not rest.startswith("?") or (rest.startswith(("?P<", "?<")) and rest[2:3] not in ("=", "!")):
+                opens.append(i)
+        i += 1
+    return opens
+
+
+def capture_groups(pattern: str) -> int:
+    return len(_capturing_opens(pattern))
+
+
+def _capture_span(pattern: str) -> tuple[int, int] | None:
+    """Межі першої групи, що захоплює: від `(` до парної `)` включно."""
+    opens = _capturing_opens(pattern)
+    if not opens:
+        return None
+    start = opens[0]
+    depth, i, in_class = 0, start, False
+    while i < len(pattern):
+        char = pattern[i]
+        if char == "\\":
+            i += 2
+            continue
+        if in_class:
+            in_class = char != "]"
+        elif char == "[":
+            in_class = True
+        elif char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+            if depth == 0:
+                return start, i + 1
+        i += 1
+    return None
+
+
+def without_capture(pattern: str) -> str:
+    """Патерн без першої групи, що захоплює: контекст навколо числа."""
+    span = _capture_span(pattern)
+    if span is None:
+        return pattern
+    return pattern[: span[0]] + " " + pattern[span[1] :]
+
+
+_OPEN_DIGITS = re.compile(r"(?<!\\)\\d(?:[+*]|\{\d*,\d*\})")
+
+
+def narrow_digits(pattern: str, text: str) -> str | None:
+    """Відкриті `\\d+` навколо групи → стільки цифр, скільки їх у цьому місці рядка.
+
+    `\\d+x\\d+x(\\d+)` на «1000x600x50» → `\\d{4}x\\d{3}x(\\d+)`: шаблон лишається загальним
+    для свого запису розміру, але не бере довжину в записі «50x550x1200». None — нічого звужувати."""
+    span = _capture_span(pattern)
+    if span is None:
+        return None
+    tokens = [m for m in _OPEN_DIGITS.finditer(pattern) if not span[0] <= m.start() < span[1]]
+    if not tokens:
+        return None
+    probe, last = [], 0
+    for m in tokens:
+        head = pattern[last : m.start()]
+        if last <= span[0] < m.start():
+            head = head[: span[0] - last] + "(?:" + head[span[0] - last + 1 :]
+        probe.append(head + "(" + m.group(0) + ")")
+        last = m.end()
+    tail = pattern[last:]
+    if last <= span[0]:
+        tail = tail[: span[0] - last] + "(?:" + tail[span[0] - last + 1 :]
+    try:
+        found = re.search("".join(probe) + tail, text, re.IGNORECASE)
+    except re.error:
+        return None
+    if found is None:
+        return None
+    narrowed, last = [], 0
+    for m, digits in zip(tokens, found.groups(), strict=True):
+        narrowed.append(pattern[last : m.start()] + rf"\d{{{len(digits)}}}")
+        last = m.end()
+    return "".join(narrowed) + pattern[last:]
+
+
+# Латиниця й кирилиця, що виглядають однаково: модель часто пише `x` там, де в описі «х».
+_TWINS = ("aа", "cс", "eе", "hн", "iі", "kк", "mм", "oо", "pр", "tт", "xх", "yу")
+_CONFUSABLE = {a: b for pair in _TWINS for a, b in (pair, pair[::-1])}
+
+
+def fold_confusables(pattern: str, text: str) -> str | None:
+    """Патерн, що не збігся з рядком лише через латиницю/кирилицю-двійників, — з класами `[xх]`.
+
+    Пари додаються по одній, доки патерн не збіжеться; None — не допомогло."""
+    present = [char for char in dict.fromkeys(pattern.casefold()) if char in _CONFUSABLE]
+    row = pl.Series([text])
+    folded: set[str] = set()
+    for char in present:
+        folded.add(char)
+        candidate = _fold_chars(pattern, folded)
+        try:
+            check_pattern(candidate)
+        except PatternError:
+            return None
+        if match_mask(row, candidate)[0]:
+            return candidate
+    return None
+
+
+def _fold_chars(pattern: str, chars: set[str]) -> str:
+    out, i, in_class = [], 0, False
+    while i < len(pattern):
+        char = pattern[i]
+        if char == "\\":
+            out.append(pattern[i : i + 2])
+            i += 2
+            continue
+        twin = _CONFUSABLE.get(char.casefold()) if char.casefold() in chars else None
+        if in_class:
+            in_class = char != "]"
+            out.append(char + twin if twin and in_class else char)
+        elif char == "[":
+            in_class = True
+            out.append(char)
+        elif twin:
+            out.append(f"[{char}{twin}]")
+        else:
+            out.append(char)
+        i += 1
+    return "".join(out)
+
+
 def extract_values(texts: pl.Series, pattern: str, value: str) -> pl.Series:
-    """Повертає серію, де рядкам зі збігом `pattern` присвоєно `value`, іншим — null."""
+    """Значення правила для кожного рядка: `value` (або число з групи для шаблону) / null."""
     mask = match_mask(texts, pattern)
-    return pl.select(pl.when(mask).then(pl.lit(value)).otherwise(None)).to_series()
+    if not is_template(value):
+        return pl.select(pl.when(mask).then(pl.lit(value)).otherwise(None)).to_series()
+    captured = texts.str.extract(full_pattern(pattern), 1)
+    filled = [
+        value.replace(VALUE_SLOT, number, 1) if hit and (number := canonical_number(raw)) else None
+        for hit, raw in zip(mask.to_list(), captured.to_list(), strict=True)
+    ]
+    return pl.Series("value", filled, dtype=pl.String)
 
 
 def has_digits(value: str) -> bool:
@@ -158,6 +362,7 @@ class ValuePatterns:
     def __init__(self, path: Path) -> None:
         self.path = path
         self.data: dict[str, dict[str, list[str]]] = {}
+        self._lock = threading.Lock()
 
     def load(self) -> ValuePatterns:
         raw = _read_yaml(self.path)
@@ -182,19 +387,141 @@ class ValuePatterns:
     def rules(self, field: str) -> list[tuple[str, str]]:
         """Пари (патерн, значення). Конкретні значення спершу, порожнє — наприкінці.
         Переможець визначається не порядком, а однозначністю збігу (див. parsing.replay)."""
-        pairs = [(p, v) for v, patterns in self.data.get(field, {}).items() for p in patterns]
+        with self._lock:
+            pairs = [(p, v) for v, patterns in self.data.get(field, {}).items() for p in patterns]
         return [r for r in pairs if r[1] != EMPTY_VALUE] + [r for r in pairs if r[1] == EMPTY_VALUE]
+
+    def known_values(self, field: str) -> list[str]:
+        with self._lock:
+            values = self.data.get(field, {})
+            return [value for value in values if value != EMPTY_VALUE and not is_template(value)]
 
     def add(self, field: str, value: str, pattern: str) -> None:
         cleaned = clean_pattern(pattern)
-        patterns = self.data.setdefault(field, {}).setdefault(value, [])
-        if cleaned not in patterns:
-            patterns.append(cleaned)
-        self.save()
+        with self._lock:
+            patterns = self.data.setdefault(field, {}).setdefault(value, [])
+            if cleaned not in patterns:
+                patterns.append(cleaned)
+            _atomic_write(self.path, self.data)
 
     def clear(self, field: str) -> None:
-        self.data.pop(field, None)
-        self.save()
+        with self._lock:
+            self.data.pop(field, None)
+            _atomic_write(self.path, self.data)
+
+    def drop_values(self, field: str, keep: Callable[[str], bool]) -> list[str]:
+        """Прибирає значення, яких більше не дозволяє конфіг; повертає їх."""
+        with self._lock:
+            by_value = self.data.get(field, {})
+            dropped = [value for value in by_value if not keep(value)]
+            for value in dropped:
+                del by_value[value]
+            if dropped:
+                _atomic_write(self.path, self.data)
+        return dropped
 
     def save(self) -> None:
-        _atomic_write(self.path, self.data)
+        with self._lock:
+            _atomic_write(self.path, self.data)
+
+
+# ── Рішення для окремих рядків ───────────────────────────────────────────────
+
+FILTER_SECTION = "filter"
+FIELDS_SECTION = "fields"
+
+
+def row_key(text: str) -> str:
+    """Стабільний короткий ключ опису (замість копії довгої декларації у yaml)."""
+    return hashlib.sha1(text.encode("utf-8")).hexdigest()[:16]
+
+
+def row_keys(texts: pl.Series) -> pl.Series:
+    return pl.Series("row_key", [row_key(t) for t in texts.to_list()], dtype=pl.String)
+
+
+class RowMarks:
+    """rows.yml: рішення, що стосуються лише одного точного опису, — за хешем, а не regex.
+
+    `filter: {include|exclude: [хеш]}` — точний збіг, коли патерн моделі непридатний;
+    `fields: {характеристика: {значення: [хеш]}}` — «значення немає» для цього рядка.
+    `path=None` — лише в пам'яті (тести, виклики без проєкту)."""
+
+    def __init__(self, path: Path | None) -> None:
+        self.path = path
+        self.data: dict[str, dict] = {FILTER_SECTION: {}, FIELDS_SECTION: {}}
+
+    def load(self) -> RowMarks:
+        raw = _read_yaml(self.path) if self.path else None
+        self.data = {FILTER_SECTION: {}, FIELDS_SECTION: {}}
+        if raw is None:
+            return self
+        if not isinstance(raw, dict):
+            raise PatternError(f"{self.path}: очікується словник filter / fields")
+        decisions = raw.get(FILTER_SECTION) or {}
+        fields = raw.get(FIELDS_SECTION) or {}
+        if not isinstance(decisions, dict) or not isinstance(fields, dict):
+            raise PatternError(f"{self.path}: filter і fields мають бути словниками")
+        self.data[FILTER_SECTION] = {str(k): _hashes(v, self.path) for k, v in decisions.items()}
+        for field, by_value in fields.items():
+            if not isinstance(by_value, dict):
+                raise PatternError(f"{self.path}: fields/{field!r} має бути словником «значення → хеші»")
+            self.data[FIELDS_SECTION][str(field)] = {
+                (EMPTY_VALUE if v is None else str(v)): _hashes(h, self.path) for v, h in by_value.items()
+            }
+        return self
+
+    def filter_keys(self, decision: str) -> set[str]:
+        return set(self.data[FILTER_SECTION].get(decision, []))
+
+    def field_keys(self, field: str, value: str = EMPTY_VALUE) -> set[str]:
+        return set(self.data[FIELDS_SECTION].get(field, {}).get(value, []))
+
+    def field_marks(self, field: str) -> dict[str, set[str]]:
+        """Значення → хеші рядків для поля (порожнє значення — «значення немає»)."""
+        return {value: set(keys) for value, keys in self.data[FIELDS_SECTION].get(field, {}).items()}
+
+    def add_filter(self, decision: str, text: str) -> None:
+        self._append(self.data[FILTER_SECTION].setdefault(decision, []), text)
+
+    def add_field(self, field: str, text: str, value: str = EMPTY_VALUE) -> None:
+        by_value = self.data[FIELDS_SECTION].setdefault(field, {})
+        self._append(by_value.setdefault(value, []), text)
+
+    def clear_filter(self) -> None:
+        self.data[FILTER_SECTION] = {}
+        self.save()
+
+    def clear_field(self, field: str) -> None:
+        self.data[FIELDS_SECTION].pop(field, None)
+        self.save()
+
+    def drop_field_values(self, field: str, keep: Callable[[str], bool]) -> list[str]:
+        by_value = self.data[FIELDS_SECTION].get(field, {})
+        dropped = [value for value in by_value if not keep(value)]
+        for value in dropped:
+            del by_value[value]
+        if dropped:
+            self.save()
+        return dropped
+
+    def save(self) -> None:
+        if self.path is not None:
+            _atomic_write(self.path, self.data)
+
+    def _append(self, keys: list[str], text: str) -> None:
+        key = row_key(text)
+        if key not in keys:
+            keys.append(key)
+        self.save()
+
+
+def _hashes(raw: object, source: Path | None) -> list[str]:
+    if not isinstance(raw, list) or not all(isinstance(h, str) for h in raw):
+        raise PatternError(f"{source}: очікується список хешів рядків")
+    return list(dict.fromkeys(raw))
+
+
+def is_literal_pattern(pattern: str) -> bool:
+    """Патерн точного збігу з рядком (`^…$`), як його будує literal_pattern."""
+    return pattern.startswith("^") and pattern.endswith("$") and not pattern.endswith(r"\$")

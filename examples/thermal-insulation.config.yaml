@@ -1,0 +1,29 @@
+# Приклад конфігу ринку. Аналітик заповнює його перед запуском `adn customs ...`.
+#
+# adn customs filter  thermal-insulation --config examples/thermal-insulation.config.yaml --file data/input/<файл>.xlsx
+# adn customs split   thermal-insulation --config examples/thermal-insulation.config.yaml --file data/input/<файл>.xlsx
+# adn customs parse   thermal-insulation --config examples/thermal-insulation.config.yaml --file data/input/<файл>.xlsx
+
+name: Теплоізоляційні матеріали
+
+description: |
+  Теплоізоляція для будівництва: мінеральна (кам’яна, базальтова) вата, скловата,
+  пінополістирол (EPS) та екструдований пінополістирол (XPS) — плити, рулони, циліндри,
+  задувна вата. Не входять PIR / PUR, сендвіч-панелі, підкладки під підлогу та вироби,
+  де ізоляція лише частина іншого товару.
+
+fields:
+  "тип":
+    values: ["SW", "SW (BTV/BSTV)", "GW", "EPS", "XPS"]
+    hint: "SW — мінеральна вата, SW (BTV/BSTV) — тонке базальтове волокно, GW — скловата"
+  "форма":
+    values: ["slab", "roll", "cylinder", "Blowing wool"]
+    hint: "плита, рулон, циліндр, задувна вата"
+  "Brand": "марка виробника, не назва лінійки і не торговець"
+  "Subbrand": "лінійка продукту в межах марки, без товщини"
+  "товщина":
+    type: measure
+    hint: "товщина в мм, наприклад «100 мм»"
+  "густина":
+    type: measure
+    hint: "густина в кг/м³, наприклад «35 кг/м³»"

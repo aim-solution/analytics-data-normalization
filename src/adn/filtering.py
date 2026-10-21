@@ -20,12 +20,17 @@ from adn.engine import (
 from adn.llm import LLMClient
 from adn.prompts import filter_system
 from adn.rules import (
+    BULKY_PATTERN_MESSAGE,
     PatternError,
     PatternList,
+    RowMarks,
     check_pattern,
     clean_pattern,
+    is_bulky_pattern,
+    is_literal_pattern,
     literal_pattern,
     match_mask,
+    row_keys,
 )
 from adn.schemas import FilterAnswer, ResponseError
 
@@ -44,6 +49,8 @@ class FilterStats:
     uniques: int
     include_patterns: int
     exclude_patterns: int
+    exact_rows: int = 0  # рішень для окремих довгих рядків (rows.yml)
+    stale: int = 0  # збережених точних збігів, що не знаходять жодного рядка
 
 
 @dataclass(frozen=True)
@@ -52,14 +59,35 @@ class FilterResult:
     stats: FilterStats
 
 
-def replay(catalog: Catalog, include: PatternList, exclude: PatternList) -> Ledger:
-    """Рішення — чиста функція від файлів патернів. Exclude сильніший за include."""
+def replay(
+    catalog: Catalog, include: PatternList, exclude: PatternList, marks: RowMarks | None = None
+) -> Ledger:
+    """Рішення — чиста функція від файлів патернів і rows.yml. Exclude сильніший за include."""
     ledger = Ledger(catalog)
+    keys = row_keys(ledger.texts) if marks is not None else None
     for pattern in exclude.items:
         ledger.settle(match_mask(ledger.texts, pattern), EXCLUDE, overwrite=True)
+    if keys is not None and marks is not None:
+        ledger.settle(keys.is_in(list(marks.filter_keys(EXCLUDE))), EXCLUDE, overwrite=True)
     for pattern in include.items:
         ledger.settle(match_mask(ledger.texts, pattern), INCLUDE)
+    if keys is not None and marks is not None:
+        ledger.settle(keys.is_in(list(marks.filter_keys(INCLUDE))), INCLUDE)
     return ledger
+
+
+def stale_exact(catalog: Catalog, include: PatternList, exclude: PatternList, marks: RowMarks) -> int:
+    """Точні збіги (`^…$` і хеші), що не знаходять жодного рядка: змінилась нормалізація тексту."""
+    texts = catalog.texts
+    stale = sum(
+        1
+        for pattern in (*include.items, *exclude.items)
+        if is_literal_pattern(pattern) and not match_mask(texts, pattern).any()
+    )
+    present = set(row_keys(texts).to_list())
+    for decision in (INCLUDE, EXCLUDE):
+        stale += len(marks.filter_keys(decision) - present)
+    return stale
 
 
 def filter_rows(
@@ -71,9 +99,12 @@ def filter_rows(
     exclude: PatternList,
     options: LoopOptions,
     on_step: StepCallback | None = None,
+    marks: RowMarks | None = None,
 ) -> FilterResult:
-    catalog = build_catalog(frame, column)
-    ledger = replay(catalog, include, exclude)
+    marks = marks if marks is not None else RowMarks(None)
+    catalog = build_catalog(frame, column, catalog_key=options.catalog_key)
+    stale = stale_exact(catalog, include, exclude, marks)
+    ledger = replay(catalog, include, exclude, marks)
     system = filter_system(config)
     start_calls = llm.usage.calls
 
@@ -85,10 +116,14 @@ def filter_rows(
             llm,
             system=system,
             text=text,
-            similar=ledger.similar(idx, options.examples),
+            similar=ledger.similar(
+                idx, options.examples, prompt_chars=options.prompt_chars, clip_mode=options.clip_mode
+            ),
             schema=FilterAnswer,
             validate=lambda a, t=text: _validate(a, t, ledger),
             retries=options.retries,
+            prompt_chars=options.prompt_chars,
+            clip_mode=options.clip_mode,
         )
         answer, kind, note = asked.answer, "", ""
         partial = asked.partial
@@ -109,14 +144,21 @@ def filter_rows(
 
         store, decision = (include, INCLUDE) if answer.include else (exclude, EXCLUDE)
         cleaned = clean_pattern(answer.pattern)
-        store.add(cleaned)
-        newly = ledger.settle(match_mask(ledger.texts, cleaned), decision, overwrite=not answer.include)
+        if kind == "fallback" and is_bulky_pattern(cleaned):
+            # Копію довгої декларації не пишемо як regex: рішення — лише для цього рядка.
+            marks.add_filter(decision, text)
+            hit = ledger.texts == text
+            cleaned = f"rows.yml#{decision}"
+        else:
+            store.add(cleaned)
+            hit = match_mask(ledger.texts, cleaned)
+        newly = ledger.settle(hit, decision, overwrite=not answer.include)
         shown_value = None if kind == "fallback" else decision
         _emit(on_step, llm, ledger, kind or decision, cleaned, shown_value, newly, note=note)
 
     # Фінальні рішення — з файлів патернів (повторюваний результат без LLM).
-    final = replay(catalog, include, exclude)
-    return _finish(frame, catalog, final, include, exclude)
+    final = replay(catalog, include, exclude, marks)
+    return _finish(frame, catalog, final, include, exclude, marks, stale)
 
 
 def _validate(answer: FilterAnswer, text: str, ledger: Ledger) -> FilterAnswer:
@@ -126,6 +168,8 @@ def _validate(answer: FilterAnswer, text: str, ledger: Ledger) -> FilterAnswer:
         raise ResponseError(str(exc)) from exc
     if not match_mask(pl.Series([text]), answer.pattern)[0]:
         raise ResponseError("патерн не збігається з наданим рядком (ROW)")
+    if is_bulky_pattern(answer.pattern):
+        raise ResponseError(BULKY_PATTERN_MESSAGE)
     hit = match_mask(ledger.texts, answer.pattern)
     decision = INCLUDE if answer.include else EXCLUDE
     verdict = pl.select(pl.when(hit).then(pl.lit(decision)).otherwise(None)).to_series()
@@ -180,6 +224,8 @@ def _finish(
     ledger: Ledger,
     include: PatternList,
     exclude: PatternList,
+    marks: RowMarks,
+    stale: int,
 ) -> FilterResult:
     decisions = pl.DataFrame({"key": ledger.texts, "decision": ledger.values})
     joined = catalog.keys.to_frame().join(decisions, on="key", how="left", maintain_order="left")
@@ -210,5 +256,7 @@ def _finish(
             uniques=len(catalog.texts),
             include_patterns=len(include.items),
             exclude_patterns=len(exclude.items),
+            exact_rows=sum(len(marks.filter_keys(d)) for d in (INCLUDE, EXCLUDE)),
+            stale=stale,
         ),
     )

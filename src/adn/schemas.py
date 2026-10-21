@@ -4,17 +4,53 @@ from __future__ import annotations
 
 import json
 import re
-from typing import TypeVar
+from typing import Literal, TypeVar
 
 from pydantic import BaseModel, ConfigDict, ValidationError, field_validator, model_validator
+
+JSON_ERROR_PREFIX = "невалідний JSON"
 
 
 class ResponseError(ValueError):
     """Відповідь LLM не пройшла валідацію. Текст помилки повертається моделі для виправлення."""
 
 
+class RecheckRequest(ResponseError):
+    """Відповідь коректна, але її варто перепитати один раз. Не витрачає семантичні retries."""
+
+
+def is_json_error(message: str | None) -> bool:
+    """Обрізаний або порожній JSON — збій генерації, не семантична помилка патерна."""
+    if not message:
+        return False
+    return message.startswith(JSON_ERROR_PREFIX) or message.startswith("порожня відповідь")
+
+
+def _json_invalid_detail(exc: ValidationError) -> str | None:
+    for err in exc.errors():
+        if err.get("type") != "json_invalid":
+            continue
+        ctx = err.get("ctx") or {}
+        detail = ctx.get("error") or err.get("msg")
+        return str(detail) if detail else "синтаксична помилка"
+    return None
+
+
 def _blank_to_none(value: object) -> object:
     return None if isinstance(value, str) and not value.strip() else value
+
+
+# Модель пише regex `\b` у JSON без подвоєння зворотної риски, і JSON читає його як backspace
+# (U+0008): патерн тоді не збігається ні з чим. У тексті описів цих символів не буває.
+_JSON_ESCAPES = {"\b": r"\b", "\f": r"\f"}
+
+
+def _restore_regex(value: object) -> object:
+    if not isinstance(value, str):
+        return value
+    for char, escape in _JSON_ESCAPES.items():
+        value = value.replace(char, escape)
+    return _blank_to_none(value)
 
 
 class FilterAnswer(BaseModel):
@@ -25,7 +61,7 @@ class FilterAnswer(BaseModel):
     include_pattern: str | None = None
     exclude_pattern: str | None = None
 
-    _blank = field_validator("include_pattern", "exclude_pattern", mode="before")(_blank_to_none)
+    _blank = field_validator("include_pattern", "exclude_pattern", mode="before")(_restore_regex)
 
     @model_validator(mode="after")
     def _exactly_one(self) -> FilterAnswer:
@@ -51,6 +87,40 @@ class ExtractAnswer(BaseModel):
     value: str | None = None
 
     _blank = field_validator("value", mode="before")(_blank_to_none)
+    _regex = field_validator("pattern", mode="before")(_restore_regex)
+
+
+class VerifyAnswer(BaseModel):
+    """parse: номери рядків вибірки, де шаблон узяв не те число (порожньо — усе правильно)."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    wrong: list[int] = []
+
+
+class SplitItem(BaseModel):
+    """split: один товар декларації — маркер початку (дослівно з рядка) і його кількість."""
+
+    model_config = ConfigDict(extra="ignore", str_strip_whitespace=True)
+
+    start: str
+    target: bool
+    quantity: float | None = None
+    unit: Literal["m3", "m2", "pcs", "kg"] | None = None
+    thickness_mm: float | None = None
+
+    _blank = field_validator("unit", mode="before")(_blank_to_none)
+
+
+class SplitAnswer(BaseModel):
+    """split: товари рядка по порядку і початок спільного «хвоста» (виробник, ТУ, країна)."""
+
+    model_config = ConfigDict(extra="ignore", str_strip_whitespace=True)
+
+    items: list[SplitItem]
+    footer_start: str | None = None
+
+    _blank = field_validator("footer_start", mode="before")(_blank_to_none)
 
 
 _FENCE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
@@ -67,9 +137,12 @@ def parse_answer(model: type[M], raw: str) -> M:
     try:
         return model.model_validate_json(text)
     except ValidationError as exc:
+        json_detail = _json_invalid_detail(exc)
+        if json_detail:
+            raise ResponseError(f"{JSON_ERROR_PREFIX}: {json_detail}") from exc
         details = "; ".join(
             f"{'.'.join(map(str, e['loc'])) or 'відповідь'}: {e['msg']}" for e in exc.errors()
         )
         raise ResponseError(details) from exc
     except json.JSONDecodeError as exc:
-        raise ResponseError(f"невалідний JSON: {exc}") from exc
+        raise ResponseError(f"{JSON_ERROR_PREFIX}: {exc.msg}") from exc

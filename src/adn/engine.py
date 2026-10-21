@@ -19,15 +19,27 @@ from rapidfuzz import fuzz, process
 
 from adn.llm import LLMClient
 from adn.prompts import row_prompt
-from adn.schemas import ResponseError, parse_answer
+from adn.schemas import RecheckRequest, ResponseError, is_json_error, parse_answer
 
 MAX_SIMILAR_POOL = 20_000  # скільки незакритих рядків порівнювати при пошуку «схожих»
 MAX_PROMPT_CHARS = 500
+JSON_RETRIES = 2  # обрізаний JSON не витрачає семантичні retries (customs має retries=1)
+RECHECKS = 1  # повторна перевірка value=null на закритому полі — теж окремо
 
 
 class PickStrategy(StrEnum):
     FIRST = "first"  # перший незакритий рядок файлу (за специфікацією)
     FREQUENT = "frequent"  # найчастіший незакритий опис — більше рядків за виклик
+
+
+class CatalogKey(StrEnum):
+    FULL = "full"  # унікальність — увесь нормалізований опис
+    STABLE = "stable"  # той самий товар без обсягу поставки та реєстраційного номера
+
+
+class ClipMode(StrEnum):
+    HEAD = "head"  # початок тексту (короткі описи)
+    ENDS = "ends"  # початок і кінець (довгі декларації: шапка + марка в хвості)
 
 
 @dataclass(frozen=True)
@@ -36,6 +48,9 @@ class LoopOptions:
     examples: int = 4  # скільки «схожих» незакритих рядків показати моделі
     pick: PickStrategy = PickStrategy.FREQUENT
     retries: int = 2  # повторні спроби після відповіді, що не пройшла валідацію
+    prompt_chars: int = MAX_PROMPT_CHARS  # скільки символів опису бачить модель (збіг патерна — повний текст)
+    catalog_key: CatalogKey = CatalogKey.FULL
+    clip_mode: ClipMode = ClipMode.HEAD
 
 
 @dataclass(frozen=True)
@@ -65,6 +80,49 @@ def normalize(texts: pl.Series) -> pl.Series:
     return texts.cast(pl.String).fill_null("").str.replace_all(r"\s+", " ").str.strip_chars()
 
 
+# Обсяг поставки — число з одиницею кількості — не ознака товару. Числа з одиницями розміру
+# чи інших характеристик не чіпаємо. Лише загальні одиниці: жодних слів конкретного ринку.
+_GENERIC_UNITS = (
+    r"шт\.?",
+    r"піддон\w*",
+    r"упак\w*",
+    r"pcs\.?",
+    r"m3",
+    r"m²",
+    r"m2",
+    r"м\.?\s*куб\.?",
+    r"м\.?\s*кв\.?",
+    r"м3",
+    r"м³",
+    r"м2",
+    r"м²",
+    r"кв\.?\s*м",
+)
+
+
+_SHIPMENT_QTY = rf"(?i)\d+(?:[.,]\d+)?\s*(?:{'|'.join(_GENERIC_UNITS)})(?:\b|$)"
+
+
+# Ключове слово — окреме слово, а номер — сегменти з цифрою через «./:» (необов'язковий
+# буквений префікс «В.»): «тумба», «turn», «lotus» лишаються, і наступне слово після
+# «ПАРТІЇ: 3808.» теж.
+_ID_SEGMENT = r"[\w-]*\d[\w-]*"
+_REGISTRY_ID = (
+    r"(?i)\b(?:парті[їяіи]\w*|batch|lot|арт(?:икул)?|ту(?:\s+у)?|tu)\b\.?\s*[:№#]?\s*"
+    rf"(?:[^\W\d_]{{1,3}}\.\s*)?{_ID_SEGMENT}(?:[./:]{_ID_SEGMENT})*"
+)
+
+
+def stabilize(texts: pl.Series) -> pl.Series:
+    """Ключ унікальності без обсягу поставки та реєстраційного номера рядка."""
+    return (
+        texts.str.replace_all(_SHIPMENT_QTY, " ")
+        .str.replace_all(_REGISTRY_ID, " ")
+        .str.replace_all(r"\s+", " ")
+        .str.strip_chars()
+    )
+
+
 @dataclass(frozen=True)
 class Catalog:
     keys: pl.Series  # по рядку файлу: нормалізований опис ("" — порожній або поза областю)
@@ -76,8 +134,15 @@ class Catalog:
         return int(self.counts.sum() or 0)
 
 
-def build_catalog(frame: pl.DataFrame, column: str, scope: pl.Series | None = None) -> Catalog:
+def build_catalog(
+    frame: pl.DataFrame,
+    column: str,
+    scope: pl.Series | None = None,
+    catalog_key: CatalogKey = CatalogKey.FULL,
+) -> Catalog:
     keys = normalize(frame[column]).alias("key")
+    if catalog_key is CatalogKey.STABLE:
+        keys = stabilize(keys).alias("key")
     if scope is not None:
         keys = pl.select(pl.when(scope).then(keys).otherwise(pl.lit(""))).to_series().alias("key")
     uniques = keys.to_frame().filter(pl.col("key") != "").group_by("key", maintain_order=True).len()
@@ -116,7 +181,14 @@ class Ledger:
         weights = self.counts.zip_with(pending, pl.Series([-1] * len(self.counts)))
         return int(weights.arg_max())  # type: ignore[arg-type]
 
-    def similar(self, idx: int, limit: int) -> list[str]:
+    def similar(
+        self,
+        idx: int,
+        limit: int,
+        *,
+        prompt_chars: int = MAX_PROMPT_CHARS,
+        clip_mode: ClipMode = ClipMode.HEAD,
+    ) -> list[str]:
         """Незакриті рядки, найбільш схожі на цільовий (контекст, щоб патерн узагальнювався)."""
         if limit <= 0:
             return []
@@ -127,7 +199,9 @@ class Ledger:
         hits = process.extract(
             target, pool.to_list(), scorer=fuzz.token_set_ratio, limit=limit + 1, score_cutoff=40
         )
-        return [clip(text) for text, _score, _i in hits if text != target][:limit]
+        return [clip(text, prompt_chars, mode=clip_mode) for text, _score, _i in hits if text != target][
+            :limit
+        ]
 
     # -- зміни
     def settle(self, hit: pl.Series, value: str, *, overwrite: bool = False) -> tuple[int, int]:
@@ -164,14 +238,23 @@ class Ledger:
         fresh = writable & ~self.settled
         self.values = values.zip_with(writable, self.values).alias("value")
         self.settled = (self.settled | writable).alias("settled")
-        self.weak = pl.select(
-            pl.when(writable).then(pl.lit(weak)).otherwise(self.weak)
-        ).to_series().alias("weak")
+        self.weak = (
+            pl.select(pl.when(writable).then(pl.lit(weak)).otherwise(self.weak)).to_series().alias("weak")
+        )
         return int(fresh.sum()), int(self.counts.filter(fresh).sum() or 0)
 
 
-def clip(text: str, limit: int = MAX_PROMPT_CHARS) -> str:
-    return text if len(text) <= limit else text[: limit - 1] + "…"
+def clip(text: str, limit: int = MAX_PROMPT_CHARS, mode: ClipMode = ClipMode.HEAD) -> str:
+    if len(text) <= limit:
+        return text
+    mark = "…"
+    if mode is ClipMode.ENDS and limit > len(mark) + 1:
+        usable = limit - len(mark)
+        tail = max(usable // 2, 1)
+        head = usable - tail
+        if head >= 1:
+            return text[:head] + mark + text[-tail:]
+    return text[: limit - 1] + mark
 
 
 # ── Виклик LLM з валідацією ──────────────────────────────────────────────────
@@ -185,6 +268,7 @@ class Asked(Generic[T]):
     answer: T | None  # пройшла всі перевірки
     partial: BaseModel | None  # розібрана за схемою, але відхилена перевіркою
     error: str | None
+    calls: int = 0  # скільки generate зроблено в цій спробі (ліміт max_calls на поле, не на файл)
 
 
 def ask(
@@ -197,17 +281,47 @@ def ask(
     validate: Callable[[Any], T],
     retries: int,
     known_values: Sequence[str] = (),
+    prompt_chars: int = MAX_PROMPT_CHARS,
+    clip_mode: ClipMode = ClipMode.HEAD,
+    max_output_tokens: int | None = None,
 ) -> Asked[T]:
-    """Питає модель; відповідь, що не пройшла валідацію, повертається їй з поясненням помилки."""
+    """Питає модель; відповідь, що не пройшла валідацію, повертається їй з поясненням помилки.
+
+    Обрізаний JSON і прохання перепитати (RecheckRequest) — окремі лічильники: це не хибний
+    патерн, тож вони не з'їдають семантичні retries (customs має retries=1).
+    """
     feedback: str | None = None
     partial: BaseModel | None = None
-    for _ in range(retries + 1):
-        prompt = row_prompt(clip(text), similar, feedback, known_values=known_values)
-        raw = llm.generate(system=system, prompt=prompt, schema=schema)
+    calls = 0
+    remaining = retries + 1
+    extra_json = JSON_RETRIES
+    extra_recheck = RECHECKS
+    while remaining > 0:
+        prompt = row_prompt(
+            clip(text, prompt_chars, mode=clip_mode), similar, feedback, known_values=known_values
+        )
+        raw = llm.generate(system=system, prompt=prompt, schema=schema, max_output_tokens=max_output_tokens)
+        calls += 1
         try:
             parsed = parse_answer(schema, raw)
-            partial = parsed
-            return Asked(answer=validate(parsed), partial=partial, error=None)
         except ResponseError as exc:
             feedback = str(exc)
-    return Asked(answer=None, partial=partial, error=feedback)
+            if is_json_error(feedback) and extra_json > 0:
+                extra_json -= 1
+                continue
+            remaining -= 1
+            continue
+        try:
+            return Asked(answer=validate(parsed), partial=parsed, error=None, calls=calls)
+        except RecheckRequest as exc:
+            partial = parsed
+            feedback = str(exc)
+            if extra_recheck > 0:
+                extra_recheck -= 1
+                continue
+            remaining -= 1
+        except ResponseError as exc:
+            partial = parsed
+            feedback = str(exc)
+            remaining -= 1
+    return Asked(answer=None, partial=partial, error=feedback, calls=calls)

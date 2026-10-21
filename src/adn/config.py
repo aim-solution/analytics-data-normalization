@@ -7,15 +7,20 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from enum import StrEnum
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 
 import yaml
 from pydantic import BaseModel, ConfigDict, StringConstraints, ValidationError, field_validator
 
 # Службові колонки, які ADN дописує у файл: з ними не можуть збігатися назви характеристик.
 INCLUDE_COLUMN = "include"
-RESERVED_COLUMNS = frozenset({INCLUDE_COLUMN})
+# split: один рядок декларації → запис на кожен товар ринку.
+ITEM_TEXT_COLUMN = "item_text"
+SPLIT_COLUMNS = ("source_row", "item_no", "item_count", "item_share", ITEM_TEXT_COLUMN, "split_status")
+RESERVED_COLUMNS = frozenset({INCLUDE_COLUMN, *SPLIT_COLUMNS})
+FIELD_TYPES = frozenset({"measure"})
 
 NonEmptyStr = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
@@ -24,18 +29,47 @@ class ConfigError(ValueError):
     """Помилка конфігу з людським поясненням."""
 
 
+class FieldKind(StrEnum):
+    TEXT = "text"
+    ENUM = "enum"
+    MEASURE = "measure"
+
+
+class MeasureDecl(BaseModel):
+    """Поле-вимір: одне число з одиницею з hint."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["measure"]
+    hint: NonEmptyStr
+
+
+class EnumDecl(BaseModel):
+    """Закритий перелік із правилом класифікації лише для цього поля (не роздуває інші промпти)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    values: list[NonEmptyStr]
+    hint: str = ""
+
+
 class FieldSpec(BaseModel):
-    """Характеристика товару: вільний опис або закритий перелік значень."""
+    """Характеристика товару: вільний опис, закритий перелік або вимір."""
 
     model_config = ConfigDict(frozen=True)
 
     name: str
+    kind: FieldKind = FieldKind.TEXT
     hint: str = ""
     values: tuple[str, ...] = ()
 
     @property
     def is_closed(self) -> bool:
-        return bool(self.values)
+        return self.kind == FieldKind.ENUM
+
+    @property
+    def is_measure(self) -> bool:
+        return self.kind == FieldKind.MEASURE
 
     def canonical(self, raw: str) -> str | None:
         """Значення зі списку (без урахування регістру) або None, якщо його там немає."""
@@ -48,33 +82,53 @@ class MarketConfig(BaseModel):
 
     name: NonEmptyStr
     description: NonEmptyStr
-    fields: dict[NonEmptyStr, NonEmptyStr | list[NonEmptyStr]] = {}
+    fields: dict[NonEmptyStr, NonEmptyStr | list[NonEmptyStr] | EnumDecl | MeasureDecl] = {}
 
-    @field_validator("fields")
+    @field_validator("fields", mode="before")
     @classmethod
-    def _check_fields(cls, value: dict[str, str | list[str]]) -> dict[str, str | list[str]]:
+    def _check_fields(cls, value: object) -> object:
+        if not isinstance(value, dict):
+            return value
         seen: set[str] = set()
         for name, spec in value.items():
+            if not isinstance(name, str):
+                continue
             key = name.casefold()
             if key in seen:
                 raise ValueError(f"характеристика {name!r} повторюється")
             seen.add(key)
-            if name.casefold() in RESERVED_COLUMNS:
+            if key in RESERVED_COLUMNS:
                 raise ValueError(f"назва {name!r} зарезервована під службову колонку")
-            if isinstance(spec, list):
-                if not spec:
+            values = spec.get("values") if isinstance(spec, dict) and "type" not in spec else spec
+            if isinstance(values, list):
+                if not values:
                     raise ValueError(f"{name!r}: перелік значень порожній")
-                if len({v.casefold() for v in spec}) != len(spec):
+                labels = [str(v) for v in values]
+                if len({v.casefold() for v in labels}) != len(labels):
                     raise ValueError(f"{name!r}: значення у переліку повторюються")
+            elif isinstance(spec, dict) and "values" not in spec:
+                kind = spec.get("type")
+                if kind not in FIELD_TYPES:
+                    allowed = ", ".join(sorted(FIELD_TYPES))
+                    raise ValueError(f"{name!r}: type має бути {allowed}")
+                if not str(spec.get("hint") or "").strip():
+                    raise ValueError(f"{name!r}: для type: {kind} потрібен hint")
         return value
 
     def field_specs(self) -> list[FieldSpec]:
-        return [
-            FieldSpec(name=name, values=tuple(spec))
-            if isinstance(spec, list)
-            else FieldSpec(name=name, hint=spec)
-            for name, spec in self.fields.items()
-        ]
+        specs: list[FieldSpec] = []
+        for name, spec in self.fields.items():
+            if isinstance(spec, list):
+                specs.append(FieldSpec(name=name, kind=FieldKind.ENUM, values=tuple(spec)))
+            elif isinstance(spec, EnumDecl):
+                specs.append(
+                    FieldSpec(name=name, kind=FieldKind.ENUM, hint=spec.hint, values=tuple(spec.values))
+                )
+            elif isinstance(spec, MeasureDecl):
+                specs.append(FieldSpec(name=name, kind=FieldKind.MEASURE, hint=spec.hint))
+            else:
+                specs.append(FieldSpec(name=name, kind=FieldKind.TEXT, hint=spec))
+        return specs
 
 
 def load_config(path: Path, *, require_fields: bool = False) -> MarketConfig:

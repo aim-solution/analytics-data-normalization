@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Protocol
 
 from pydantic import BaseModel
@@ -24,6 +25,7 @@ class Usage:
     thinking_tokens: int = 0
     cached_tokens: int = 0
     seconds: float = 0.0
+    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
 
     def add(
         self,
@@ -34,12 +36,13 @@ class Usage:
         cached_tokens: int = 0,
         seconds: float = 0.0,
     ) -> None:
-        self.calls += 1
-        self.input_tokens += input_tokens
-        self.output_tokens += output_tokens
-        self.thinking_tokens += thinking_tokens
-        self.cached_tokens += cached_tokens
-        self.seconds += seconds
+        with self._lock:
+            self.calls += 1
+            self.input_tokens += input_tokens
+            self.output_tokens += output_tokens
+            self.thinking_tokens += thinking_tokens
+            self.cached_tokens += cached_tokens
+            self.seconds += seconds
 
     def cost(self, price_input_1m: float, price_output_1m: float) -> float:
         """USD. «Роздуми» тарифікуються як вихідні токени; кеш не дисконтується (верхня оцінка)."""
@@ -53,7 +56,9 @@ class LLMClient(Protocol):
 
     def cost(self) -> float: ...
 
-    def generate(self, *, system: str, prompt: str, schema: type[BaseModel]) -> str:
+    def generate(
+        self, *, system: str, prompt: str, schema: type[BaseModel], max_output_tokens: int | None = None
+    ) -> str:
         """Повертає сирий JSON-текст відповіді (валідація — на боці викликача)."""
         ...
 
@@ -98,13 +103,15 @@ class GeminiClient:
     def cost(self) -> float:
         return self.usage.cost(self.settings.price_input_1m, self.settings.price_output_1m)
 
-    def generate(self, *, system: str, prompt: str, schema: type[BaseModel]) -> str:
+    def generate(
+        self, *, system: str, prompt: str, schema: type[BaseModel], max_output_tokens: int | None = None
+    ) -> str:
         types = self._types
         s = self.settings
         config = types.GenerateContentConfig(
             system_instruction=system,
             temperature=s.temperature,
-            max_output_tokens=s.max_output_tokens,
+            max_output_tokens=max_output_tokens or s.max_output_tokens,
             response_mime_type="application/json",
             response_schema=schema,
             thinking_config=(
@@ -148,6 +155,7 @@ class LazyClient:
         self._factory = factory
         self._client: LLMClient | None = None
         self._idle = Usage()
+        self._init_lock = threading.Lock()
 
     @property
     def usage(self) -> Usage:
@@ -156,10 +164,16 @@ class LazyClient:
     def cost(self) -> float:
         return self._client.cost() if self._client else 0.0
 
-    def generate(self, *, system: str, prompt: str, schema: type[BaseModel]) -> str:
+    def generate(
+        self, *, system: str, prompt: str, schema: type[BaseModel], max_output_tokens: int | None = None
+    ) -> str:
         if self._client is None:
-            self._client = self._factory(self.settings)
-        return self._client.generate(system=system, prompt=prompt, schema=schema)
+            with self._init_lock:
+                if self._client is None:
+                    self._client = self._factory(self.settings)
+        return self._client.generate(
+            system=system, prompt=prompt, schema=schema, max_output_tokens=max_output_tokens
+        )
 
 
 def create_client(settings: LLMSettings) -> LLMClient:

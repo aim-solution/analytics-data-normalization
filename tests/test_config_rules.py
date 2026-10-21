@@ -5,25 +5,48 @@ from pathlib import Path
 import polars as pl
 import pytest
 
-from adn.config import ConfigError, load_config
+from adn.config import ConfigError, FieldKind, load_config
 from adn.rules import (
     EMPTY_VALUE,
     PatternError,
     PatternList,
     ValuePatterns,
+    canonical_number,
+    capture_groups,
     check_pattern,
     clean_pattern,
     extract_values,
+    is_bulky_pattern,
     literal_pattern,
     match_mask,
     mixed_numbers,
+    without_capture,
 )
+from adn.schemas import ExtractAnswer, FilterAnswer, parse_answer
 
 
 def write(tmp_path: Path, text: str) -> Path:
     path = tmp_path / "config.yaml"
     path.write_text(text, encoding="utf-8")
     return path
+
+
+def test_thermal_insulation_example_config_loads() -> None:
+    cfg = load_config(Path("examples/thermal-insulation.config.yaml"), require_fields=True)
+    assert cfg.name == "Теплоізоляційні матеріали"
+    specs = cfg.field_specs()
+    assert [s.name for s in specs] == [
+        "тип",
+        "форма",
+        "Brand",
+        "Subbrand",
+        "товщина",
+        "густина",
+    ]
+    assert specs[0].kind is FieldKind.ENUM
+    assert specs[0].hint
+    assert specs[2].kind is FieldKind.TEXT
+    assert specs[4].is_measure and specs[5].is_measure
 
 
 def test_config_loads_free_and_closed_fields(tmp_path: Path) -> None:
@@ -39,6 +62,21 @@ def test_config_loads_free_and_closed_fields(tmp_path: Path) -> None:
     assert closed.canonical("z") is None
 
 
+def test_config_loads_measure_field(tmp_path: Path) -> None:
+    cfg = load_config(
+        write(
+            tmp_path,
+            "name: A\ndescription: B\nfields:\n"
+            "  товщина:\n    type: measure\n    hint: одна товщина в мм, наприклад 100 мм\n",
+        ),
+        require_fields=True,
+    )
+    spec = cfg.field_specs()[0]
+    assert spec.is_measure
+    assert not spec.is_closed
+    assert "мм" in spec.hint
+
+
 @pytest.mark.parametrize(
     "body, fragment",
     [
@@ -47,6 +85,8 @@ def test_config_loads_free_and_closed_fields(tmp_path: Path) -> None:
         ("name: A\ndescription: B\nfields:\n  include: x\n", "зарезервована"),
         ("name: A\ndescription: B\nfields:\n  y: [a, A]\n", "повторюються"),
         ("name: A\ndescription: B\nfields:\n  y: []\n", "порожній"),
+        ("name: A\ndescription: B\nfields:\n  y:\n    type: brand\n    hint: x\n", "measure"),
+        ("name: A\ndescription: B\nfields:\n  y:\n    type: measure\n", "hint"),
     ],
 )
 def test_config_rejects_bad_input(tmp_path: Path, body: str, fragment: str) -> None:
@@ -75,6 +115,14 @@ def test_literal_pattern_matches_only_exact_text() -> None:
     text = "Набір (3+1) 5.5 кг [A-B] $ ^"
     series = pl.Series([text, text + " ще", "інше"])
     assert match_mask(series, literal_pattern(text)).to_list() == [True, False, False]
+
+
+def test_short_exact_is_not_bulky_but_declaration_copy_is() -> None:
+    assert not is_bulky_pattern(r"\bULTRAWOOL\b")
+    assert not is_bulky_pattern("^печиво паштет$")
+    dump = "Плити " + "хімічний склад оксид кремнію " * 8 + "ULTRAWOOL"
+    assert is_bulky_pattern(literal_pattern(dump))
+    assert is_bulky_pattern(dump)
 
 
 def test_extract_values_assigns_concrete_value() -> None:
@@ -112,3 +160,36 @@ def test_pattern_files_roundtrip_and_validate(tmp_path: Path) -> None:
     inc.path.write_text("- '(broken'\n", encoding="utf-8")
     with pytest.raises(PatternError, match=r"include_patterns\.yml"):
         PatternList(inc.path).load()
+
+
+def test_json_backspace_in_pattern_is_read_as_word_boundary() -> None:
+    # Модель пише `\b` у JSON без подвоєння: JSON читає це як backspace (U+0008).
+    raw = '{"pattern": "\\\\bгустина\\b.*90\\b", "value": "90"}'
+    assert parse_answer(ExtractAnswer, raw).pattern == r"\bгустина\b.*90\b"
+    answer = parse_answer(FilterAnswer, '{"include_pattern": "\\bскло", "exclude_pattern": null}')
+    assert answer.pattern == r"\bскло"
+
+
+def test_capture_group_helpers() -> None:
+    assert capture_groups(r"(?:a|b)(\d+(?:[.,]\d+)?)\s*мм") == 1
+    assert capture_groups(r"[(]x\(\d+\)") == 0
+    assert capture_groups(r"(a)(?P<n>b)") == 2
+    assert without_capture(r"\d+x(\d+(?:[.,]\d+)?)мм") == r"\d+x мм"
+    assert [canonical_number(x) for x in ["050", "7,50", "12.0", "x", None]] == [
+        "50",
+        "7.5",
+        "12",
+        None,
+        None,
+    ]
+    texts = pl.Series(["1200x600x050мм", "1200x600 мм"])
+    assert extract_values(texts, r"\d+x\d+x(\d+)мм", "{} мм").to_list() == ["50 мм", None]
+
+
+def test_command_model_overrides_default_model() -> None:
+    from adn.settings import LLMSettings
+
+    settings = LLMSettings(_env_file=None, LLM_MODEL="base", LLM_MODEL_PARSE="strong", LLM_MODEL_SPLIT=" ")
+    assert settings.for_command("parse").model == "strong"
+    assert settings.for_command("split").model == "base"  # порожнє значення — основна модель
+    assert settings.for_command("filter").model == "base"
