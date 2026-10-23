@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import polars as pl
+import yaml
 from conftest import FakeLLM
 
 from adn.config import MarketConfig
@@ -373,21 +374,88 @@ def test_exclude_that_contradicts_confirmed_include_is_sent_back(config, tmp_pat
     assert "Корм Alpha в пакеті" in llm.prompts[2]
 
 
-def test_include_that_contradicts_confirmed_exclude_is_sent_back(config, tmp_path: Path) -> None:
-    frame = pl.DataFrame({COLUMN: ["Шампунь Alpha для котів", "Корм Alpha для котів"]})
-    answers = iter(
-        [
-            {"include_pattern": None, "exclude_pattern": "шампун"},
-            {"include_pattern": "alpha", "exclude_pattern": None},  # занадто широкий: зачепить шампунь
-            {"include_pattern": r"корм\s+alpha", "exclude_pattern": None},
-        ]
-    )
-    llm = FakeLLM(lambda row, prompt: next(answers))
+RECHECK_INCLUDE = "також збігається з рядками, які вже ВИКЛЮЧЕНО"
+
+
+def test_brand_include_over_excluded_row_is_rechecked_and_narrowed(config, tmp_path: Path) -> None:
+    """Бренд ловить і чужі товари: модель бачить виключений шампунь і звужує include до корму."""
+    rows = ["Шампунь Alpha для котів", "Корм Alpha для котів", "Іграшка Alpha м'яч", "Корм Alpha для собак"]
+    frame = pl.DataFrame({COLUMN: rows})
+
+    def respond(row: str, prompt: str) -> dict:
+        if "Шампунь" in row:
+            return {"include_pattern": None, "exclude_pattern": r"\bшампун\w*"}
+        if "Іграшка" in row:
+            return {"include_pattern": None, "exclude_pattern": r"\bіграшк\w*"}
+        if RECHECK_INCLUDE in prompt:
+            return {"include_pattern": r"\bкорм\s+alpha", "exclude_pattern": None}
+        return {"include_pattern": "alpha", "exclude_pattern": None}
+
+    llm = FakeLLM(respond)
     result = run_filter(frame, config, llm, tmp_path)
-    assert result.frame["include"].to_list() == [False, True]
-    assert llm.usage.calls == 3
-    assert "ВИКЛЮЧЕНО" in llm.prompts[2]
-    assert "Шампунь Alpha для котів" in llm.prompts[2]
+    assert result.frame["include"].to_list() == [False, True, False, True]
+    recheck = [p for p in llm.prompts if RECHECK_INCLUDE in p]
+    assert len(recheck) == 1 and "Шампунь Alpha для котів" in recheck[0]
+    # Широкий «alpha» не збережено: іграшку вирішила окрема відповідь, а не бренд.
+    assert yaml.safe_load((tmp_path / "include_patterns.yml").read_text("utf-8")) == [r"\bкорм\s+alpha"]
+    assert llm.usage.calls == 4
+
+
+def test_item_kind_include_over_narrower_exclude_is_confirmed(config, tmp_path: Path) -> None:
+    """«А, але не Б» без lookahead: вид товару + вужчий exclude. Модель підтверджує, exclude сильніший."""
+    rows = [
+        "Плити мінераловатні IZOVAT sandwich 100",
+        "Плити мінераловатні IZOVAT 30",
+        "Плити мінераловатні IZOVAT Roof R30",
+    ]
+
+    def respond(row: str, prompt: str) -> dict:
+        if "sandwich" in row:
+            return {"include_pattern": None, "exclude_pattern": r"\bsandwich\b"}
+        return {"include_pattern": r"\bмінераловат\w*", "exclude_pattern": None}
+
+    llm = FakeLLM(respond)
+    frame = pl.DataFrame({COLUMN: rows})
+    result = run_filter(frame, config, llm, tmp_path)
+    assert result.frame["include"].to_list() == [False, True, True]
+    assert sum(RECHECK_INCLUDE in p for p in llm.prompts) == 1
+    assert llm.usage.calls == 3  # exclude + include і одне перепитування
+    rerun = run_filter(
+        frame, config, FakeLLM(lambda row, prompt: {}), tmp_path, options=LoopOptions(max_calls=0)
+    )
+    assert rerun.frame["include"].to_list() == [False, True, True]
+
+
+RECHECK_EXCLUDE = "також виключить ще не розглянуті рядки"
+
+
+def test_exclude_sweeping_market_like_rows_is_rechecked_and_narrowed(config, tmp_path: Path) -> None:
+    """Широкий exclude для іншого товару заодно виключив би рядок, схожий на підтверджений ринок."""
+    rows = [
+        "Мінеральна вата. Мати з керамічного волокна в рулонах",
+        "Профіль віконний з'єднувальний ПВХ",
+        "Рулонний матеріал з керамічного волокна, не з'єднаний з іншими матеріалами",
+    ]
+
+    def respond(row: str, prompt: str) -> dict:
+        if "Мінеральна вата" in row:
+            return {"include_pattern": r"мінеральна вата", "exclude_pattern": None}
+        if "Профіль" in row:
+            narrowed = RECHECK_EXCLUDE in prompt
+            return {
+                "include_pattern": None,
+                "exclude_pattern": r"\bпрофіль віконн\w*" if narrowed else "з'єдн",
+            }
+        return {"include_pattern": r"керамічн\w* волокн\w*", "exclude_pattern": None}
+
+    llm = FakeLLM(respond)
+    result = run_filter(pl.DataFrame({COLUMN: rows}), config, llm, tmp_path)
+    assert result.frame["include"].to_list() == [True, False, True]
+    recheck = [p for p in llm.prompts if RECHECK_EXCLUDE in p]
+    assert len(recheck) == 1 and "Рулонний матеріал з керамічного волокна" in recheck[0]
+    assert "LOOK AGAIN" in recheck[0]  # перепитування, не відмова
+    assert "з'єдн" not in yaml.safe_load((tmp_path / "exclude_patterns.yml").read_text("utf-8"))
+    assert llm.usage.calls == 4
 
 
 def test_unique_assign_ignores_pattern_order_and_reasks_unmatched(tmp_path: Path) -> None:
@@ -584,9 +652,11 @@ def test_closed_field_prompt_uses_market_description_as_classifier() -> None:
     )
     system = extract_system(config, config.field_specs()[0])
     assert "печиво і snack — це сухий корм" in system
-    assert "classifier" in system
+    # Конфіг — бриф аналітика: де мовчить, модель вирішує зі свого знання ринку, але не вгадує.
+    assert "analyst's brief" in system and "own knowledge of the market" in system
+    assert "ITEM ITSELF" in system
     assert "Do not guess" in system
-    assert "they themselves name" in system
+    assert "they themselves name" not in system
     assert "dose" not in system
     assert "logo" not in system
 
@@ -721,26 +791,55 @@ def test_filter_prompt_follows_the_description_without_item_kinds() -> None:
     assert "dose" not in system
 
 
-def test_brand_guess_is_not_stored_or_spread(tmp_path: Path) -> None:
+def test_brand_matched_by_another_field_is_not_evidence(tmp_path: Path) -> None:
+    """Бренд — не ознака типу: його вже ловить збережений патерн іншого поля (рушій ринку не знає)."""
     frame = pl.DataFrame({COLUMN: ["Ловіт Блю С, 375г", "Ловіт Блю С великий"]})
     spec = MarketConfig.model_validate(
-        {
-            "name": "Корми",
-            "description": "вологий: паштет. сухий: гранули. кіт: д/к. собака: д/с.",
-            "fields": {"тип": ["вологий", "сухий"]},
-        }
+        {"name": "Корми", "description": "Корми.", "fields": {"TM": "марка", "тип": ["вологий", "сухий"]}}
     )
+    patterns = ValuePatterns(tmp_path / "p.yml")
+    patterns.add("TM", "Ловіт", r"\bловіт\w*")
 
     def respond(row: str, prompt: str) -> dict:
-        if "немає серед ознак" in prompt or "знову поверни null" in prompt:
+        if "TARGET CHARACTERISTIC: TM" in prompt or "іншої характеристики" in prompt:
+            return {"pattern": "x", "value": None}
+        if "знову поверни null" in prompt:
+            return {"pattern": "x", "value": None}
+        return {"pattern": "ловіт", "value": "вологий"}
+
+    llm = FakeLLM(respond)
+    result = parse_fields(frame, COLUMN, spec, llm, patterns, LoopOptions(), only=["тип"])
+    assert result.frame["тип"].to_list() == [None, None]
+    assert any("іншої характеристики (TM: «Ловіт»)" in p for p in llm.prompts)
+    assert "вологий" not in patterns.data.get("тип", {})
+
+
+def test_closed_field_listed_first_still_sees_brand_found_in_same_run(tmp_path: Path) -> None:
+    """Порядок полів у конфігу не важить: вільні поля розбираються раніше за закриті."""
+    frame = pl.DataFrame({COLUMN: ["Ловіт Блю С, 375г", "Ловіт Блю С великий"]})
+    spec = MarketConfig.model_validate(
+        {"name": "Корми", "description": "Корми.", "fields": {"тип": ["вологий", "сухий"], "TM": "марка"}}
+    )
+    llm_system: list[str] = []
+
+    class Track(FakeLLM):
+        def generate(self, *, system: str, prompt: str, schema: type, **kwargs) -> str:
+            llm_system.append(system)
+            return super().generate(system=system, prompt=prompt, schema=schema)
+
+    def respond(row: str, prompt: str) -> dict:
+        if "TARGET CHARACTERISTIC: TM" in llm_system[-1]:
+            return {"pattern": r"\bловіт\w*", "value": "Ловіт"}
+        if "іншої характеристики" in prompt or "знову поверни null" in prompt:
             return {"pattern": "x", "value": None}
         return {"pattern": "ловіт", "value": "вологий"}
 
     result = parse_fields(
-        frame, COLUMN, spec, FakeLLM(respond), ValuePatterns(tmp_path / "p.yml"), LoopOptions()
+        frame, COLUMN, spec, Track(respond), ValuePatterns(tmp_path / "p.yml"), LoopOptions()
     )
+    assert result.frame.columns[-2:] == ["тип", "TM"]  # колонки — в порядку конфігу
+    assert result.frame["TM"].to_list() == ["Ловіт", "Ловіт"]
     assert result.frame["тип"].to_list() == [None, None]
-    assert "вологий" not in result.frame["тип"].drop_nulls().to_list()
 
 
 def test_quotes_are_not_a_special_case_when_the_description_names_the_word(tmp_path: Path) -> None:
@@ -759,27 +858,34 @@ def test_quotes_are_not_a_special_case_when_the_description_names_the_word(tmp_p
     assert result.frame["тип"].to_list() == ["сухий", "сухий"]
 
 
-def test_lookalike_abbreviation_is_not_evidence(tmp_path: Path) -> None:
-    frame = pl.DataFrame({COLUMN: ["ВЕРОВЕД 10ds/дз", "Корм д/с 3 кг"]})
+def test_closed_value_on_cue_the_config_does_not_name_is_accepted(tmp_path: Path) -> None:
+    """Конфіг — бриф, а не межа: ознаку товару, якої в описі немає, модель визначає сама."""
+    frame = pl.DataFrame({COLUMN: ["Корм гранули Alpha 3 кг", "Корм гранули Beta"]})
     spec = MarketConfig.model_validate(
-        {
-            "name": "Корми",
-            "description": "собака: д/с, Dog. вологий: паштет.",
-            "fields": {"призначення": ["кіт", "собака"]},
-        }
+        {"name": "Корми", "description": "Корми для тварин.", "fields": {"тип": ["вологий", "сухий"]}}
+    )
+    llm = FakeLLM(lambda row, prompt: {"pattern": r"\bгранул\w*", "value": "сухий"})
+    result = parse_fields(frame, COLUMN, spec, llm, ValuePatterns(tmp_path / "p.yml"), LoopOptions())
+    assert result.frame["тип"].to_list() == ["сухий", "сухий"]
+    assert llm.usage.calls == 1
+
+
+def test_number_or_quantity_is_not_evidence_for_closed_value(tmp_path: Path) -> None:
+    frame = pl.DataFrame({COLUMN: ["Корм Alpha 500 г"]})
+    spec = MarketConfig.model_validate(
+        {"name": "Корми", "description": "Корми для тварин.", "fields": {"тип": ["вологий", "сухий"]}}
     )
 
     def respond(row: str, prompt: str) -> dict:
-        if "д/с" in row:
-            return {"pattern": "д/с", "value": "собака"}
-        if "немає серед ознак" in prompt or "знову поверни null" in prompt:
+        if "число, кількість чи розмір" in prompt or "знову поверни null" in prompt:
             return {"pattern": "x", "value": None}
-        return {"pattern": "дз", "value": "собака"}
+        return {"pattern": r"500\s*г", "value": "сухий"}
 
-    result = parse_fields(
-        frame, COLUMN, spec, FakeLLM(respond), ValuePatterns(tmp_path / "p.yml"), LoopOptions()
-    )
-    assert result.frame["призначення"].to_list() == [None, "собака"]
+    llm = FakeLLM(respond)
+    patterns = ValuePatterns(tmp_path / "p.yml")
+    result = parse_fields(frame, COLUMN, spec, llm, patterns, LoopOptions())
+    assert result.frame["тип"].to_list() == [None]
+    assert "сухий" not in patterns.data.get("тип", {})
 
 
 def test_closed_field_accepts_inflected_evidence_from_description(tmp_path: Path) -> None:
@@ -826,13 +932,16 @@ def test_stabilize_groups_shipment_ids_but_keeps_measures() -> None:
     texts = pl.Series(
         [
             "THERMOWOOL 1200.600.100 КІЛЬКІСТЬ - 76.032 М3 - 1056 ШТ НОМЕР ПАРТІЇ: 3831 ТМ ТЕХНО",
-            "THERMOWOOL 1200.600.100 КІЛЬКІСТЬ - 89.856 М3 - 1248 ШТ НОМЕР ПАРТІЇ: 3908 ТМ ТЕХНО",
+            "THERMOWOOL 1200.600.100 КІЛЬКІСТЬ - 76.032 М3 - 1248 ШТ НОМЕР ПАРТІЇ: 3908 ТМ ТЕХНО",
             "THERMOWOOL 1200.600.50 КІЛЬКІСТЬ - 76.032 М3 - 2112 ШТ НОМЕР ПАРТІЇ: 3577 ТМ ТЕХНО",
+            "THERMOWOOL 1200.600.100 КІЛЬКІСТЬ - 89.856 М3 - 1056 ШТ НОМЕР ПАРТІЇ: 3831 ТМ ТЕХНО",
         ]
     )
     keys = stabilize(texts)
-    assert keys[0] == keys[1]
+    assert keys[0] == keys[1]  # лічильні одиниці й номер партії — поставка, не товар
     assert keys[0] != keys[2]
+    # Одиниці міри рушій не вважає поставкою: для іншого ринку м³ чи м² — характеристика товару.
+    assert keys[0] != keys[3] and "76.032 М3" in keys[0]
     assert "1200.600.100" in keys[0]
     assert "3831" not in keys[0]
     assert "1056" not in keys[0]
@@ -876,7 +985,7 @@ def test_stable_catalog_one_llm_call_for_shipment_variants(tmp_path: Path) -> No
         {
             COLUMN: [
                 "Плити THERMOWOOL 1200.600.100. 76.032 М3 1056 ШТ. ПАРТІЇ: 3831. ТМ ТЕХНО",
-                "Плити THERMOWOOL 1200.600.100. 89.856 М3 1248 ШТ. ПАРТІЇ: 3908. ТМ ТЕХНО",
+                "Плити THERMOWOOL 1200.600.100. 76.032 М3 1248 ШТ. ПАРТІЇ: 3908. ТМ ТЕХНО",
             ]
         }
     )
@@ -1198,7 +1307,7 @@ def test_stabilize_keeps_words_that_only_start_like_ids() -> None:
     assert keys[:3] == ["Труба туба тумба", "Mineral wool tube lotus turn", "Izovat 90 Плита 1200x600"]
     assert "3808" not in keys[3] and "ФІЗИКО-МЕХАНІЧНІ" in keys[3]
     assert "35492904" not in keys[4] and "ХІМІЧНИЙ" in keys[4]
-    assert "126,72" not in keys[5] and "50мм" in keys[5] and "артикул без номера" in keys[5]
+    assert "126,72 м.кв" in keys[5] and "50мм" in keys[5] and "артикул без номера" in keys[5]
 
 
 def test_filter_rejects_row_copy_and_stores_long_exact_decision_as_hash(config, tmp_path: Path) -> None:

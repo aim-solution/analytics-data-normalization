@@ -66,7 +66,7 @@ class StepEvent:
     remaining_rows: int
     total_rows: int
     calls: int
-    cost: float
+    cost: float | None
     note: str = ""
 
 
@@ -80,23 +80,13 @@ def normalize(texts: pl.Series) -> pl.Series:
     return texts.cast(pl.String).fill_null("").str.replace_all(r"\s+", " ").str.strip_chars()
 
 
-# Обсяг поставки — число з одиницею кількості — не ознака товару. Числа з одиницями розміру
-# чи інших характеристик не чіпаємо. Лише загальні одиниці: жодних слів конкретного ринку.
+# Обсяг поставки — число з лічильною одиницею — не ознака товару. Одиниці міри (м², м³, кг, л)
+# не чіпаємо: для якогось ринку це характеристика товару (площа, об'єм, вага), а не поставка.
 _GENERIC_UNITS = (
     r"шт\.?",
     r"піддон\w*",
     r"упак\w*",
     r"pcs\.?",
-    r"m3",
-    r"m²",
-    r"m2",
-    r"м\.?\s*куб\.?",
-    r"м\.?\s*кв\.?",
-    r"м3",
-    r"м³",
-    r"м2",
-    r"м²",
-    r"кв\.?\s*м",
 )
 
 
@@ -291,6 +281,7 @@ def ask(
     патерн, тож вони не з'їдають семантичні retries (customs має retries=1).
     """
     feedback: str | None = None
+    second_look = False  # фідбек — прохання перепитати (RecheckRequest), а не відмова
     partial: BaseModel | None = None
     calls = 0
     remaining = retries + 1
@@ -298,14 +289,18 @@ def ask(
     extra_recheck = RECHECKS
     while remaining > 0:
         prompt = row_prompt(
-            clip(text, prompt_chars, mode=clip_mode), similar, feedback, known_values=known_values
+            clip(text, prompt_chars, mode=clip_mode),
+            similar,
+            feedback,
+            known_values=known_values,
+            second_look=second_look,
         )
         raw = llm.generate(system=system, prompt=prompt, schema=schema, max_output_tokens=max_output_tokens)
         calls += 1
         try:
             parsed = parse_answer(schema, raw)
         except ResponseError as exc:
-            feedback = str(exc)
+            feedback, second_look = str(exc), False
             if is_json_error(feedback) and extra_json > 0:
                 extra_json -= 1
                 continue
@@ -315,13 +310,13 @@ def ask(
             return Asked(answer=validate(parsed), partial=parsed, error=None, calls=calls)
         except RecheckRequest as exc:
             partial = parsed
-            feedback = str(exc)
+            feedback, second_look = str(exc), True
             if extra_recheck > 0:
                 extra_recheck -= 1
                 continue
             remaining -= 1
         except ResponseError as exc:
             partial = parsed
-            feedback = str(exc)
+            feedback, second_look = str(exc), False
             remaining -= 1
     return Asked(answer=None, partial=partial, error=feedback, calls=calls)

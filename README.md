@@ -31,7 +31,7 @@ Then choose an LLM provider in `.env`:
 - **Vertex AI** (default): set `GOOGLE_CLOUD_PROJECT`, then run `gcloud auth application-default login`.
 - **Gemini API**: set `LLM_PROVIDER=gemini` and `GEMINI_API_KEY`.
 
-`.env.example` documents the model, timeouts and the token prices used for the cost summary.
+`.env.example` documents the model and timeouts. Token usage is read from the API response; set the optional `LLM_PRICE_*` variables to also see an estimated cost.
 Check the install with `adn --version`.
 
 ## Describe the market
@@ -52,9 +52,16 @@ fields:
 ```
 
 Write it the way you would brief a colleague: no brand lists, sizes or spelling variants —
-the model and the saved patterns handle those. A closed value is accepted only on evidence
-named in the `description` or that field's `hint`. If a closed list changes, saved values
-outside it are dropped on the next `parse`.
+the model and the saved patterns handle those. The config is a reference, not a rulebook: the
+model follows it wherever it speaks, and where it is silent it decides from its own knowledge of
+the market (with thinking on, see `.env.example`). Each field — its name, `hint` and allowed
+values — is part of that brief.
+
+A closed value still needs a cue of the item itself in the row (a word, an abbreviation, a
+product kind). A bare number or quantity is never such a cue, and neither is a fragment that
+another field's saved pattern already captures (a brand, a product line). Cues named in the
+`description` or `hint` are always accepted. If a closed list changes, saved values outside it
+are dropped on the next `parse`.
 
 The more specific the `description`, the better the results. Working examples live in [`examples/`](examples/).
 
@@ -70,10 +77,15 @@ adn customs parse  my-project -c $CFG -f $FILE   # 3. extract fields        → 
 ```
 
 1. **filter**: adds `include` (true/false). Later steps only work on `include = true` rows.
+   Exclude patterns win over include patterns, so a general include plus a narrower exclude
+   expresses "A but not B". When a new pattern also touches other rows in a risky way — an include
+   that matches rows already excluded, or an exclude that would also drop undecided rows resembling
+   confirmed in-market ones — the model sees those rows once and either confirms or narrows it.
 2. **split** (customs only): a declaration listing several products becomes one row per in-market
    product. It adds `item_text`, `item_share`, `source_row`, `item_no`, `item_count` and `split_status`.
-   Amount columns (`KOL1`, `GRN`, `USD`, …) are divided in proportion to each item's quantity
-   (m³, or m² × thickness). Out-of-market items are dropped along with their share.
+   Amount columns (`KOL1`, `GRN`, `USD`, …) are divided in proportion to each item's quantity in the
+   unit all items of the row share (the model picks it; say in the `description` which unit matters
+   for the market). Without a shared unit, equally. Out-of-market items are dropped along with their share.
 3. **parse**: fills one column per field. On a split file it reads `item_text`, so each product is
    parsed on its own.
 

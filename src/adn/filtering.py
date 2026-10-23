@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import polars as pl
+from rapidfuzz import fuzz, process, utils
 
 from adn.config import INCLUDE_COLUMN, MarketConfig
 from adn.engine import (
@@ -16,6 +17,7 @@ from adn.engine import (
     StepEvent,
     ask,
     build_catalog,
+    clip,
 )
 from adn.llm import LLMClient
 from adn.prompts import filter_system
@@ -32,7 +34,7 @@ from adn.rules import (
     match_mask,
     row_keys,
 )
-from adn.schemas import FilterAnswer, ResponseError
+from adn.schemas import FilterAnswer, RecheckRequest, ResponseError
 
 INCLUDE = "include"
 EXCLUDE = "exclude"
@@ -112,6 +114,7 @@ def filter_rows(
         if llm.usage.calls - start_calls >= options.max_calls:
             break
         text = ledger.texts[idx]
+        recheck = [False]
         asked: Asked[FilterAnswer] = ask(
             llm,
             system=system,
@@ -120,7 +123,7 @@ def filter_rows(
                 idx, options.examples, prompt_chars=options.prompt_chars, clip_mode=options.clip_mode
             ),
             schema=FilterAnswer,
-            validate=lambda a, t=text: _validate(a, t, ledger),
+            validate=lambda a, t=text, gate=recheck: _validate(a, t, ledger, gate),
             retries=options.retries,
             prompt_chars=options.prompt_chars,
             clip_mode=options.clip_mode,
@@ -161,7 +164,11 @@ def filter_rows(
     return _finish(frame, catalog, final, include, exclude, marks, stale)
 
 
-def _validate(answer: FilterAnswer, text: str, ledger: Ledger) -> FilterAnswer:
+def _validate(
+    answer: FilterAnswer, text: str, ledger: Ledger, recheck: list[bool] | None = None
+) -> FilterAnswer:
+    """`recheck` — чи вже перепитано модель про цей рядок (раз на рядок): про include, що зачіпає
+    виключені рядки, або про exclude, що заодно виключає схожі на ринок рядки."""
     try:
         check_pattern(answer.pattern)
     except PatternError as exc:
@@ -174,18 +181,74 @@ def _validate(answer: FilterAnswer, text: str, ledger: Ledger) -> FilterAnswer:
     decision = INCLUDE if answer.include else EXCLUDE
     verdict = pl.select(pl.when(hit).then(pl.lit(decision)).otherwise(None)).to_series()
     clash = ledger.clashes(verdict)
-    if clash:
-        shown = "; ".join(f"«{row}»" for row, _, _ in clash)
-        if answer.include:
-            raise ResponseError(
-                f"include_pattern занадто широкий і збігається з рядками, які вже ВИКЛЮЧЕНО: "
-                f"{shown}. Звузь патерн, щоб він їх не зачіпав."
-            )
-        raise ResponseError(
-            f"exclude_pattern збігається з рядками, які вже підтверджено як ОБ'ЄКТ ДОСЛІДЖЕННЯ: "
-            f"{shown}. Звузь патерн, щоб він їх не зачіпав."
+    if not clash:
+        if answer.include or recheck is None or recheck[0]:
+            return answer
+        swept = _market_like(ledger, text, hit)
+        if not swept:
+            return answer
+        # Exclude сильніший за include: рядок ринку, який він заодно виключить, уже ніщо не поверне.
+        recheck[0] = True
+        shown = "; ".join(f"«{row}»" for row in swept)
+        raise RecheckRequest(
+            f"exclude_pattern також виключить ще не розглянуті рядки, схожі на вже підтверджені товари "
+            f"ринку: {shown}. Exclude сильніший за include, тож товар ринку серед них уже ніщо не поверне. "
+            "Якщо вони — такі самі товари поза ринком, як ROW, поверни той самий патерн. Інакше звузь "
+            "його до слів, що називають сам товар цього рядка."
         )
-    return answer
+    shown = "; ".join(f"«{row}»" for row, _, _ in clash)
+    if answer.include:
+        # Exclude сильніший за include, тож загальна ознака + вужчий exclude — це «А, але не Б», якого
+        # regex без lookahead не пише. Але збіг із виключеними рядками буває й ознакою занадто широкого
+        # include (бренд, спільне слово): рішення — за моделлю, рушій раз показує їй контрприклади.
+        if recheck is None or recheck[0]:
+            return answer
+        recheck[0] = True
+        raise RecheckRequest(
+            f"include_pattern також збігається з рядками, які вже ВИКЛЮЧЕНО: {shown}. Вони лишаться "
+            "виключеними (exclude сильніший), але патерн так само вирішить і ще не розглянуті рядки. "
+            "Якщо він описує вид товару ринку, а ці рядки виключено з вужчої причини, — поверни той "
+            "самий патерн. Якщо він ловить лише бренд, лінійку чи спільне слово — звуж його до ознаки "
+            "товару ринку."
+        )
+    raise ResponseError(
+        f"exclude_pattern збігається з рядками, які вже підтверджено як ОБ'ЄКТ ДОСЛІДЖЕННЯ: "
+        f"{shown}. Те, що в них спільне з ROW (загальна шапка, категорія, матеріал), — не ознака: "
+        "візьми слова, що називають сам товар цього рядка."
+    )
+
+
+SWEEP_POOL = 300  # скільки рядків, які exclude заодно вирішить, порівнювати з підтвердженими
+INCLUDED_POOL = 1_000  # скільки підтверджених рядків ринку брати для порівняння
+SWEEP_SHOWN = 3
+# Рядок «схожий на ринок», коли схожість на найближчий підтверджений рядок ринку достатня і помітно
+# вища, ніж на сам ROW. Без відриву спільна шапка декларацій робить «схожими» майже всі рядки.
+MARKET_LIKE_MIN = 60
+MARKET_LIKE_MARGIN = 15
+
+
+def _market_like(ledger: Ledger, text: str, hit: pl.Series) -> list[str]:
+    """Ще не розглянуті рядки, які exclude заодно виключить і які схожіші на підтверджені рядки
+    ринку, ніж на сам ROW. Рішення з даних, не з конфігу: рушій лише показує моделі контрприклади."""
+    others = (hit & ~ledger.settled & (ledger.texts != text)).fill_null(False)
+    included = (ledger.settled & (ledger.values == INCLUDE)).fill_null(False)
+    if not others.any() or not included.any():
+        return []
+    pool = ledger.texts.filter(included)
+    if len(pool) > INCLUDED_POOL:
+        pool = pool.gather_every(len(pool) // INCLUDED_POOL + 1)
+    swept = ledger.texts.filter(others)
+    if len(swept) > SWEEP_POOL:
+        swept = swept.gather_every(len(swept) // SWEEP_POOL + 1)
+    market = pool.to_list()
+    found: list[tuple[float, str]] = []
+    for row in swept.to_list():
+        near = process.extractOne(row, market, scorer=fuzz.token_set_ratio, processor=utils.default_process)
+        own = fuzz.token_set_ratio(row, text, processor=utils.default_process)
+        if near is not None and near[1] >= MARKET_LIKE_MIN and near[1] - own >= MARKET_LIKE_MARGIN:
+            found.append((near[1] - own, row))
+    found.sort(key=lambda item: -item[0])
+    return [clip(row, 150) for _, row in found[:SWEEP_SHOWN]]
 
 
 def _emit(

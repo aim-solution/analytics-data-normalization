@@ -193,3 +193,62 @@ def test_command_model_overrides_default_model() -> None:
     assert settings.for_command("parse").model == "strong"
     assert settings.for_command("split").model == "base"  # порожнє значення — основна модель
     assert settings.for_command("filter").model == "base"
+
+
+def test_output_limit_adds_thinking_on_top_of_answer() -> None:
+    """Роздуми входять у ліміт Gemini: без запасу вони з'їдають відповідь, і JSON обривається."""
+    from adn.llm import DYNAMIC_THINKING_RESERVE, output_limit
+    from adn.settings import LLMSettings
+
+    def limit(thinking: str, answer: int | None = None) -> int:
+        settings = LLMSettings(_env_file=None, LLM_MAX_OUTPUT_TOKENS="512", LLM_THINKING_BUDGET=thinking)
+        return output_limit(settings, answer)
+
+    assert limit("1024") == 512 + 1024
+    assert limit("1024", answer=2048) == 2048 + 1024  # split просить більше на сам JSON
+    assert limit("0") == 512
+    assert limit("-1") == 512 + DYNAMIC_THINKING_RESERVE
+    assert limit("") == 512 + DYNAMIC_THINKING_RESERVE  # не передано — модель думає як завжди
+
+
+def test_truncated_answer_is_retried_once_with_doubled_limit() -> None:
+    from types import SimpleNamespace
+
+    from google.genai import types
+    from pydantic import BaseModel
+
+    from adn.llm import GeminiClient, Usage
+    from adn.settings import LLMSettings
+
+    limits: list[int] = []
+
+    def generate_content(*, model: str, contents: str, config: object) -> object:
+        limits.append(config.max_output_tokens)  # type: ignore[attr-defined]
+        reason = types.FinishReason.MAX_TOKENS if len(limits) == 1 else types.FinishReason.STOP
+        text = '{"wrong' if len(limits) == 1 else '{"wrong": []}'
+        return SimpleNamespace(
+            candidates=[SimpleNamespace(finish_reason=reason)], text=text, usage_metadata=None
+        )
+
+    client = object.__new__(GeminiClient)
+    client._types = types
+    client.settings = LLMSettings(_env_file=None, LLM_MAX_OUTPUT_TOKENS="512", LLM_THINKING_BUDGET="1024")
+    client.model = "fake"
+    client.usage = Usage()
+    client._client = SimpleNamespace(models=SimpleNamespace(generate_content=generate_content))
+
+    class Answer(BaseModel):
+        wrong: list[int] = []
+
+    assert client.generate(system="s", prompt="p", schema=Answer) == '{"wrong": []}'
+    assert limits == [1536, 3072]
+    assert client.usage.calls == 2
+
+
+def test_cost_needs_prices():
+    from adn.llm import Usage
+
+    usage = Usage()
+    usage.add(input_tokens=1_000_000, output_tokens=500_000, thinking_tokens=500_000)
+    assert usage.cost(None, None) is None
+    assert usage.cost(0.30, 2.50) == 0.30 + 2.50

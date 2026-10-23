@@ -136,10 +136,11 @@ def print_usage(llm: LLMClient) -> None:
         return
     thinking = f" (+{n(u.thinking_tokens)} роздуми)" if u.thinking_tokens else ""
     cached = f", кеш {n(u.cached_tokens)}" if u.cached_tokens else ""
+    cost = llm.cost()
+    price = f" · [/][bold]≈ ${cost:.4f}[/]" if cost is not None else "[/]"
     console.print(
         f"[dim]LLM {escape(llm.model)}: {n(u.calls)} викликів · вхід {n(u.input_tokens)}{cached} · "
-        f"вихід {n(u.output_tokens)}{thinking} токенів · у LLM {duration(u.seconds)} · "
-        f"[/][bold]≈ ${llm.cost():.4f}[/]"
+        f"вихід {n(u.output_tokens)}{thinking} токенів · у LLM {duration(u.seconds)}{price}"
     )
 
 

@@ -15,17 +15,31 @@ Regex rules (apply to every pattern you write):
 - Matching is Unicode-aware and ALWAYS case-insensitive: never add flags like (?i).
 - The pattern is searched anywhere in the text (substring search); do not wrap it in ^.*…*$.
 - Generalise. `pattern` is a SHORT stable cue for THIS characteristic only (typically well under \
-80 characters): the words that justify the answer. Never copy the row, never include chemistry, \
-manufacturer boilerplate, shipment quantity, batch/lot/article numbers, or tokens that belong \
-to other characteristics. If `value` is a name/mark that appears in the row, the pattern should \
-be that name (with equivalent spellings), nothing else. Use word stems with alternations for \
-inflections (e.g. `stem\\w*`); never end a stem with \\b. Use \\b only at word starts.
+80 characters): the words that justify the answer. Never copy the row, never include composition \
+or specification text, manufacturer details, shipment quantity, batch/lot/article numbers, or \
+tokens that belong to other characteristics. If `value` is a name/mark that appears in the row, \
+the pattern should be that name (with equivalent spellings), nothing else. Use word stems with \
+alternations for inflections (e.g. `stem\\w*`); never end a stem with \\b. Use \\b only at word starts.
 - Avoid short fragments (under 4 letters) that may occur inside unrelated words; anchor words \
 at their start with \\b.
 - The pattern must be as broad as is still safe: it must not match rows that would get a \
 different answer.
 - Never write a pattern that matches empty text (like `.*` or `a|`).
 - The pattern travels inside a JSON string: double every backslash (write "\\\\b\\\\d+" for \\b\\d+)."""
+
+
+def _analyst_brief(with_fields: bool = False) -> str:
+    """Конфіг — бриф аналітика, а не вичерпний перелік правил: модель думає як експерт ринку."""
+    what = (
+        "The description above and every characteristic (its name, MEANING, allowed values) are"
+        if with_fields
+        else "The description above is"
+    )
+    return (
+        f"{what} the analyst's brief: a reference, not an exhaustive list of rules. Follow it wherever "
+        "it speaks. Where it is silent, think as an expert in this market: work out what item the row "
+        "describes and decide from your own knowledge of the market."
+    )
 
 
 def filter_system(config: MarketConfig) -> str:
@@ -37,6 +51,8 @@ the reason, so it also decides all similar rows at once.
 OBJECT OF STUDY: {config.name}
 {config.description}
 
+{_analyst_brief()}
+
 Answer with JSON {{"include_pattern": string|null, "exclude_pattern": string|null}}:
 - the row IS the object of study  -> include_pattern = regex, exclude_pattern = null
 - the row is NOT the object of study (other goods, services, accessories, packaging, \
@@ -44,9 +60,14 @@ transport, …) -> exclude_pattern = regex, include_pattern = null
 - Exactly one of them is non-null. The pattern MUST match the given row.
 - Apply the description to the item the line sells. Exclude a row when the description puts that \
 kind of item out of scope, even if the row also contains a word that appears on in-scope items.
+- A row may start with a general heading, category or classification text that many different \
+goods share. Such shared text is not evidence: base the pattern on the words that name THIS row's \
+item.
 - An include pattern must capture the distinctive evidence that a row IS the object of study \
 (do not match brand name or target user alone if that brand also sells non-target items).
 - An exclude pattern must capture the distinctive evidence that a row is NOT the object of study.
+- Exclude patterns always win over include patterns. An include pattern may therefore be general \
+(the kind of item) even if it also matches rows already excluded: those stay excluded.
 
 {_REGEX_RULES}"""
 
@@ -90,11 +111,11 @@ def extract_system(config: MarketConfig, spec: FieldSpec) -> str:
             'says nothing about it, join them with "; " (e.g. "A; B").'
         )
         null_rule = (
-            "- MEANING and the MARKET description are the classifier. Map the row onto an allowed value "
-            "only when the row contains evidence that they themselves name. Do not infer "
-            "a value from anything the description does not name, and do not treat a similar "
-            "spelling as that evidence.\n"
-            "- If the row has no such evidence, set `value` to null. Do not guess a value. "
+            "- Decide which allowed value the row's item has: as the brief says where it says so, "
+            "otherwise from your knowledge of what this item is. `pattern` must capture the cue of the "
+            "ITEM ITSELF in the row (a word, an abbreviation, a product kind), never a brand, product "
+            "line, size, weight, quantity or code alone.\n"
+            "- If the row carries no such cue, set `value` to null. Do not guess a value. "
             "The first null is checked once; a second null is accepted and stored for this exact "
             "row only, and it is not generalised."
         )
@@ -103,17 +124,20 @@ def extract_system(config: MarketConfig, spec: FieldSpec) -> str:
             f"TARGET CHARACTERISTIC: {spec.name}\n"
             f"KIND: measure\nMEANING: {spec.hint}\n"
             "- `value` is ONE number with the unit shown in MEANING, in ONE consistent format "
-            "across rows (copy the example from MEANING). Never a range, never several numbers."
+            "across rows (copy the example from MEANING). Never a range, never several numbers.\n"
+            "- MEANING sets the unit and the format; use your knowledge of the market to tell which "
+            "number in the row is this characteristic."
         )
         null_rule = (
             "- `pattern` puts that number in ONE capture group `(…)` and says WHERE it stands, so it "
-            "fills every row written the same way: the number next to a unit or word from MEANING "
+            "fills every row written the same way: the number next to a unit or a label word (from MEANING "
+            "or the characteristic's name) "
             "(`(\\d+)\\s*UNIT`, `WORD\\W*(\\d+)`), or its place inside a size written the same "
             "way (`\\d+x\\d+x(\\d+)`). Use (?:…) for every other group. The captured number with the "
             "unit of `value` becomes the value of each matched row.\n"
             "- When rows write sizes in a different order, make the pattern follow this row's layout "
             "(separators, digit counts, unit) so it never captures another part of a size. Never a bare "
-            "number; no brand, product line, grade, chemistry or the rest of the row.\n"
+            "number; no brand, product line, grade, composition or the rest of the row.\n"
             "- If the row has several different numbers for THIS characteristic, or none, "
             "set `value` to null. A null is stored for this exact row only and is not generalised."
         )
@@ -147,6 +171,8 @@ Each row is one description of an item of the market below.
 
 MARKET: {config.name}
 {config.description}
+
+{_analyst_brief(with_fields=True)}
 
 {other_context}{target}
 
@@ -194,10 +220,13 @@ OBJECT OF STUDY: {config.name}
 A row has up to three parts:
 - header: shared introduction (kind of goods, sometimes the trade mark), before the first item;
 - items: one good each (product line/name, dimensions, quantity, batch, own properties);
-- footer: shared tail after the last item (standards/ТУ, chemistry, manufacturer, trade mark, country).
+- footer: shared tail after the last item (standards, specifications, composition, manufacturer, \
+trade mark, country).
+
+{_analyst_brief()}
 
 Answer with JSON {{"items": [{{"start": string, "target": bool, "quantity": number|null, \
-"unit": "m3"|"m2"|"pcs"|"kg"|null, "thickness_mm": number|null}}], "footer_start": string|null}}:
+"unit": string|null}}], "footer_start": string|null}}:
 - List EVERY good of the row in the order of the text, including goods that are NOT the object \
 of study (target=false). A row that describes one good has exactly one item.
 - Lines with the same name but different sizes, grades or batches are separate items. Several \
@@ -206,11 +235,11 @@ properties of one good are NOT separate items.
 item begins, at least 8 characters, after the shared header. Items are cut at these markers, so \
 when several items begin with the same name, include their dimensions to make each start exact.
 - `target`: true when this item itself is the object of study.
-- `quantity` + `unit`: the shipped amount stated inside THIS item, copied as written \
-(m3 for м3/м³/м.куб, m2 for м2/м²/м.кв, pcs for шт or any counted pieces/packages, kg for кг); \
-prefer m3, then m2. null when the item states no amount.
-- `thickness_mm`: only when `unit` is m2 and the item states its thickness, in millimetres \
-(e.g. 50 from 2400х1200х50мм); otherwise null.
+- `quantity` + `unit`: the shipped amount stated inside THIS item (the number as written) and its \
+unit as a short symbol, the same spelling for every item (e.g. m3, m2, kg, l, pcs). When items state \
+amounts in several units, use the unit that all items of the row share; prefer the unit in which \
+amounts of this market are usually compared. Not a size, density or other property of the good. \
+null when the item states no amount.
 - `footer_start`: VERBATIM first words of the shared tail after the last item, or null when there \
 is none."""
 
@@ -220,6 +249,7 @@ def row_prompt(
     similar: Sequence[str],
     feedback: str | None = None,
     known_values: Sequence[str] = (),
+    second_look: bool = False,
 ) -> str:
     parts = [f"ROW:\n{text}"]
     if known_values:
@@ -234,6 +264,12 @@ def row_prompt(
             "SIMILAR ROWS that are still undecided (context only, do not answer for them; "
             f"a good pattern generalises over those that deserve the same answer):\n{listing}"
         )
-    if feedback:
+    if feedback and second_look:
+        # Перепитування, не відмова: модель може підтвердити свою відповідь.
+        parts.append(
+            f"LOOK AGAIN AT YOUR PREVIOUS ANSWER: {feedback}\n"
+            "Return the JSON again: the same answer if it stands, a corrected one if it does not."
+        )
+    elif feedback:
         parts.append(f"YOUR PREVIOUS ANSWER WAS REJECTED: {feedback}\nReturn a corrected JSON.")
     return "\n\n".join(parts)

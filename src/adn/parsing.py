@@ -71,18 +71,22 @@ class ParseResult:
 
 _TOKEN = re.compile(r"[\w/]+", re.UNICODE)
 
+# Ознаки закритого поля: слова конфігу (приймаються одразу) і збережені патерни інших полів.
+Cues = tuple[set[str], list[tuple[str, str]]]
+
 _NULL_RECHECK = (
-    "value null: перевір опис ринку ще раз. Якщо в самому рядку є ознака, яку цей опис "
-    "відносить до дозволеного значення, — поверни його. Не вгадуй. Якщо ознаки немає — знову поверни null."
+    "value null: подумай ще раз. Якщо сам товар у рядку має ознаку дозволеного значення — за описом "
+    "ринку чи за твоїм знанням ринку, — поверни його. Не вгадуй. Якщо ознаки немає — знову поверни null."
 )
-_UNKNOWN_EVIDENCE = (
-    "pattern збігається з фрагментом, якого немає серед ознак в описі ринку "
-    "(слова опису, MEANING і дозволені значення). Узагальнюй лише таку ознаку. "
-    "Якщо в рядку немає ознаки — поверни null."
+# Ознака закритого значення — сам товар (слово, скорочення, вид), а не число чи чужа характеристика.
+_NOT_ITEM_CUE = "pattern має захоплювати ознаку самого товару (слово, скорочення, вид товару), а не "
+_CUE_IS_NUMBER = _NOT_ITEM_CUE + "число, кількість чи розмір. Якщо такої ознаки в рядку немає — поверни null."
+_CUE_IS_FOREIGN = (
+    _NOT_ITEM_CUE + "фрагмент іншої характеристики ({shown}). Якщо такої ознаки в рядку немає — поверни null."
 )
 _BULKY_PATTERN = (
     "pattern копіює рядок або довший за 80 символів. Залиш лише сталу ознаку цього "
-    "значення (слова самого value / еквівалентні написання), без хімії, виробника, "
+    "значення (слова самого value / еквівалентні написання), без складу й специфікацій, виробника, "
     "кількості та інших характеристик."
 )
 _NUMBER = re.compile(r"\d+(?:[.,]\d+)?")
@@ -99,12 +103,12 @@ _MEASURE_ONE_GROUP = (
     "решта дужок — (?:…). Число з групи стане значенням кожного рядка, де збігся pattern."
 )
 _MEASURE_NEED_CONTEXT = (
-    "pattern для measure має містити поруч із числом одиницю чи слово з MEANING або сусідні числа "
-    "розміру (напр. `\\d+x\\d+x(\\d+)`), а не саме число."
+    "pattern для measure має прив'язати число до одиниці, до слова-мітки цієї характеристики або до "
+    "сусідніх чисел розміру (напр. `\\d+x\\d+x(\\d+)`), а не брати саме число."
 )
 _MEASURE_EXTRA_WORDS = (
-    "pattern/збіг для measure містить слова, яких немає в MEANING (бренд, лінійка, інша "
-    "характеристика). Залиш число, одиницю з MEANING і за потреби сусідні числа розміру."
+    "pattern для measure тримає число лише словом (бренд, лінійка, інша характеристика), без одиниці "
+    "чи розміру. Прив'яжи число до одиниці або до запису розміру."
 )
 _MEASURE_SEVERAL = (
     "у рядку кілька різних чисел цієї характеристики біля слів з hint. "
@@ -113,7 +117,7 @@ _MEASURE_SEVERAL = (
 
 
 def _evidence_tokens(config: MarketConfig, spec: FieldSpec) -> set[str]:
-    """Слова, якими опис ринку й перелік значень називають ознаку. Без ринкових винятків."""
+    """Слова, якими опис ринку й перелік значень називають ознаку: такий збіг приймається одразу."""
     raw = " ".join((config.description, spec.hint, *spec.values)).casefold()
     return {token for token in _TOKEN.findall(raw) if len(token) >= 2}
 
@@ -136,6 +140,49 @@ def _related_token(part: str, token: str) -> bool:
     if part == token or token.startswith(part) or part.startswith(token):
         return True
     return len(part) >= 4 and len(token) >= 4 and part[:4] == token[:4]
+
+
+_ANY_LETTER = re.compile(r"[^\W\d_]", re.UNICODE)
+_UNIT_AFTER_NUMBER = re.compile(r"\d[.,]?\s*[^\W\d_]+", re.UNICODE)
+
+
+def _weak_evidence(matched: str, text: str, foreign: list[tuple[str, str]], evidence: set[str]) -> str | None:
+    """Чому збіг не є ознакою закритого значення (None — є).
+
+    Конфіг — бриф, а не межа: ознаку, якої в ньому немає, модель визначає сама. Рушій відкидає лише
+    те, що ознакою товару не буває за будовою: збіг без слова (число, кількість, розмір) і збіг, який
+    цілком покриває збережений патерн іншої характеристики (бренд, лінійка). Ознака, названа в конфігу,
+    приймається завжди."""
+    if _evidence_supported(matched, evidence):
+        return None
+    if not _ANY_LETTER.search(_UNIT_AFTER_NUMBER.sub(" ", matched)):  # «д/с» — ознака, «500 г» — ні
+        return _CUE_IS_NUMBER
+    start = text.find(matched)
+    if start < 0:
+        return None
+    end = start + len(matched)
+    row = pl.Series([text])
+    for field, pattern in foreign:
+        other = row.str.extract(full_pattern(pattern), 0)[0]
+        if not other:
+            continue
+        at = text.find(other)
+        if at <= start and end <= at + len(other):
+            return _CUE_IS_FOREIGN.format(shown=f"{field}: «{other}»")
+    return None
+
+
+def _foreign_patterns(
+    config: MarketConfig, spec: FieldSpec, patterns: ValuePatterns
+) -> list[tuple[str, str]]:
+    """Збережені загальні патерни інших характеристик (поле, патерн): їхні збіги — не ознака цього поля."""
+    return [
+        (other.name, pattern)
+        for other in config.field_specs()
+        if other.name != spec.name
+        for pattern, value in patterns.rules(other.name)
+        if value != EMPTY_VALUE and not is_literal_pattern(pattern)
+    ]
 
 
 def _matched_text(text: str, pattern: str) -> str:
@@ -279,7 +326,9 @@ def parse_fields(
     dropped = {spec.name: _drop_disallowed(spec, patterns, marks) for spec in specs}
     stale = {spec.name: _stale_exact(catalog, patterns, marks, spec.name) for spec in specs}
     no_cue = {spec.name: _no_cue_rows(catalog.texts, spec) for spec in specs}
-    for spec in specs:
+    # Закриті поля — останніми: їхні ознаки перевіряються на збіги вже знайдених вільних полів
+    # (бренд, лінійка), тож від порядку полів у конфігу це не залежить. Колонки — в порядку конфігу.
+    for spec in sorted(specs, key=lambda s: s.is_closed):
         _run_field(catalog, config, spec, llm, patterns, options, on_step, marks, no_cue[spec.name])
 
     out = frame
@@ -477,6 +526,7 @@ def _run_field(
         known = patterns.known_values(spec.name) if not spec.is_closed else []
         null_gate = [False]
         evidence = _evidence_tokens(config, spec)
+        foreign = _foreign_patterns(config, spec, patterns) if spec.is_closed else []
         asked: Asked[tuple[str, str]] = ask(
             llm,
             system=system,
@@ -485,8 +535,8 @@ def _run_field(
                 idx, options.examples, prompt_chars=options.prompt_chars, clip_mode=options.clip_mode
             ),
             schema=ExtractAnswer,
-            validate=lambda a, t=text, s=spec, current=ledger, gate=null_gate, tokens=evidence: _validate(
-                a, t, s, current, gate, tokens, verify
+            validate=lambda a, t=text, s=spec, current=ledger, gate=null_gate, cues=(evidence, foreign): (
+                _validate(a, t, s, current, gate, cues, verify)
             ),
             retries=options.retries,
             known_values=known,
@@ -498,11 +548,11 @@ def _run_field(
             verify.calls = 0
         rule, kind, note = asked.answer, "value", ""
         if rule is None:
-            # Значення без ознаки з опису ринку не зберігаємо: це здогад.
+            # Значення без ознаки самого товару не зберігаємо: це здогад.
             rule = (
                 None
                 if _discard_guess(asked.error)
-                else _fallback(asked.partial, text, spec, ledger, evidence)
+                else _fallback(asked.partial, text, spec, ledger, (evidence, foreign))
             )
             if rule:
                 kind, note = "fallback", f"патерн відхилено ({asked.error}); збережено сталу ознаку значення"
@@ -566,7 +616,7 @@ def _validate(
     spec: FieldSpec,
     ledger: Ledger,
     null_gate: list[bool],
-    evidence: set[str],
+    cues: Cues,
     verify: Callable[[Ledger, str, str, str], None] | None = None,
 ) -> tuple[str, str]:
     value = normalize_value(answer.value, spec)
@@ -583,8 +633,8 @@ def _validate(
         anchor = _anchor_from_value(value, text)
         if anchor is None:
             raise ResponseError(_BULKY_PATTERN)
-        return _accept_pattern(anchor, value, text, spec, ledger, evidence)
-    return _accept_pattern(pattern, value, text, spec, ledger, evidence, verify)
+        return _accept_pattern(anchor, value, text, spec, ledger, cues)
+    return _accept_pattern(pattern, value, text, spec, ledger, cues, verify)
 
 
 def _accept_pattern(
@@ -593,7 +643,7 @@ def _accept_pattern(
     text: str,
     spec: FieldSpec,
     ledger: Ledger,
-    evidence: set[str],
+    cues: Cues,
     verify: Callable[[Ledger, str, str, str], None] | None = None,
 ) -> tuple[str, str]:
     """Патерн має компілюватись, збігатися з рядком і не переписувати чужі значення.
@@ -616,8 +666,9 @@ def _accept_pattern(
             stored = _measure_template(value)
     if spec.is_closed:
         matched = _matched_text(text, pattern)
-        if matched and not _evidence_supported(matched, evidence):
-            raise ResponseError(_UNKNOWN_EVIDENCE)
+        weak = _weak_evidence(matched, text, cues[1], cues[0]) if matched else None
+        if weak:
+            raise ResponseError(weak)
     if not spec.is_closed and has_digits(value) and not is_template(stored):
         mixed = mixed_numbers(ledger.texts, pattern)
         if mixed:
@@ -638,7 +689,7 @@ def _accept_pattern(
         narrowed = narrow_digits(pattern, text)
         if narrowed is None or narrowed == pattern:
             raise
-        return _accept_pattern(narrowed, value, text, spec, ledger, evidence, verify)
+        return _accept_pattern(narrowed, value, text, spec, ledger, cues, verify)
     return pattern, stored
 
 
@@ -665,7 +716,9 @@ def _value_number(value: str) -> str | None:
 
 
 def _hint_words(spec: FieldSpec) -> set[str]:
-    return {token.casefold() for token in _TOKEN.findall(spec.hint) if any(char.isalpha() for char in token)}
+    """Слова-мітки виміру: з hint і з назви самого поля (назва поля — теж частина брифу)."""
+    text = f"{spec.name} {spec.hint}"
+    return {token.casefold() for token in _TOKEN.findall(text) if any(char.isalpha() for char in token)}
 
 
 def _pattern_numbers(pattern: str) -> list[str]:
@@ -896,7 +949,7 @@ def _keep_if_unique(
 
 
 def _discard_guess(error: str | None) -> bool:
-    return bool(error) and error.startswith(_UNKNOWN_EVIDENCE)
+    return bool(error) and error.startswith(_NOT_ITEM_CUE)
 
 
 def _anchor_from_value(value: str, text: str) -> str | None:
@@ -940,7 +993,7 @@ def _fallback(
     text: str,
     spec: FieldSpec,
     ledger: Ledger,
-    evidence: set[str],
+    cues: Cues,
 ) -> tuple[str, str] | None:
     """Модель дала значення, але не патерн: сталий якорь з value, не копія рядка."""
     if not isinstance(partial, ExtractAnswer):
@@ -957,7 +1010,7 @@ def _fallback(
     if anchor is None:
         return None
     try:
-        return _accept_pattern(anchor, value, text, spec, ledger, evidence)
+        return _accept_pattern(anchor, value, text, spec, ledger, cues)
     except ResponseError:
         return None
 

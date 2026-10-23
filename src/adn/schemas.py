@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Literal, TypeVar
+from typing import TypeVar
 
 from pydantic import BaseModel, ConfigDict, ValidationError, field_validator, model_validator
 
@@ -106,10 +106,15 @@ class SplitItem(BaseModel):
     start: str
     target: bool
     quantity: float | None = None
-    unit: Literal["m3", "m2", "pcs", "kg"] | None = None
-    thickness_mm: float | None = None
+    unit: str | None = None  # одиниця як короткий символ (m3, kg, pcs …): рушій її не тлумачить
 
-    _blank = field_validator("unit", mode="before")(_blank_to_none)
+    @field_validator("unit", mode="before")
+    @classmethod
+    def _unit(cls, value: object) -> object:
+        """Однакове написання одиниці в усіх товарах рядка: регістр і ³/² не важать."""
+        if not isinstance(value, str) or not value.strip():
+            return None
+        return value.strip().casefold().replace("³", "3").replace("²", "2")
 
 
 class SplitAnswer(BaseModel):

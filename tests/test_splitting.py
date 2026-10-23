@@ -29,21 +29,18 @@ IZOVAT_ANSWER = {
             "target": True,
             "quantity": 28.8,
             "unit": "m2",
-            "thickness_mm": 50,
         },
         {
             "start": "IZOVAT Roof R30, 1200х1200х50мм",
             "target": True,
             "quantity": 316.8,
             "unit": "m2",
-            "thickness_mm": 50,
         },
         {
             "start": "IZOVAT Roof R30, 2400х1200х170мм",
             "target": True,
             "quantity": 43.2,
             "unit": "m2",
-            "thickness_mm": 170,
         },
     ],
     "footer_start": "Країна виробництва",
@@ -121,15 +118,17 @@ def test_cut_rejects_markers_that_are_missing_out_of_order_or_short() -> None:
         cut(IZOVAT, SplitAnswer.model_validate(wrong_qty))
 
 
-def test_shares_by_volume_then_shared_unit_then_equal() -> None:
+def test_shares_by_shared_unit_else_equal() -> None:
+    """Рушій не тлумачить одиниць (ні об'єму, ні площі × товщини): лише спільна одиниця рядка."""
+
     def item(**kw) -> SplitItem:
         return SplitItem(start="xxxxxxxx", target=True, **kw)
 
-    by_m2 = shares([item(quantity=10, unit="m2", thickness_mm=100), item(quantity=10, unit="m3")])
-    assert by_m2 == pytest.approx([1 / 11, 10 / 11])
-    by_pcs = shares([item(quantity=1, unit="pcs"), item(quantity=3, unit="pcs")])
-    assert by_pcs == pytest.approx([0.25, 0.75])
-    assert shares([item(quantity=1, unit="pcs"), item(quantity=3, unit="kg")]) == [0.5, 0.5]
+    by_kg = shares([item(quantity=1, unit="kg"), item(quantity=3, unit="KG")])
+    assert by_kg == pytest.approx([0.25, 0.75])
+    by_m3 = shares([item(quantity=10, unit="m³"), item(quantity=30, unit="m3")])
+    assert by_m3 == pytest.approx([0.25, 0.75])
+    assert shares([item(quantity=1, unit="m2"), item(quantity=3, unit="m3")]) == [0.5, 0.5]
     assert shares([item(), item(), item(), item()]) == [0.25] * 4
 
 
@@ -141,9 +140,9 @@ def test_split_rows_creates_item_records_and_allocates_amounts(tmp_path: Path) -
     assert out["source_row"].to_list() == [1, 1, 1, 2, 3, 4, 5, 6, 6, 6]
     assert out["split_status"].to_list()[:5] == ["split", "split", "split", "single", "split"]
 
-    volumes = [28.8 * 0.05, 316.8 * 0.05, 43.2 * 0.17]
+    areas = [28.8, 316.8, 43.2]
     izovat = out.filter(pl.col("source_row") == 1)
-    assert izovat["item_share"].to_list() == pytest.approx([v / sum(volumes) for v in volumes])
+    assert izovat["item_share"].to_list() == pytest.approx([v / sum(areas) for v in areas])
     assert izovat["GRN"].sum() == pytest.approx(1000.0)
     assert izovat["item_no"].to_list() == [1, 2, 3] and izovat["item_count"].to_list() == [3, 3, 3]
 
@@ -216,6 +215,10 @@ def test_candidate_needs_two_quantities() -> None:
     assert is_candidate("ALU M 20x1000 - 150 рулонів. ALU M 30x1000 - 180 рулонів.")
     assert is_candidate("47,52м3Плита 21,12м3")
     assert not is_candidate("IZOVAT 90 плита - 20.736 М3")
+    # Одиниці будь-якого ринку, не лише з переліку: рушій їх не тлумачить.
+    assert is_candidate("Олія соняшникова 5 л; Олія оливкова 10 л")
+    assert is_candidate("Черевики шкіряні 12 пар; Чоботи 8 пар")
+    assert not is_candidate("Труба сталева 57х3, 1200х600х50мм - 10 М3")
 
 
 # ── CLI ──────────────────────────────────────────────────────────────────────

@@ -40,7 +40,7 @@ class FakeLLM:
         reply = self.responder(row_of(prompt), prompt)
         return reply if isinstance(reply, str) else json.dumps(reply, ensure_ascii=False)
 
-    def cost(self) -> float:
+    def cost(self) -> float | None:
         return self.usage.cost(0.30, 2.50)
 
 

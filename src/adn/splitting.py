@@ -2,8 +2,9 @@
 
 Модель повертає не копії товарів, а маркери їх початку (дослівно з рядка); товари ріжуться
 за позиціями маркерів локально. Числові колонки рядка (вага, вартість) діляться між товарами
-пропорційно кількості кожного. Товари поза ринком не стають записами, і їхня частка не
-переходить на інші. Відповіді кешуються в splits.yml за хешем опису: повторний запуск — без LLM.
+пропорційно кількості кожного в одній спільній одиниці: яку саме — вирішує модель, рушій одиниць
+не тлумачить. Товари поза ринком не стають записами, і їхня частка не переходить на інші.
+Відповіді кешуються в splits.yml за хешем опису: повторний запуск — без LLM.
 """
 
 from __future__ import annotations
@@ -34,7 +35,7 @@ from adn.schemas import ResponseError, SplitAnswer, SplitItem
 
 TASK = "split"
 SPLIT_PROMPT_CHARS = 6000  # декларацію не обрізаємо: маркери шукаються в повному тексті
-SPLIT_OUTPUT_TOKENS = 2048
+SPLIT_OUTPUT_TOKENS = 2048  # JSON усіх товарів рядка (роздуми — понад це)
 MIN_START_CHARS = 8
 
 _NUMBER = re.compile(r"\d+(?:[.,]\d+)?")
@@ -110,31 +111,24 @@ class SplitCache:
         _atomic_write(self.path, self.data)
 
 
-# Кількість поставки за класами одиниць. Один товар зазвичай має по одній кількості в кількох
-# одиницях («76 м3 — 1056 шт»); кілька товарів — кілька кількостей ОДНІЄЇ одиниці
-# («28,8 м.кв; 316,8 м.кв»). Без межі слова: одиниця буває злита з наступним словом.
-# «кг/м³» — густина, не кількість.
-_QTY_UNITS = {
-    "m2": r"м\.?\s*кв|кв\.?\s*м|м2|м²|m2|m²",
-    "m3": r"м\.?\s*куб|м3|м³|m3|m³",
-    "pcs": r"шт|pcs",
-    "pack": r"упак|піддон|палет|pallet",
-    "kg": r"кг(?!\s*/)|kg(?!\s*/)",
-}
-_QTY_MARKS = [re.compile(rf"(?i)\d+(?:[.,]\d+)?\s*(?:{units})") for units in _QTY_UNITS.values()]
-
-
-# Лічильне слово ринку, якого рушій не знає («150 рулонів … 180 рулонів»): те саме слово
-# (спільна основа) після числа двічі.
-_COUNTED_WORD = re.compile(r"(?i)\b\d+(?:[.,]\d+)?\s+([^\W\d_]{4,})")
+# Кількість — число з одиницею або лічильним словом після нього, якою б вона не була: м3, кг, л,
+# шт, «рулонів» (рушій одиниць не знає й не тлумачить). Один товар зазвичай має по одній кількості
+# в кількох одиницях («76 м3 — 1056 шт»); кілька товарів — кілька кількостей ОДНІЄЇ одиниці
+# («28,8 м.кв; 316,8 м.кв»). Не кількість: число всередині розміру («1200х600х50мм»), роздільник
+# розміру («57х3») і величина «на одиницю» («35 кг/м3»).
+_AMOUNT = re.compile(r"(?<![xх×*\d.,])\d+(?:[.,]\d+)?\s*([^\W\d_]+)([23³²]?)(\s*/)?", re.IGNORECASE)
+_SIZE_SEPARATORS = {"x", "х", "×"}
 
 
 def is_candidate(text: str) -> bool:
     """Щонайменше дві кількості в одній одиниці — можливо, кілька товарів."""
-    if any(len(mark.findall(text)) >= 2 for mark in _QTY_MARKS):
-        return True
-    stems = Counter(match.group(1).casefold()[:5] for match in _COUNTED_WORD.finditer(text))
-    return any(count >= 2 for count in stems.values())
+    units: Counter[str] = Counter()
+    for word, power, per in _AMOUNT.findall(text):
+        unit = word.casefold()
+        if per or unit in _SIZE_SEPARATORS:
+            continue
+        units[(unit + power.replace("³", "3").replace("²", "2"))[:4]] += 1
+    return any(count >= 2 for count in units.values())
 
 
 # ── Розрізання за маркерами ──────────────────────────────────────────────────
@@ -201,26 +195,11 @@ def _check_numbers(item: SplitItem, span: str) -> None:
     shown = clip(span, 80)
     if item.quantity is not None and not _has_number(span, item.quantity):
         raise ResponseError(f"quantity {item.quantity:g} немає в тексті товару «{shown}»: бери число з нього")
-    if item.thickness_mm is not None and not _has_number(span, item.thickness_mm):
-        raise ResponseError(f"thickness_mm {item.thickness_mm:g} немає в тексті товару «{shown}»")
-
-
-def _volume(item: SplitItem) -> float | None:
-    if item.quantity is None:
-        return None
-    if item.unit == "m3":
-        return item.quantity
-    if item.unit == "m2" and item.thickness_mm:
-        return item.quantity * item.thickness_mm / 1000
-    return None
 
 
 def shares(items: list[SplitItem]) -> list[float]:
-    """Частки всіх товарів рядка (разом 1): за об'ємом, інакше за кількістю однієї одиниці, інакше порівну."""
-    volumes = [_volume(item) for item in items]
-    if all(v is not None for v in volumes) and sum(volumes) > 0:  # type: ignore[arg-type]
-        weights = [float(v) for v in volumes]  # type: ignore[arg-type]
-    elif (
+    """Частки всіх товарів рядка (разом 1): за кількістю в спільній одиниці, інакше порівну."""
+    if (
         all(i.quantity is not None and i.unit is not None and i.unit == items[0].unit for i in items)
         and sum(i.quantity or 0 for i in items) > 0
     ):

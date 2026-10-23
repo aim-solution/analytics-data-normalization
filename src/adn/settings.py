@@ -45,14 +45,16 @@ class LLMSettings(BaseSettings):
         validation_alias=AliasChoices("LLM_RETRIES", "VERTEX_RETRIES"),
     )
 
-    # Бюджет «роздумів» Gemini 2.5. 0 вимикає їх (вони тарифікуються як вихідні токени);
-    # -1 — динамічний; порожнє значення не передається в API.
-    thinking_budget: int | None = Field(0, validation_alias="LLM_THINKING_BUDGET")
+    # Бюджет «роздумів» Gemini 2.5: модель зважує, що за товар у рядку, а не лише збіг слів із
+    # конфігом. 0 вимикає їх; -1 — динамічний; порожнє значення не передається в API.
+    # Роздуми тарифікуються як вихідні токени.
+    thinking_budget: int | None = Field(1024, validation_alias="LLM_THINKING_BUDGET")
+    # Ліміт самої відповіді (JSON). Бюджет роздумів клієнт додає зверху (llm.output_limit).
     max_output_tokens: int = Field(512, gt=0, validation_alias="LLM_MAX_OUTPUT_TOKENS")
 
     # Ціни за 1M токенів, USD (для підсумку витрат). Типово — gemini-2.5-flash.
-    price_input_1m: float = Field(0.30, ge=0, validation_alias="LLM_PRICE_INPUT_1M")
-    price_output_1m: float = Field(2.50, ge=0, validation_alias="LLM_PRICE_OUTPUT_1M")
+    price_input_1m: float | None = Field(None, ge=0, validation_alias="LLM_PRICE_INPUT_1M")
+    price_output_1m: float | None = Field(None, ge=0, validation_alias="LLM_PRICE_OUTPUT_1M")
 
     @field_validator(
         "project", "api_key", "thinking_budget", "model_filter", "model_split", "model_parse", mode="before"
