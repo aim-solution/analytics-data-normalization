@@ -49,6 +49,15 @@ def test_thermal_insulation_example_config_loads() -> None:
     assert specs[4].is_measure and specs[5].is_measure
 
 
+@pytest.mark.parametrize("source", ["pdv", "customs"])
+def test_advertising_sheets_example_configs_load(source: str) -> None:
+    cfg = load_config(Path(f"examples/advertising-sheets.{source}.config.yaml"), require_fields=True)
+    specs = cfg.field_specs()
+    assert [s.name for s in specs] == ["тип", "Brand", "розмір", "товщина"]
+    assert specs[0].kind is FieldKind.ENUM and len(specs[0].values) == 11
+    assert specs[3].is_measure
+
+
 def test_config_loads_free_and_closed_fields(tmp_path: Path) -> None:
     cfg = load_config(
         write(tmp_path, 'name: A\ndescription: B\nfields:\n  "x": "hint"\n  "y": [a, b]\n'),

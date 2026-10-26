@@ -128,3 +128,11 @@ ruff check src tests
 Code map: `engine.py` (pick → ask → validate → apply loop), `filtering.py`, `splitting.py` and
 `parsing.py` (the three steps), `rules.py` (regex checks and YAML stores), `prompts.py`, `llm.py`
 (Gemini client and cost tracking), `cli.py`.
+
+## Roadmap
+
+- The config (`name`, `description`, `fields`: list, `values` + `hint`, `measure`, free text) is the contract for a future
+  service with a form that builds it; a JSON Schema can be exported from the pydantic `MarketConfig`.
+- The VAT and customs configs of one market differ only by a short paragraph about the source (see
+  `examples/advertising-sheets.*.config.yaml`); a service would keep one market definition plus per-source notes.
+- The form can collect the `description` step by step (what is in, what is out, the unit of volume) and the fields from a table.
