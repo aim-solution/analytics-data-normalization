@@ -39,6 +39,9 @@ SPLIT_OUTPUT_TOKENS = 2048  # JSON усіх товарів рядка (розд�
 MIN_START_CHARS = 8
 
 _NUMBER = re.compile(r"\d+(?:[.,]\d+)?")
+# Розряди можуть бути розділені пробілом («1 875,75»), зокрема нерозривним.
+_GROUPED_NUMBER = re.compile(r"\d{1,3}(?:[ \u00a0\u202f]\d{3})+(?:[.,]\d+)?")
+_DIGIT_GROUP = re.compile(r"[ \u00a0\u202f]")
 _SPACES = re.compile(r"\s+")
 
 
@@ -150,8 +153,8 @@ def _find(text: str, marker: str, start: int) -> int:
 
 
 def _has_number(span: str, number: float) -> bool:
-    for raw in _NUMBER.findall(span):
-        value = float(raw.replace(",", "."))
+    for raw in [*_NUMBER.findall(span), *_GROUPED_NUMBER.findall(span)]:
+        value = float(_DIGIT_GROUP.sub("", raw).replace(",", "."))
         if abs(value - number) <= 1e-6 * max(1.0, abs(number)):
             return True
     return False

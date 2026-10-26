@@ -118,6 +118,24 @@ def test_cut_rejects_markers_that_are_missing_out_of_order_or_short() -> None:
         cut(IZOVAT, SplitAnswer.model_validate(wrong_qty))
 
 
+def test_cut_accepts_quantity_with_spaced_thousands() -> None:
+    text = "Листи ПВХ: PALIGHT 3,00мм (300 листів)- 1 875,75 кв.м; PALIGHT 4,00мм (110 листів)- 687,78 кв.м"
+    answer = SplitAnswer.model_validate(
+        {
+            "items": [
+                {"start": "PALIGHT 3,00мм", "target": True, "quantity": 1875.75, "unit": "m2"},
+                {"start": "PALIGHT 4,00мм", "target": True, "quantity": 687.78, "unit": "m2"},
+            ]
+        }
+    )
+    assert len(cut(text, answer)[1]) == 2
+    answer.items[0].quantity = 300
+    assert len(cut(text, answer)[1]) == 2
+    answer.items[0].quantity = 875.5
+    with pytest.raises(ResponseError, match=r"quantity 875\.5"):
+        cut(text, answer)
+
+
 def test_shares_by_shared_unit_else_equal() -> None:
     """Рушій не тлумачить одиниць (ні об'єму, ні площі × товщини): лише спільна одиниця рядка."""
 
