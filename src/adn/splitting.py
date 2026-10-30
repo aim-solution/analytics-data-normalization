@@ -41,6 +41,8 @@ MIN_START_CHARS = 8
 _NUMBER = re.compile(r"\d+(?:[.,]\d+)?")
 # Розряди можуть бути розділені пробілом («1 875,75»), зокрема нерозривним.
 _GROUPED_NUMBER = re.compile(r"\d{1,3}(?:[ \u00a0\u202f]\d{3})+(?:[.,]\d+)?")
+# Або крапкою з комою в десяткових («1.500,6000»).
+_DOT_GROUPED_NUMBER = re.compile(r"\d{1,3}(?:\.\d{3})+(?:,\d+)?")
 _DIGIT_GROUP = re.compile(r"[ \u00a0\u202f]")
 _SPACES = re.compile(r"\s+")
 
@@ -56,6 +58,8 @@ class SplitStatus(StrEnum):
 class Piece:
     text: str  # шапка + товар + хвіст (що бачить parse)
     share: float  # частка числових колонок рядка
+    quantity: float | None = None  # кількість товару з опису і її одиниця (нормалізована)
+    unit: str | None = None
 
 
 @dataclass(frozen=True)
@@ -153,8 +157,13 @@ def _find(text: str, marker: str, start: int) -> int:
 
 
 def _has_number(span: str, number: float) -> bool:
-    for raw in [*_NUMBER.findall(span), *_GROUPED_NUMBER.findall(span)]:
-        value = float(_DIGIT_GROUP.sub("", raw).replace(",", "."))
+    candidates = [
+        *(_DIGIT_GROUP.sub("", raw).replace(",", ".") for raw in _NUMBER.findall(span)),
+        *(_DIGIT_GROUP.sub("", raw).replace(",", ".") for raw in _GROUPED_NUMBER.findall(span)),
+        *(raw.replace(".", "").replace(",", ".") for raw in _DOT_GROUPED_NUMBER.findall(span)),
+    ]
+    for raw in candidates:
+        value = float(raw)
         if abs(value - number) <= 1e-6 * max(1.0, abs(number)):
             return True
     return False
@@ -219,7 +228,14 @@ def pieces(text: str, answer: SplitAnswer) -> list[Piece]:
     result = []
     for item, span, share in zip(answer.items, spans, shares(answer.items), strict=True):
         if item.target:
-            result.append(Piece(text=" ".join(p for p in (header, span, footer) if p), share=share))
+            result.append(
+                Piece(
+                    text=" ".join(p for p in (header, span, footer) if p),
+                    share=share,
+                    quantity=item.quantity,
+                    unit=item.unit,
+                )
+            )
     return result
 
 
@@ -303,16 +319,29 @@ def _build(
     item_no: list[int] = []
     item_count: list[int] = []
     item_share: list[float] = []
+    item_quantity: list[float | None] = []
+    item_unit: list[str | None] = []
     item_text: list[str | None] = []
     status: list[str | None] = []
     excluded: list[int] = []  # позиції у виході, де include стає false (no_target)
     tally = {s: 0 for s in SplitStatus}
 
-    def emit(row: int, no: int, count: int, share: float, text: str | None, st: SplitStatus | None) -> None:
+    def emit(
+        row: int,
+        no: int,
+        count: int,
+        share: float,
+        text: str | None,
+        st: SplitStatus | None,
+        quantity: float | None = None,
+        unit: str | None = None,
+    ) -> None:
         rows.append(row)
         item_no.append(no)
         item_count.append(count)
         item_share.append(share)
+        item_quantity.append(quantity)
+        item_unit.append(unit)
         item_text.append(text)
         status.append(st.value if st else None)
 
@@ -337,13 +366,15 @@ def _build(
             st = SplitStatus.SPLIT if len(answer.items) > 1 else SplitStatus.SINGLE
             tally[st] += 1
             for no, piece in enumerate(found, start=1):
-                emit(row, no, len(found), piece.share, piece.text, st)
+                emit(row, no, len(found), piece.share, piece.text, st, piece.quantity, piece.unit)
 
     out = frame[rows].with_columns(
         pl.Series("source_row", [r + 1 for r in rows], dtype=pl.Int64),
         pl.Series("item_no", item_no, dtype=pl.Int64),
         pl.Series("item_count", item_count, dtype=pl.Int64),
         pl.Series("item_share", item_share, dtype=pl.Float64),
+        pl.Series("item_quantity", item_quantity, dtype=pl.Float64),
+        pl.Series("item_unit", item_unit, dtype=pl.String),
         pl.Series(ITEM_TEXT_COLUMN, item_text, dtype=pl.String),
         pl.Series("split_status", status, dtype=pl.String),
     )

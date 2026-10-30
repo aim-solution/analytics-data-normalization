@@ -9,7 +9,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, Generic, TypeVar
 
@@ -58,7 +58,9 @@ class StepEvent:
     """Подія для UI: один крок циклу."""
 
     task: str
-    kind: str  # include | exclude | value | fallback | failed
+    # filter/split: include | exclude | split | fallback | failed;
+    # parse: pattern | exact | null | anchor | unresolved
+    kind: str
     pattern: str
     value: str | None
     uniques: int
@@ -68,6 +70,7 @@ class StepEvent:
     calls: int
     cost: float | None
     note: str = ""
+    row: str = ""  # фрагмент рядка, про який крок (рішення лише для нього чи невирішений)
 
 
 StepCallback = Callable[[StepEvent], None]
@@ -76,8 +79,15 @@ StepCallback = Callable[[StepEvent], None]
 # ── Каталог унікальних описів ────────────────────────────────────────────────
 
 
+# «1.500,6000» → «1500,6000»: крапка розряду всередині числа з комою збила б шаблон на «500,6000».
+_DOT_THOUSANDS = r"(\d)\.(\d{3}(?:\.\d{3})*,\d)"
+
+
 def normalize(texts: pl.Series) -> pl.Series:
-    return texts.cast(pl.String).fill_null("").str.replace_all(r"\s+", " ").str.strip_chars()
+    cleaned = texts.cast(pl.String).fill_null("").str.replace_all(r"\s+", " ").str.strip_chars()
+    for _ in range(3):  # по одній крапці за прохід: «1.234.567,8»
+        cleaned = cleaned.str.replace_all(_DOT_THOUSANDS, "${1}${2}")
+    return cleaned
 
 
 # Обсяг поставки — число з лічильною одиницею — не ознака товару. Одиниці міри (м², м³, кг, л)
@@ -103,10 +113,15 @@ _REGISTRY_ID = (
 )
 
 
+# «арт. 90202792-1500,60м2»: дефіс перед кількістю з комою — роздільник, не частина номера.
+_DASH_BEFORE_DECIMAL = r"(\d)-(\d+,\d+\s*[^\W\d_])"
+
+
 def stabilize(texts: pl.Series) -> pl.Series:
     """Ключ унікальності без обсягу поставки та реєстраційного номера рядка."""
     return (
         texts.str.replace_all(_SHIPMENT_QTY, " ")
+        .str.replace_all(_DASH_BEFORE_DECIMAL, "${1} ${2}")
         .str.replace_all(_REGISTRY_ID, " ")
         .str.replace_all(r"\s+", " ")
         .str.strip_chars()
@@ -259,6 +274,8 @@ class Asked(Generic[T]):
     partial: BaseModel | None  # розібрана за схемою, але відхилена перевіркою
     error: str | None
     calls: int = 0  # скільки generate зроблено в цій спробі (ліміт max_calls на поле, не на файл)
+    # Відхилені відповіді по черзі: (розібрана відповідь або None, причина для аналітика).
+    rejected: list[tuple[BaseModel | None, str]] = field(default_factory=list)
 
 
 def ask(
@@ -271,6 +288,7 @@ def ask(
     validate: Callable[[Any], T],
     retries: int,
     known_values: Sequence[str] = (),
+    hints: Sequence[str] = (),
     prompt_chars: int = MAX_PROMPT_CHARS,
     clip_mode: ClipMode = ClipMode.HEAD,
     max_output_tokens: int | None = None,
@@ -283,6 +301,7 @@ def ask(
     feedback: str | None = None
     second_look = False  # фідбек — прохання перепитати (RecheckRequest), а не відмова
     partial: BaseModel | None = None
+    rejected: list[tuple[BaseModel | None, str]] = []
     calls = 0
     remaining = retries + 1
     extra_json = JSON_RETRIES
@@ -293,6 +312,7 @@ def ask(
             similar,
             feedback,
             known_values=known_values,
+            hints=hints,
             second_look=second_look,
         )
         raw = llm.generate(system=system, prompt=prompt, schema=schema, max_output_tokens=max_output_tokens)
@@ -301,16 +321,18 @@ def ask(
             parsed = parse_answer(schema, raw)
         except ResponseError as exc:
             feedback, second_look = str(exc), False
+            rejected.append((None, exc.reason))
             if is_json_error(feedback) and extra_json > 0:
                 extra_json -= 1
                 continue
             remaining -= 1
             continue
         try:
-            return Asked(answer=validate(parsed), partial=parsed, error=None, calls=calls)
+            return Asked(answer=validate(parsed), partial=parsed, error=None, calls=calls, rejected=rejected)
         except RecheckRequest as exc:
             partial = parsed
             feedback, second_look = str(exc), True
+            rejected.append((parsed, exc.reason))
             if extra_recheck > 0:
                 extra_recheck -= 1
                 continue
@@ -318,5 +340,6 @@ def ask(
         except ResponseError as exc:
             partial = parsed
             feedback, second_look = str(exc), False
+            rejected.append((parsed, exc.reason))
             remaining -= 1
-    return Asked(answer=None, partial=partial, error=feedback, calls=calls)
+    return Asked(answer=None, partial=partial, error=feedback, calls=calls, rejected=rejected)

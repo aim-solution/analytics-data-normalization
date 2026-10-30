@@ -18,7 +18,16 @@ from pydantic import BaseModel, ConfigDict, StringConstraints, ValidationError, 
 INCLUDE_COLUMN = "include"
 # split: один рядок декларації → запис на кожен товар ринку.
 ITEM_TEXT_COLUMN = "item_text"
-SPLIT_COLUMNS = ("source_row", "item_no", "item_count", "item_share", ITEM_TEXT_COLUMN, "split_status")
+SPLIT_COLUMNS = (
+    "source_row",
+    "item_no",
+    "item_count",
+    "item_share",
+    "item_quantity",
+    "item_unit",
+    ITEM_TEXT_COLUMN,
+    "split_status",
+)
 RESERVED_COLUMNS = frozenset({INCLUDE_COLUMN, *SPLIT_COLUMNS})
 FIELD_TYPES = frozenset({"measure"})
 

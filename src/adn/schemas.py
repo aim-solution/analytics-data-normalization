@@ -9,10 +9,17 @@ from typing import TypeVar
 from pydantic import BaseModel, ConfigDict, ValidationError, field_validator, model_validator
 
 JSON_ERROR_PREFIX = "невалідний JSON"
+_CUT_OFF = "відповідь обірвана або порожня (не JSON)"
 
 
 class ResponseError(ValueError):
-    """Відповідь LLM не пройшла валідацію. Текст помилки повертається моделі для виправлення."""
+    """Відповідь LLM не пройшла валідацію. Текст помилки повертається моделі для виправлення.
+
+    `reason` — те саме коротко для аналітика в лозі: що не так із відповіддю, без інструкцій моделі."""
+
+    def __init__(self, message: str, reason: str | None = None) -> None:
+        super().__init__(message)
+        self.reason = reason or message
 
 
 class RecheckRequest(ResponseError):
@@ -138,16 +145,16 @@ def parse_answer(model: type[M], raw: str) -> M:
     """JSON → модель; будь-яка помилка перетворюється на ResponseError з поясненням."""
     text = _FENCE.sub("", raw.strip())
     if not text:
-        raise ResponseError("порожня відповідь; потрібен JSON-об'єкт")
+        raise ResponseError("порожня відповідь; потрібен JSON-об'єкт", _CUT_OFF)
     try:
         return model.model_validate_json(text)
     except ValidationError as exc:
         json_detail = _json_invalid_detail(exc)
         if json_detail:
-            raise ResponseError(f"{JSON_ERROR_PREFIX}: {json_detail}") from exc
+            raise ResponseError(f"{JSON_ERROR_PREFIX}: {json_detail}", _CUT_OFF) from exc
         details = "; ".join(
             f"{'.'.join(map(str, e['loc'])) or 'відповідь'}: {e['msg']}" for e in exc.errors()
         )
-        raise ResponseError(details) from exc
+        raise ResponseError(details, f"відповідь не за схемою ({details})") from exc
     except json.JSONDecodeError as exc:
-        raise ResponseError(f"{JSON_ERROR_PREFIX}: {exc.msg}") from exc
+        raise ResponseError(f"{JSON_ERROR_PREFIX}: {exc.msg}", _CUT_OFF) from exc

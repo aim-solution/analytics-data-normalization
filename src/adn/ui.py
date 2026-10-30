@@ -32,12 +32,20 @@ err_console = Console(stderr=True)
 _KIND_STYLE = {
     "include": ("green", "+ include"),
     "exclude": ("red", "− exclude"),
-    "value": ("cyan", "◆ value"),
     "fallback": ("yellow", "≈ exact"),
     "split": ("magenta", "✂ split"),
     "failed": ("bold red", "✗ failed"),
+    # parse
+    "pattern": ("cyan", "◆ патерн"),  # загальний патерн: значення всім рядкам, де він збігся
+    "exact": ("cyan", "◇ рядок"),  # значення лише цього рядка
+    "null": ("dim", "∅ немає"),  # модель: характеристики в рядку немає (лише цей рядок)
+    "anchor": ("yellow", "≈ якір"),  # патерн моделі відхилено, збережено слово самого значення
+    "secondary": ("yellow", "≈ запасний"),  # ширший за рядок патерн: лише рядки без іншого збігу
+    "unresolved": ("yellow", "✗ не вирішено"),  # жодна відповідь не пройшла перевірку; спитаємо знову
 }
 _PATTERN_WIDTH = 80
+_LABEL_WIDTH = 13
+_INDENT = " " * (_LABEL_WIDTH + 1)
 
 
 def fail(message: str) -> None:
@@ -46,6 +54,15 @@ def fail(message: str) -> None:
 
 def n(value: int) -> str:
     return f"{value:,}".replace(",", " ")
+
+
+def rows_word(count: int) -> str:
+    """1 рядок, 2 рядки, 5 рядків, 21 рядок."""
+    if count % 10 == 1 and count % 100 != 11:
+        return "рядок"
+    if 2 <= count % 10 <= 4 and not 12 <= count % 100 <= 14:
+        return "рядки"
+    return "рядків"
 
 
 def clock(seconds: float) -> str:
@@ -115,18 +132,24 @@ def _step_line(event: StepEvent) -> str:
     pattern = (
         event.pattern if len(event.pattern) <= _PATTERN_WIDTH else event.pattern[: _PATTERN_WIDTH - 1] + "…"
     )
-    head = f"[{style}]{label:<10}[/]"
-    if event.kind == "failed":
-        return f"{head} [dim]{escape(event.task)}[/] {escape(event.note)}"
-    value = ""
-    if event.kind in {"value", "fallback"} and event.value is not None:
-        shown = event.value if event.value else "∅"
-        value = f" → [bold]{escape(shown)}[/]"
+    head = f"[{style}]{label:<{_LABEL_WIDTH}}[/]"
     task = "" if event.kind in {"include", "exclude", "split"} else f" [dim]{escape(event.task)}[/]"
-    line = (
-        f"{head}{task}{value}  [dim]{n(event.rows)} рядків / {n(event.uniques)} унік.[/]  {escape(pattern)}"
-    )
-    return line + (f"\n           [yellow]{escape(event.note)}[/]" if event.note else "")
+    if event.kind == "failed":
+        return f"{head}{task} {escape(event.note)}"
+    line = head + task
+    if event.value is not None and event.kind != "null":
+        line += f" → [bold]{escape(event.value or '∅')}[/]"
+    if event.rows:
+        uniques = f" / {n(event.uniques)} унік." if event.uniques != event.rows else ""
+        line += f"  [dim]{n(event.rows)} {rows_word(event.rows)}{uniques}[/]"
+    if pattern:
+        line += f"  {escape(pattern)}"
+    if event.row:
+        line += f"  [dim]«{escape(event.row)}»[/]"
+    note_style = "yellow" if event.kind in {"unresolved", "anchor", "fallback", "secondary"} else "dim"
+    for note in event.note.splitlines():
+        line += f"\n{_INDENT}[{note_style}]{escape(note)}[/]"
+    return line
 
 
 def print_usage(llm: LLMClient) -> None:

@@ -126,15 +126,21 @@ def extract_system(config: MarketConfig, spec: FieldSpec) -> str:
             "- `value` is ONE number with the unit shown in MEANING, in ONE consistent format "
             "across rows (copy the example from MEANING). Never a range, never several numbers.\n"
             "- MEANING sets the unit and the format; use your knowledge of the market to tell which "
-            "number in the row is this characteristic."
+            "number in the row is this characteristic.\n"
+            "- A number tied to a counting word (pieces, sheets, rolls, packs, pallets in any language: "
+            "pcs, шт, листів, рулонів, упаковок…, before or after the number) is a shipped quantity, "
+            'never this characteristic: do not capture it and do not rescale it ("листів 45" is 45 '
+            "sheets, not 4.5 or 45 of the unit). If no other number in the row is this "
+            "characteristic, set `value` to null."
         )
         null_rule = (
             "- `pattern` puts that number in ONE capture group `(…)` and says WHERE it stands, so it "
             "fills every row written the same way: the number next to a unit or a label word (from MEANING "
             "or the characteristic's name) "
-            "(`(\\d+)\\s*UNIT`, `WORD\\W*(\\d+)`), or its place inside a size written the same "
-            "way (`\\d+x\\d+x(\\d+)`). Use (?:…) for every other group. The captured number with the "
-            "unit of `value` becomes the value of each matched row.\n"
+            "(`(\\d+(?:[.,]\\d+)?)\\s*UNIT`, `WORD\\W*(\\d+)`), or its place inside a size written the "
+            "same way (`\\d+x\\d+x(\\d+)`). Rows may write the unit in another script or case (mm/мм). "
+            "Use (?:…) for every other group. The captured number with the unit of `value` becomes the "
+            "value of each matched row.\n"
             "- When rows write sizes in a different order, make the pattern follow this row's layout "
             "(separators, digit counts, unit) so it never captures another part of a size. Never a bare "
             "number; no brand, product line, grade, composition or the rest of the row.\n"
@@ -239,6 +245,8 @@ when several items begin with the same name, include their dimensions to make ea
 unit as a short symbol, the same spelling for every item (e.g. m3, m2, kg, l, pcs). When items state \
 amounts in several units, use the unit that all items of the row share; prefer the unit in which \
 amounts of this market are usually compared. Not a size, density or other property of the good. \
+Read the whole number: a dash before it is a separator, not a minus, and `.` or a space may group \
+thousands while `,` is the decimal mark (`-1.500,60м2` is 1500.6, `-1500,60м2` is 1500.6). \
 null when the item states no amount.
 - `footer_start`: VERBATIM first words of the shared tail after the last item, or null when there \
 is none."""
@@ -250,8 +258,14 @@ def row_prompt(
     feedback: str | None = None,
     known_values: Sequence[str] = (),
     second_look: bool = False,
+    hints: Sequence[str] = (),
 ) -> str:
     parts = [f"ROW:\n{text}"]
+    if hints:
+        parts.append(
+            "NUMBERS FOUND NEXT TO THE UNIT IN ROW (a hint from text search, not an answer; you decide "
+            "whether one of them is this characteristic of the row's item): " + ", ".join(hints)
+        )
     if known_values:
         shown = ", ".join(f'"{v}"' for v in known_values[:MAX_KNOWN_VALUES])
         parts.append(

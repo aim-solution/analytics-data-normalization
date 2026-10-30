@@ -51,6 +51,11 @@ fields:
     hint: "товщина в мм, наприклад «100 мм»"
 ```
 
+A `measure` field lands in the table as a plain number (Float64), so it can go straight into a
+formula. The unit is taken from the example in `hint` and goes into the column name: `товщина (мм)`,
+or just the field name when it already is the unit (`"кг"` → `кг`). Without a unit in the hint the
+column keeps the field name. Patterns and saved state keep the unit (`{} мм`).
+
 Write it the way you would brief a colleague: no brand lists, sizes or spelling variants —
 the model and the saved patterns handle those. The config is a reference, not a rulebook: the
 model follows it wherever it speaks, and where it is silent it decides from its own knowledge of
@@ -82,12 +87,34 @@ adn customs parse  my-project -c $CFG -f $FILE   # 3. extract fields        → 
    that matches rows already excluded, or an exclude that would also drop undecided rows resembling
    confirmed in-market ones — the model sees those rows once and either confirms or narrows it.
 2. **split** (customs only): a declaration listing several products becomes one row per in-market
-   product. It adds `item_text`, `item_share`, `source_row`, `item_no`, `item_count` and `split_status`.
+   product. It adds `item_text`, `item_share`, `item_quantity`, `item_unit` (the item's own quantity and normalized unit from the text; empty when unknown), `source_row`, `item_no`, `item_count` and `split_status`.
    Amount columns (`KOL1`, `GRN`, `USD`, …) are divided in proportion to each item's quantity in the
    unit all items of the row share (the model picks it; say in the `description` which unit matters
    for the market). Without a shared unit, equally. Out-of-market items are dropped along with their share.
 3. **parse**: fills one column per field. On a split file it reads `item_text`, so each product is
    parsed on its own.
+
+### When the model's answer is not accepted
+
+parse checks every answer before it is applied. A row whose answers fail both attempts is handled
+like this:
+
+- **The pattern only clashes with rows that are already decided.** For example, the brand
+  `Polycasa` also appears as the manufacturer in rows whose brand is `AKRYLON`. If the model insists
+  on that pattern, it is saved as a *secondary* pattern (`≈ запасний` in the log). A secondary
+  pattern fills only rows that no other pattern or exact decision covers. It never changes a decided
+  row, and any new general pattern overrides it.
+- **Anything else.** The row stays empty. If the model proposed a value, the proposal goes into
+  `pending.yml` together with the rejection reasons, and parse reports how many proposals are waiting:
+
+  ```bash
+  adn customs review my-project                # full row with the value highlighted; a / r / s / q
+  adn customs review my-project --approve-all  # accept everything
+  adn customs parse my-project -c $CFG -f $FILE --max-calls 0   # apply the decisions without the LLM
+  ```
+
+  `a` saves the value for that exact row (`rows.yml`). `r` records "no value", so the row is never
+  asked again. `s` leaves the proposal in the queue.
 
 By default the file is updated in place (data only, no formatting). Use `-o out.xlsx` to write
 elsewhere; this is required when the workbook has more than one sheet.
@@ -97,7 +124,7 @@ elsewhere; this is required when the workbook has more than one sheet.
 | Option | Effect |
 |---|---|
 | `--max-calls N` | LLM call budget (default 500; per field for `parse`). `0` re-applies saved patterns only, without credentials. |
-| `--fresh` | Discard the project's saved patterns and start over. |
+| `--fresh` | Discard the project's saved patterns (including secondary patterns and pending proposals for those fields) and start over. |
 | `--only FIELD` | `parse` just this field (repeatable). |
 
 Interrupting with Ctrl+C is safe: everything learned so far is saved, and the next run continues from there.
@@ -113,6 +140,8 @@ it is human-readable, and you can edit it.
 | `patterns.yml` | field → value → regexes |
 | `rows.yml` | decisions for single long rows, stored as row hashes |
 | `splits.yml` | cached split of each multi-product declaration |
+| `secondary_patterns.yml` | secondary patterns: only fill rows that no other rule covers |
+| `pending.yml` | model proposals waiting for `review` (full row, value, pattern, reasons) |
 
 The final columns depend only on these files, so the same files always give the same table.
 After changing how text is normalized, ADN warns about saved exact matches that no longer

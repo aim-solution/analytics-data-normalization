@@ -53,9 +53,10 @@ def test_thermal_insulation_example_config_loads() -> None:
 def test_advertising_sheets_example_configs_load(source: str) -> None:
     cfg = load_config(Path(f"examples/advertising-sheets.{source}.config.yaml"), require_fields=True)
     specs = cfg.field_specs()
-    assert [s.name for s in specs] == ["тип", "Brand", "розмір", "товщина"]
-    assert specs[0].kind is FieldKind.ENUM and len(specs[0].values) == 11
-    assert specs[3].is_measure
+    names = ["тип", "Brand", "розмір", "товщина"] + (["кг", "м²"] if source == "customs" else [])
+    assert [s.name for s in specs] == names
+    assert specs[0].kind is FieldKind.ENUM and len(specs[0].values) == 12
+    assert all(s.is_measure for s in specs[3:])
 
 
 def test_config_loads_free_and_closed_fields(tmp_path: Path) -> None:
@@ -145,6 +146,9 @@ def test_mixed_numbers_detects_distinct_numeric_matches() -> None:
     texts = pl.Series(["пакет 400 г", "пакет 85 г", "без ваги"])
     assert mixed_numbers(texts, r"\d+\s*г") == ["400 г", "85 г"]
     assert mixed_numbers(texts, r"400\s*г") == []
+    sizes = pl.Series(["3 х 3050 х 2050 мм", "лист 2050х3050", "лист 2050х6050"])
+    assert mixed_numbers(sizes[:2], r"3050\s*х\s*2050|2050\s*х\s*3050") == []
+    assert mixed_numbers(sizes, r"2050\s*х\s*\d+") == ["2050х3050", "2050х6050"]
 
 
 def test_pattern_files_roundtrip_and_validate(tmp_path: Path) -> None:
@@ -184,10 +188,11 @@ def test_capture_group_helpers() -> None:
     assert capture_groups(r"[(]x\(\d+\)") == 0
     assert capture_groups(r"(a)(?P<n>b)") == 2
     assert without_capture(r"\d+x(\d+(?:[.,]\d+)?)мм") == r"\d+x мм"
-    assert [canonical_number(x) for x in ["050", "7,50", "12.0", "x", None]] == [
+    assert [canonical_number(x) for x in ["050", "7,50", "12.0", ".75", "x", None]] == [
         "50",
         "7.5",
         "12",
+        "0.75",
         None,
         None,
     ]

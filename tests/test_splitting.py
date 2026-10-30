@@ -136,6 +136,19 @@ def test_cut_accepts_quantity_with_spaced_thousands() -> None:
         cut(text, answer)
 
 
+def test_cut_accepts_quantity_with_dotted_thousands() -> None:
+    text = "Листи: POLICAM 2.00мм арт. 9001 -1.500,6000м2. POLICAM 3.00мм арт. 9002 -312,6250м2."
+    answer = SplitAnswer.model_validate(
+        {
+            "items": [
+                {"start": "POLICAM 2.00мм", "target": True, "quantity": 1500.6, "unit": "m2"},
+                {"start": "POLICAM 3.00мм", "target": True, "quantity": 312.625, "unit": "m2"},
+            ]
+        }
+    )
+    assert len(cut(text, answer)[1]) == 2
+
+
 def test_shares_by_shared_unit_else_equal() -> None:
     """Рушій не тлумачить одиниць (ні об'єму, ні площі × товщини): лише спільна одиниця рядка."""
 
@@ -162,6 +175,8 @@ def test_split_rows_creates_item_records_and_allocates_amounts(tmp_path: Path) -
     izovat = out.filter(pl.col("source_row") == 1)
     assert izovat["item_share"].to_list() == pytest.approx([v / sum(areas) for v in areas])
     assert izovat["GRN"].sum() == pytest.approx(1000.0)
+    assert izovat["item_quantity"].to_list() == pytest.approx(areas)  # кількість і одиниця — з опису
+    assert izovat["item_unit"].n_unique() == 1 and izovat["item_unit"][0] is not None
     assert izovat["item_no"].to_list() == [1, 2, 3] and izovat["item_count"].to_list() == [3, 3, 3]
 
     mixed = out.filter(pl.col("source_row") == 3)
@@ -301,3 +316,10 @@ def test_in_place_write_of_multi_sheet_workbook_is_refused(project: dict[str, Pa
     out = project["source"].with_name("out.xlsx")
     assert runner.invoke(cli.app, [*args, "-o", str(out)]).exit_code == 0
     assert read_table(out)["split_status"].to_list() == ["single"]
+
+
+def test_stabilize_keeps_decimal_amount_after_article_dash() -> None:
+    from adn.engine import normalize, stabilize
+
+    key = stabilize(normalize(pl.Series(["POLYCRYL 1,5мм арт. 90202792-1500,60м2. Торговельна марка"])))[0]
+    assert "1500,60м2" in key and "90202792" not in key

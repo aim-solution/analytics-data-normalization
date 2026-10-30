@@ -9,14 +9,15 @@ from typing import Annotated
 
 import polars as pl
 import typer
+from rich.text import Text
 
 from adn import __version__
 from adn.config import INCLUDE_COLUMN, ITEM_TEXT_COLUMN, ConfigError, MarketConfig, load_config
 from adn.engine import MAX_PROMPT_CHARS, CatalogKey, ClipMode, LoopOptions
 from adn.filtering import filter_rows
 from adn.llm import LLMClient, LLMError, create_client
-from adn.parsing import parse_fields
-from adn.rules import PatternError, PatternList, RowMarks, ValuePatterns
+from adn.parsing import PENDING_FILE, SECONDARY_FILE, parse_fields
+from adn.rules import EMPTY_VALUE, PatternError, PatternList, PendingStore, RowMarks, ValuePatterns
 from adn.settings import load_llm_settings
 from adn.splitting import SplitCache, split_rows
 from adn.tables import TableError, read_table, resolve_column, sheet_names, write_table
@@ -39,6 +40,7 @@ CUSTOMS_PROMPT_CHARS = 1000  # head+tail довгої декларації (rege
 
 @dataclass(frozen=True)
 class Source:
+    name: str  # підкоманда: pdv | customs
     column: str
     prompt_chars: int
     catalog_key: CatalogKey = CatalogKey.FULL
@@ -49,8 +51,9 @@ class Source:
     amount_columns: tuple[str, ...] = ()  # числові колонки рядка, що діляться між товарами
 
 
-PDV = Source(column="Номенклатура товарів/послуг", prompt_chars=PDV_PROMPT_CHARS)
+PDV = Source(name="pdv", column="Номенклатура товарів/послуг", prompt_chars=PDV_PROMPT_CHARS)
 CUSTOMS = Source(
+    name="customs",
     column="CCD_SD_TXT",
     prompt_chars=CUSTOMS_PROMPT_CHARS,
     catalog_key=CatalogKey.STABLE,
@@ -281,17 +284,23 @@ def _run_parse(
 ) -> None:
     target = _out_dir(project)
     patterns = ValuePatterns(target / "patterns.yml")
+    secondary = ValuePatterns(target / SECONDARY_FILE)
     marks = RowMarks(target / "rows.yml")
+    pending = PendingStore(target / PENDING_FILE)
     try:
         market, frame, col = _load(config, file, source, output, require_fields=True, items=True)
         patterns.load()
+        secondary.load()
         marks.load()
+        pending.load()
         if fresh:
             wanted = {name.casefold() for name in only} if only else None
             for name in market.fields:
                 if wanted is None or name.casefold() in wanted:
                     patterns.clear(name)
+                    secondary.clear(name)
                     marks.clear_field(name)
+                    pending.clear_field(name)
         scoped = INCLUDE_COLUMN in frame.columns
         console.print(
             f"[bold]{market.name}[/] · {n(frame.height)} рядків · колонка [cyan]{col}[/] · "
@@ -305,7 +314,9 @@ def _run_parse(
         llm = _llm("parse")
         options = _options(max_calls, source, market)
         with step_progress("parse") as on_step:
-            result = parse_fields(frame, col, market, llm, patterns, options, on_step, only, marks)
+            result = parse_fields(
+                frame, col, market, llm, patterns, options, on_step, only, marks, secondary, pending
+            )
         patterns.save()  # файл існує навіть якщо нових патернів не було
     except KeyboardInterrupt:
         console.print("\n[yellow]Перервано.[/] Патерни збережено — повторіть команду, щоб продовжити.")
@@ -324,7 +335,75 @@ def _run_parse(
             "[yellow]Частину рядків не розібрано[/] (ліміт викликів або збої). "
             "Повторіть команду, збільште --max-calls."
         )
+    if len(pending):
+        console.print(
+            f"[yellow]{n(len(pending))} пропозицій моделі чекають рішення:[/] "
+            f"adn {source.name} review {project}, далі parse --max-calls 0."
+        )
     console.print(f"\n[bold green]Готово.[/]\n  файл:    {destination}\n  патерни: {patterns.path}")
+
+
+def _marked(text: str, entry: dict[str, object], value: str) -> Text:
+    """Повний рядок, де виділено збіг шаблону моделі та число значення (без обрізання)."""
+    shown = Text(text, style="dim")
+    shown.pad_left(2)
+    marks: list[str] = []
+    pattern = str(entry.get("pattern") or "")
+    if pattern:
+        marks.append(pattern)
+    for number in re.findall(r"\d+(?:[.,]\d+)?", value):
+        marks.append(
+            r"(?<![\d.,])" + re.escape(number.replace(",", ".")).replace(r"\.", "[.,]") + r"(?![\d])"
+        )
+    for mark in marks:
+        try:
+            shown.highlight_regex(re.compile(mark, re.IGNORECASE), "bold yellow")
+        except re.error:
+            continue
+    return shown
+
+
+def _run_review(project: str, approve_all: bool) -> None:
+    """Пропозиції з pending.yml → точні рішення в rows.yml (approve) або «значення немає» (reject)."""
+    target = _out_dir(project)
+    pending = PendingStore(target / PENDING_FILE)
+    marks = RowMarks(target / "rows.yml")
+    try:
+        pending.load()
+        marks.load()
+    except PatternError as exc:
+        raise _fail_exit(exc) from exc
+    items = pending.items()
+    if not items:
+        console.print("Пропозицій на review немає.")
+        return
+    approved = rejected = 0
+    for i, (field, key, entry) in enumerate(items, 1):
+        value = str(entry.get("value", ""))
+        if not approve_all:
+            console.print(f"\n[bold]{i}/{len(items)}[/] · [cyan]{field}[/] → [bold]{value}[/]")
+            console.print(_marked(str(entry.get("text") or entry.get("preview", "")), entry, value))
+            console.print(f"  [dim]шаблон моделі: {entry.get('pattern', '')}[/]")
+            for reason in entry.get("reasons") or []:
+                console.print(f"  [yellow]відхилено:[/] {reason}")
+            choice = typer.prompt(
+                "  a — прийняти, r — значення немає, s — пропустити, q — вийти", default="s"
+            )
+            choice = choice.strip().lower()[:1]
+            if choice == "q":
+                break
+            if choice not in {"a", "r"}:
+                continue
+        else:
+            choice = "a"
+        marks.add_field_key(field, key, value if choice == "a" else EMPTY_VALUE)
+        pending.drop(field, [key])
+        approved += choice == "a"
+        rejected += choice == "r"
+    console.print(
+        f"\nПрийнято {n(approved)}, «значення немає» {n(rejected)}, лишилось {n(len(pending))}. "
+        "Застосуйте: parse --max-calls 0."
+    )
 
 
 def _run_split(
@@ -413,6 +492,20 @@ def _bind_source(group: typer.Typer, source: Source) -> None:
         """
         _run_parse(project, config, file, output, only, max_calls, fresh, source)
 
+    @group.command("review")
+    def review_cmd(
+        project: ProjectArg,
+        approve_all: Annotated[
+            bool, typer.Option("--approve-all", help="Прийняти всі пропозиції без питань.")
+        ] = False,
+    ) -> None:
+        """Переглядає відповіді моделі, які parse не прийняв автоматично ([bold]pending.yml[/]).
+
+        a — прийняти значення для цього рядка (rows.yml), r — «значення немає», s — пропустити.
+        Потім parse з --max-calls 0 застосує рішення без LLM.
+        """
+        _run_review(project, approve_all)
+
     if not source.splittable:
         return
 
@@ -428,8 +521,9 @@ def _bind_source(group: typer.Typer, source: Source) -> None:
         """Розбиває рядок із кількома товарами на окремі записи товарів ринку.
 
         Запускати між filter і parse. Результат: ТОЙ ЖЕ ФАЙЛ (або -o), де кожен товар ринку —
-        окремий рядок із [bold]item_text[/] (його читає parse), [bold]item_share[/] і пропорційно
-        поділеними числовими колонками; товари поза ринком відкидаються. Розбиття кешується в
+        окремий рядок із [bold]item_text[/] (його читає parse), [bold]item_share[/], кількістю й
+        одиницею товару ([bold]item_quantity[/], [bold]item_unit[/]) і пропорційно поділеними
+        числовими колонками; товари поза ринком відкидаються. Розбиття кешується в
         [bold]splits.yml[/]. Повторний split запускайте на результаті filter, не split.
         """
         _run_split(project, config, file, output, max_calls, fresh, source)
