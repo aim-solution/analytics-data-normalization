@@ -39,8 +39,6 @@ _KIND_STYLE = {
     "pattern": ("cyan", "◆ патерн"),  # загальний патерн: значення всім рядкам, де він збігся
     "exact": ("cyan", "◇ рядок"),  # значення лише цього рядка
     "null": ("dim", "∅ немає"),  # модель: характеристики в рядку немає (лише цей рядок)
-    "anchor": ("yellow", "≈ якір"),  # патерн моделі відхилено, збережено слово самого значення
-    "secondary": ("yellow", "≈ запасний"),  # ширший за рядок патерн: лише рядки без іншого збігу
     "unresolved": ("yellow", "✗ не вирішено"),  # жодна відповідь не пройшла перевірку; спитаємо знову
 }
 _PATTERN_WIDTH = 80
@@ -146,7 +144,7 @@ def _step_line(event: StepEvent) -> str:
         line += f"  {escape(pattern)}"
     if event.row:
         line += f"  [dim]«{escape(event.row)}»[/]"
-    note_style = "yellow" if event.kind in {"unresolved", "anchor", "fallback", "secondary"} else "dim"
+    note_style = "yellow" if event.kind in {"unresolved", "fallback"} else "dim"
     for note in event.note.splitlines():
         line += f"\n{_INDENT}[{note_style}]{escape(note)}[/]"
     return line
@@ -177,6 +175,8 @@ def print_filter_stats(stats: FilterStats) -> None:
     table.add_row("[red]include = false[/]", n(stats.excluded))
     if stats.blank:
         table.add_row("  з них порожніх описів", n(stats.blank))
+    if stats.outside:
+        table.add_row("  з них код товару поза codes", n(stats.outside))
     table.add_row(
         "include-патернів / exclude-патернів", f"{n(stats.include_patterns)} / {n(stats.exclude_patterns)}"
     )

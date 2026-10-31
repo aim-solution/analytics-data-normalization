@@ -12,6 +12,8 @@ import re
 import tempfile
 import threading
 from collections.abc import Callable, Iterable
+from decimal import Decimal
+from functools import wraps
 from pathlib import Path
 
 import polars as pl
@@ -29,7 +31,6 @@ BULKY_PATTERN_MESSAGE = (
 )
 
 _LEADING_CI_FLAG = re.compile(r"^(?:\(\?i\))+")
-_HAS_DIGIT = re.compile(r"\d")
 _REGEX_META = re.compile(r"([\\.+*?()|\[\]{}^$#&~-])")
 
 
@@ -91,7 +92,9 @@ def match_mask(texts: pl.Series, pattern: str) -> pl.Series:
 
 # Шаблон значення: `{}` замінюється числом, яке захоплює єдина група `(…)` патерна
 # («{} mm» + `(\d+)x\d+x\d+\s*mm`). Один патерн закриває всі рядки з такою ознакою.
+# `{}*0.001 кг` — число з групи множиться на множник, який дала модель (рядок пише іншу одиницю).
 VALUE_SLOT = "{}"
+_SLOT = re.compile(r"\{\}(?:\*(\d+(?:\.\d+)?))?")
 _NUMBER_TEXT = re.compile(r"^(?:\d+(?:[.,]\d+)?|[.,]\d+)$")  # «.75mm» — теж число
 
 
@@ -136,81 +139,6 @@ def _capturing_opens(pattern: str) -> list[int]:
 
 def capture_groups(pattern: str) -> int:
     return len(_capturing_opens(pattern))
-
-
-def _capture_span(pattern: str) -> tuple[int, int] | None:
-    """Межі першої групи, що захоплює: від `(` до парної `)` включно."""
-    opens = _capturing_opens(pattern)
-    if not opens:
-        return None
-    start = opens[0]
-    depth, i, in_class = 0, start, False
-    while i < len(pattern):
-        char = pattern[i]
-        if char == "\\":
-            i += 2
-            continue
-        if in_class:
-            in_class = char != "]"
-        elif char == "[":
-            in_class = True
-        elif char == "(":
-            depth += 1
-        elif char == ")":
-            depth -= 1
-            if depth == 0:
-                return start, i + 1
-        i += 1
-    return None
-
-
-def without_capture(pattern: str) -> str:
-    """Патерн без першої групи, що захоплює: контекст навколо числа."""
-    span = _capture_span(pattern)
-    if span is None:
-        return pattern
-    return pattern[: span[0]] + " " + pattern[span[1] :]
-
-
-_OPEN_DIGITS = re.compile(r"(?<!\\)\\d(?:[+*]|\{\d*,\d*\})")
-
-
-def narrow_digits(pattern: str, text: str) -> str | None:
-    """Відкриті `\\d+` навколо групи → стільки цифр, скільки їх у цьому місці рядка.
-
-    `\\d+x\\d+x(\\d+)` на «1000x600x50» → `\\d{4}x\\d{3}x(\\d+)`: шаблон лишається загальним
-    для свого запису розміру, але не бере довжину в записі «50x550x1200». None — нічого звужувати."""
-    span = _capture_span(pattern)
-    if span is None:
-        return None
-    tokens = [m for m in _OPEN_DIGITS.finditer(pattern) if not span[0] <= m.start() < span[1]]
-    if not tokens:
-        return None
-    probe, last = [], 0
-    for i, m in enumerate(tokens):
-        head = pattern[last : m.start()]
-        if last <= span[0] < m.start():
-            head = head[: span[0] - last] + "(?:" + head[span[0] - last + 1 :]
-        probe.append(f"{head}(?P<_d{i}>{m.group(0)})")
-        last = m.end()
-    tail = pattern[last:]
-    if last <= span[0]:
-        tail = tail[: span[0] - last] + "(?:" + tail[span[0] - last + 1 :]
-    try:
-        found = re.search("".join(probe) + tail, text, re.IGNORECASE)
-    except re.error:
-        return None
-    if found is None:
-        return None
-    # Іменовані групи: інші групи патерна не зсувають нумерацію. `\d+` у гілці, що не
-    # збіглася (необов'язкова частина, інша альтернатива), лишається як є.
-    narrowed, last = [], 0
-    for i, m in enumerate(tokens):
-        digits = found.group(f"_d{i}")
-        width = m.group(0) if digits is None else rf"\d{{{len(digits)}}}"
-        narrowed.append(pattern[last : m.start()] + width)
-        last = m.end()
-    return "".join(narrowed) + pattern[last:]
 
 
 # Латиниця й кирилиця, що виглядають однаково: модель часто пише `x` там, де в описі «х».
@@ -271,44 +199,62 @@ def _fold_chars(pattern: str, chars: set[str]) -> str:
     return "".join(out)
 
 
+def scaled_template(template: str, scale: float | None) -> str:
+    """«{} кг» + 0.001 → «{}*0.001 кг»: множник зберігається в самому шаблоні значення."""
+    if not scale:
+        return template
+    factor = format(Decimal(repr(scale)).normalize(), "f")
+    return template.replace(VALUE_SLOT, f"{VALUE_SLOT}*{factor}", 1)
+
+
+def fill_template(template: str, raw: str | None) -> str | None:
+    """Шаблон + число з групи → значення рядка («{}*0.001 кг» + «500» → «0.5 кг»); не число — None."""
+    number = canonical_number(raw)
+    slot = _SLOT.search(template)
+    if number is None or slot is None:
+        return None
+    if slot.group(1):
+        number = canonical_number(format((Decimal(number) * Decimal(slot.group(1))).normalize(), "f"))
+    return template[: slot.start()] + str(number) + template[slot.end() :]
+
+
 def extract_values(texts: pl.Series, pattern: str, value: str) -> pl.Series:
-    """Значення правила для кожного рядка: `value` (або число з групи для шаблону) / null."""
+    """Значення правила для кожного рядка: `value` (або число з групи для шаблону) / null.
+
+    Шаблон, що захоплює в рядку кілька різних чисел, цей рядок не вирішує: значення неоднозначне."""
     mask = match_mask(texts, pattern)
     if not is_template(value):
         return pl.select(pl.when(mask).then(pl.lit(value)).otherwise(None)).to_series()
-    captured = texts.str.extract(full_pattern(pattern), 1)
-    filled = [
-        value.replace(VALUE_SLOT, number, 1) if hit and (number := canonical_number(raw)) else None
-        for hit, raw in zip(mask.to_list(), captured.to_list(), strict=True)
-    ]
+    full = full_pattern(pattern)
+    found = (
+        pl.DataFrame({"i": pl.int_range(len(texts), eager=True), "m": texts.str.extract_all(full)})
+        .explode("m")
+        .drop_nulls("m")
+        .with_columns(pl.col("m").str.extract(full, 1).alias("g"))
+        .drop_nulls("g")
+        .group_by("i")
+        .agg(pl.col("g").unique())
+    )
+    filled: list[str | None] = [None] * len(texts)
+    for i, groups in found.iter_rows():
+        numbers = {canonical_number(raw) for raw in groups} - {None}
+        if len(numbers) == 1:
+            filled[i] = fill_template(value, numbers.pop())
     return pl.Series("value", filled, dtype=pl.String)
 
 
-def has_digits(value: str) -> bool:
-    return bool(_HAS_DIGIT.search(value))
-
-
-def mixed_numbers(texts: pl.Series, pattern: str, limit: int = 2) -> list[str]:
-    """Збіги патерна з різними числами (приклади). Для числового `value` такий патерн
-    занадто широкий (наприклад, `\\d+\\s*г` одночасно зачепить і `400 г`, і `85 г`)."""
-    matched = texts.filter(match_mask(texts, pattern)).str.extract(full_pattern(pattern), 0)
-    # Набір чисел, а не порядок: «3050x2050» і «2050х3050» — ті самі числа, одне значення.
-    signature = pl.Series(
-        [
-            "|".join(sorted(canonical_number(n) or n for n in numbers or []))
-            for numbers in matched.str.extract_all(r"\d+(?:[.,]\d+)?").to_list()
-        ],
-        dtype=pl.String,
-    )
-    distinct = (
-        pl.DataFrame({"match": matched, "sig": signature})
-        .filter(pl.col("sig") != "")
-        .unique("sig", maintain_order=True)
-    )
-    return distinct["match"].head(limit).to_list() if distinct.height > 1 else []
-
-
 # ── Збереження ───────────────────────────────────────────────────────────────
+
+
+def _locked(method: Callable) -> Callable:
+    """Метод сховища під його блокуванням: поля parse пишуть у ті самі файли з кількох потоків."""
+
+    @wraps(method)
+    def wrapper(self, *args, **kwargs):
+        with self._lock:
+            return method(self, *args, **kwargs)
+
+    return wrapper
 
 
 def _atomic_write(path: Path, data: object) -> None:
@@ -487,6 +433,7 @@ class RowMarks:
     def __init__(self, path: Path | None) -> None:
         self.path = path
         self.data: dict[str, dict] = {FILTER_SECTION: {}, FIELDS_SECTION: {}}
+        self._lock = threading.RLock()
 
     def load(self) -> RowMarks:
         raw = _read_yaml(self.path) if self.path else None
@@ -514,17 +461,21 @@ class RowMarks:
     def field_keys(self, field: str, value: str = EMPTY_VALUE) -> set[str]:
         return set(self.data[FIELDS_SECTION].get(field, {}).get(value, []))
 
+    @_locked
     def field_marks(self, field: str) -> dict[str, set[str]]:
         """Значення → хеші рядків для поля (порожнє значення — «значення немає»)."""
         return {value: set(keys) for value, keys in self.data[FIELDS_SECTION].get(field, {}).items()}
 
+    @_locked
     def add_filter(self, decision: str, text: str) -> None:
         self._append(self.data[FILTER_SECTION].setdefault(decision, []), text)
 
+    @_locked
     def add_field(self, field: str, text: str, value: str = EMPTY_VALUE) -> None:
         by_value = self.data[FIELDS_SECTION].setdefault(field, {})
         self._append(by_value.setdefault(value, []), text)
 
+    @_locked
     def add_field_rows(self, field: str, rows: Iterable[tuple[str, str]]) -> None:
         """Багато рішень за раз (один запис файлу): пари «текст рядка → значення»."""
         by_value = self.data[FIELDS_SECTION].setdefault(field, {})
@@ -535,14 +486,17 @@ class RowMarks:
                 keys.append(key)
         self.save()
 
+    @_locked
     def clear_filter(self) -> None:
         self.data[FILTER_SECTION] = {}
         self.save()
 
+    @_locked
     def clear_field(self, field: str) -> None:
         self.data[FIELDS_SECTION].pop(field, None)
         self.save()
 
+    @_locked
     def drop_field_values(self, field: str, keep: Callable[[str], bool]) -> list[str]:
         by_value = self.data[FIELDS_SECTION].get(field, {})
         dropped = [value for value in by_value if not keep(value)]
@@ -552,6 +506,7 @@ class RowMarks:
             self.save()
         return dropped
 
+    @_locked
     def rename_field_values(self, field: str, rename: Callable[[str], str]) -> int:
         by_value = self.data[FIELDS_SECTION].get(field, {})
         changed = sum(1 for value in by_value if rename(value) != value)
@@ -565,10 +520,12 @@ class RowMarks:
         self.save()
         return changed
 
+    @_locked
     def save(self) -> None:
         if self.path is not None:
             _atomic_write(self.path, self.data)
 
+    @_locked
     def add_field_key(self, field: str, key: str, value: str = EMPTY_VALUE) -> None:
         """Рішення за вже відомим хешем рядка (review: тексту рядка під рукою немає)."""
         keys = self.data[FIELDS_SECTION].setdefault(field, {}).setdefault(value, [])
@@ -596,6 +553,7 @@ class PendingStore:
     def __init__(self, path: Path | None) -> None:
         self.path = path
         self.data: dict[str, dict[str, dict[str, object]]] = {}
+        self._lock = threading.RLock()
 
     def load(self) -> PendingStore:
         raw = _read_yaml(self.path) if self.path else None
@@ -607,6 +565,7 @@ class PendingStore:
         self.data = {str(field): dict(entries) for field, entries in raw.items()}
         return self
 
+    @_locked
     def propose(self, field: str, text: str, value: str, pattern: str, reasons: list[str]) -> None:
         self.data.setdefault(field, {})[row_key(text)] = {
             "text": text,  # повний рядок: аналітик має бачити, звідки модель взяла значення
@@ -616,9 +575,11 @@ class PendingStore:
         }
         self.save()
 
+    @_locked
     def items(self) -> list[tuple[str, str, dict[str, object]]]:
         return [(field, key, entry) for field, entries in self.data.items() for key, entry in entries.items()]
 
+    @_locked
     def drop(self, field: str, keys: Iterable[str]) -> int:
         entries = self.data.get(field, {})
         gone = [key for key in keys if key in entries]
@@ -630,6 +591,7 @@ class PendingStore:
             self.save()
         return len(gone)
 
+    @_locked
     def clear_field(self, field: str) -> None:
         if self.data.pop(field, None) is not None:
             self.save()
@@ -637,6 +599,7 @@ class PendingStore:
     def __len__(self) -> int:
         return sum(len(entries) for entries in self.data.values())
 
+    @_locked
     def save(self) -> None:
         if self.path is not None:
             _atomic_write(self.path, self.data)

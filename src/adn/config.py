@@ -1,7 +1,7 @@
 """Конфіг ринку (`config.yaml`), який заповнює аналітик.
 
 Рушій не знає нічого про конкретний ринок: усе, що йому відомо, — це `name`,
-`description` та перелік характеристик (`fields`).
+`description`, перелік характеристик (`fields`) і, за потреби, коди товару ринку (`codes`).
 """
 
 from __future__ import annotations
@@ -92,6 +92,17 @@ class MarketConfig(BaseModel):
     name: NonEmptyStr
     description: NonEmptyStr
     fields: dict[NonEmptyStr, NonEmptyStr | list[NonEmptyStr] | EnumDecl | MeasureDecl] = {}
+    codes: list[str] = []  # початки кодів товару (УКТЗЕД) ринку; інші рядки filter вирішує без LLM
+
+    @field_validator("codes", mode="before")
+    @classmethod
+    def _check_codes(cls, value: object) -> object:
+        if not isinstance(value, list):
+            return value
+        codes = ["".join(ch for ch in str(code) if ch.isdigit()) for code in value]
+        if not all(codes):
+            raise ValueError("codes: кожен код має містити цифри")
+        return codes
 
     @field_validator("fields", mode="before")
     @classmethod

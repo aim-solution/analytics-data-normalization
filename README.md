@@ -49,12 +49,23 @@ fields:
   "товщина":                                   # measure: one number with a unit
     type: measure
     hint: "товщина в мм, наприклад «100 мм»"
+codes: ["6806", "7019", "3921"]                # optional: product code (УКТЗЕД) prefixes of the market
 ```
+
+`codes` narrows the file before the model sees it: rows whose product code (`TV` in customs,
+`Код УКТЗЕД` in pdv) starts with none of them get `include = false` without a call. Leave it out
+when the market's goods are spread over codes you cannot list.
 
 A `measure` field lands in the table as a plain number (Float64), so it can go straight into a
 formula. The unit is taken from the example in `hint` and goes into the column name: `товщина (мм)`,
 or just the field name when it already is the unit (`"кг"` → `кг`). Without a unit in the hint the
-column keeps the field name. Patterns and saved state keep the unit (`{} мм`).
+column keeps the field name. Patterns and saved state keep the unit (`{} мм`). When a row writes the
+number in another unit (grams for a kilogram field), the model returns a multiplier and the pattern
+is saved as `{}*0.001 кг`; ADN itself knows no units.
+
+Keep the field list short: anything an analyst can compute with a formula from other columns (area
+from quantity × size, tonnes from `KOL1`, volume from tonnes / density) does not need a field. Every
+field is one more pass over the file.
 
 Write it the way you would brief a colleague: no brand lists, sizes or spelling variants —
 the model and the saved patterns handle those. The config is a reference, not a rulebook: the
@@ -84,28 +95,29 @@ adn customs parse  my-project -c $CFG -f $FILE   # 3. extract fields        → 
 1. **filter**: adds `include` (true/false). Later steps only work on `include = true` rows.
    Exclude patterns win over include patterns, so a general include plus a narrower exclude
    expresses "A but not B". When a new pattern also touches other rows in a risky way — an include
-   that matches rows already excluded, or an exclude that would also drop undecided rows resembling
-   confirmed in-market ones — the model sees those rows once and either confirms or narrows it.
+   that matches rows already excluded, or an exclude that also drops undecided rows — the model sees
+   them (a fragment around the match and the list of words the pattern catches) and either confirms
+   or narrows it. A confirmed exclude never flips rows already included: they go back to the queue,
+   the model judges each on its own, and that per-row decision (`rows.yml`) beats every pattern.
 2. **split** (customs only): a declaration listing several products becomes one row per in-market
    product. It adds `item_text`, `item_share`, `item_quantity`, `item_unit` (the item's own quantity and normalized unit from the text; empty when unknown), `source_row`, `item_no`, `item_count` and `split_status`.
    Amount columns (`KOL1`, `GRN`, `USD`, …) are divided in proportion to each item's quantity in the
    unit all items of the row share (the model picks it; say in the `description` which unit matters
    for the market). Without a shared unit, equally. Out-of-market items are dropped along with their share.
 3. **parse**: fills one column per field. On a split file it reads `item_text`, so each product is
-   parsed on its own.
+   parsed on its own. Fields run in parallel (up to 4 at a time), each with its own call budget.
 
 ### When the model's answer is not accepted
 
-parse checks every answer before it is applied. A row whose answers fail both attempts is handled
-like this:
+ADN delivers the full row to the model, checks only the structure of the answer (valid JSON, a value
+from the closed list, a regex that compiles and matches the row, for a measure one captured number that
+gives the value), and stores the decision. Deciding what the value is stays with the model.
 
-- **The pattern only clashes with rows that are already decided.** For example, the brand
-  `Polycasa` also appears as the manufacturer in rows whose brand is `AKRYLON`. If the model insists
-  on that pattern, it is saved as a *secondary* pattern (`≈ запасний` in the log). A secondary
-  pattern fills only rows that no other pattern or exact decision covers. It never changes a decided
-  row, and any new general pattern overrides it.
-- **Anything else.** The row stays empty. If the model proposed a value, the proposal goes into
-  `pending.yml` together with the rejection reasons, and parse reports how many proposals are waiting:
+- **The pattern also covers rows that are already decided with another value.** The model sees those
+  rows once. If it keeps its answer, the value is saved for this exact row only (`rows.yml`) and the
+  decided rows stay as they are.
+- **Anything else after the retries.** The row stays empty. If the model proposed a value, the proposal
+  goes into `pending.yml` together with the rejection reasons, and parse reports how many are waiting:
 
   ```bash
   adn customs review my-project                # full row with the value highlighted; a / r / s / q
@@ -124,7 +136,7 @@ elsewhere; this is required when the workbook has more than one sheet.
 | Option | Effect |
 |---|---|
 | `--max-calls N` | LLM call budget (default 500; per field for `parse`). `0` re-applies saved patterns only, without credentials. |
-| `--fresh` | Discard the project's saved patterns (including secondary patterns and pending proposals for those fields) and start over. |
+| `--fresh` | Discard the project's saved patterns (including pending proposals for those fields) and start over. |
 | `--only FIELD` | `parse` just this field (repeatable). |
 
 Interrupting with Ctrl+C is safe: everything learned so far is saved, and the next run continues from there.
@@ -140,7 +152,6 @@ it is human-readable, and you can edit it.
 | `patterns.yml` | field → value → regexes |
 | `rows.yml` | decisions for single long rows, stored as row hashes |
 | `splits.yml` | cached split of each multi-product declaration |
-| `secondary_patterns.yml` | secondary patterns: only fill rows that no other rule covers |
 | `pending.yml` | model proposals waiting for `review` (full row, value, pattern, reasons) |
 
 The final columns depend only on these files, so the same files always give the same table.

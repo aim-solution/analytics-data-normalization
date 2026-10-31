@@ -16,7 +16,7 @@ from adn.config import INCLUDE_COLUMN, ITEM_TEXT_COLUMN, ConfigError, MarketConf
 from adn.engine import MAX_PROMPT_CHARS, CatalogKey, ClipMode, LoopOptions
 from adn.filtering import filter_rows
 from adn.llm import LLMClient, LLMError, create_client
-from adn.parsing import PENDING_FILE, SECONDARY_FILE, parse_fields
+from adn.parsing import PENDING_FILE, parse_fields
 from adn.rules import EMPTY_VALUE, PatternError, PatternList, PendingStore, RowMarks, ValuePatterns
 from adn.settings import load_llm_settings
 from adn.splitting import SplitCache, split_rows
@@ -35,7 +35,7 @@ from adn.ui import (
 # Схема джерела даних (реєстр ПДВ, митні декларації): колонка, вікно промпта, ключ каталогу.
 # Не знання про ринок — усе ринкове приходить із config.yaml.
 PDV_PROMPT_CHARS = MAX_PROMPT_CHARS
-CUSTOMS_PROMPT_CHARS = 1000  # head+tail довгої декларації (regex — по нормалізованому ключу каталогу)
+CUSTOMS_PROMPT_CHARS = 6000  # декларація повністю; обрізання (початок + кінець) — лише запобіжник
 
 
 @dataclass(frozen=True)
@@ -49,9 +49,12 @@ class Source:
     retries: int = 2  # повторна перевірка value=null на закритому полі їх не витрачає
     splittable: bool = False  # чи є команда split (кілька товарів в одному рядку)
     amount_columns: tuple[str, ...] = ()  # числові колонки рядка, що діляться між товарами
+    code_column: str = ""  # код товару (УКТЗЕД) для `codes` конфігу
 
 
-PDV = Source(name="pdv", column="Номенклатура товарів/послуг", prompt_chars=PDV_PROMPT_CHARS)
+PDV = Source(
+    name="pdv", column="Номенклатура товарів/послуг", prompt_chars=PDV_PROMPT_CHARS, code_column="Код УКТЗЕД"
+)
 CUSTOMS = Source(
     name="customs",
     column="CCD_SD_TXT",
@@ -62,6 +65,7 @@ CUSTOMS = Source(
     retries=1,
     splittable=True,
     amount_columns=("KOL1", "KOL2", "GRNF", "USDF", "GRN", "USD"),
+    code_column="TV",
 )
 
 app = typer.Typer(
@@ -218,6 +222,17 @@ def _fail_exit(exc: Exception, saved_hint: str | None = None) -> typer.Exit:
     return typer.Exit(1)
 
 
+def _outside_codes(frame: pl.DataFrame, market: MarketConfig, source: Source) -> pl.Series | None:
+    """Рядки, код товару яких не починається з жодного з `codes` конфігу."""
+    if not market.codes:
+        return None
+    if source.code_column not in frame.columns:
+        raise ConfigError(f"у конфігу є codes, але у файлі немає колонки {source.code_column!r}")
+    digits = frame[source.code_column].cast(pl.String).str.replace_all(r"\D", "")
+    inside = pl.select(pl.any_horizontal([digits.str.starts_with(c) for c in market.codes])).to_series()
+    return ~inside.fill_null(False)
+
+
 def _run_filter(
     project: str,
     config: Path,
@@ -248,7 +263,10 @@ def _run_filter(
         llm = _llm("filter")
         options = _options(max_calls, source, market)
         with step_progress("filter") as on_step:
-            result = filter_rows(frame, col, market, llm, include, exclude, options, on_step, marks)
+            outside = _outside_codes(frame, market, source)
+            result = filter_rows(
+                frame, col, market, llm, include, exclude, options, on_step, marks, outside
+            )
     except KeyboardInterrupt:
         console.print("\n[yellow]Перервано.[/] Патерни збережено — повторіть команду, щоб продовжити.")
         raise typer.Exit(130) from None
@@ -284,13 +302,11 @@ def _run_parse(
 ) -> None:
     target = _out_dir(project)
     patterns = ValuePatterns(target / "patterns.yml")
-    secondary = ValuePatterns(target / SECONDARY_FILE)
     marks = RowMarks(target / "rows.yml")
     pending = PendingStore(target / PENDING_FILE)
     try:
         market, frame, col = _load(config, file, source, output, require_fields=True, items=True)
         patterns.load()
-        secondary.load()
         marks.load()
         pending.load()
         if fresh:
@@ -298,7 +314,6 @@ def _run_parse(
             for name in market.fields:
                 if wanted is None or name.casefold() in wanted:
                     patterns.clear(name)
-                    secondary.clear(name)
                     marks.clear_field(name)
                     pending.clear_field(name)
         scoped = INCLUDE_COLUMN in frame.columns
@@ -315,7 +330,7 @@ def _run_parse(
         options = _options(max_calls, source, market)
         with step_progress("parse") as on_step:
             result = parse_fields(
-                frame, col, market, llm, patterns, options, on_step, only, marks, secondary, pending
+                frame, col, market, llm, patterns, options, on_step, only, marks, pending
             )
         patterns.save()  # файл існує навіть якщо нових патернів не було
     except KeyboardInterrupt:

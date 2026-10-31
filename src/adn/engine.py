@@ -22,7 +22,7 @@ from adn.prompts import row_prompt
 from adn.schemas import RecheckRequest, ResponseError, is_json_error, parse_answer
 
 MAX_SIMILAR_POOL = 20_000  # скільки незакритих рядків порівнювати при пошуку «схожих»
-MAX_PROMPT_CHARS = 500
+MAX_PROMPT_CHARS = 4000  # модель бачить рядок повністю; обрізання — лише запобіжник
 JSON_RETRIES = 2  # обрізаний JSON не витрачає семантичні retries (customs має retries=1)
 RECHECKS = 1  # повторна перевірка value=null на закритому полі — теж окремо
 
@@ -59,7 +59,7 @@ class StepEvent:
 
     task: str
     # filter/split: include | exclude | split | fallback | failed;
-    # parse: pattern | exact | null | anchor | unresolved
+    # parse: pattern | exact | null | unresolved
     kind: str
     pattern: str
     value: str | None
@@ -214,6 +214,11 @@ class Ledger:
         constant = pl.select(pl.when(hit).then(pl.lit(value)).otherwise(None)).to_series()
         return self._apply(hit, constant, overwrite)
 
+    def reopen(self, hit: pl.Series) -> None:
+        """Знімає рішення з рядків `hit`: вони знову в черзі."""
+        self.values = pl.select(pl.when(hit).then(None).otherwise(self.values)).to_series().alias("value")
+        self.settled = (self.settled & ~hit).alias("settled")
+
     def settle_values(self, values: pl.Series, *, weak: bool = False) -> tuple[int, int]:
         """Фіксує значення з серії (null — немає збігу, не чіпаємо).
 
@@ -221,12 +226,16 @@ class Ledger:
         значенням його перекриває, і воно не рахується суперечністю."""
         return self._apply(values.is_not_null(), values, overwrite=False, weak=weak)
 
-    def clashes(self, new_values: pl.Series, limit: int = 2) -> list[tuple[str, str, str]]:
-        """Вже вирішені (не слабкі) рядки, яким нове правило дало б ІНШЕ значення."""
+    def clashes(
+        self, new_values: pl.Series, pattern: str, limit: int = 2
+    ) -> list[tuple[str, str, str]]:
+        """Вже вирішені (не слабкі) рядки, яким нове правило дало б ІНШЕ значення — фрагментом
+        довкола збігу `pattern`, щоб модель бачила, що саме він зачепив."""
         firm = self.settled & ~self.weak
         mask = (firm & new_values.is_not_null() & (self.values != new_values)).fill_null(False)
-        hits = mask.arg_true().head(limit).to_list()
-        return [(clip(self.texts[i], 150), self.values[i] or "", new_values[i]) for i in hits]
+        hits = mask.arg_true().head(limit)
+        shown = fragments(self.texts.gather(hits), pattern)
+        return [(row, self.values[i] or "", new_values[i]) for row, i in zip(shown, hits, strict=True)]
 
     def give_up(self, idx: int) -> None:
         self.given_up[idx] = True
@@ -247,6 +256,23 @@ class Ledger:
             pl.select(pl.when(writable).then(pl.lit(weak)).otherwise(self.weak)).to_series().alias("weak")
         )
         return int(fresh.sum()), int(self.counts.filter(fresh).sum() or 0)
+
+
+FRAGMENT_CONTEXT = 60  # символів довкола збігу у прикладах, які показуємо моделі
+
+
+def fragments(texts: pl.Series, pattern: str) -> list[str]:
+    """Шматки рядків довкола збігу патерну, зі словом, яке він зачепив, цілим."""
+    words = texts.str.extract(rf"(?i)\w*(?:{pattern.removeprefix('(?i)')})\w*", 0).to_list()
+    out = []
+    for row, word in zip(texts.to_list(), words, strict=True):
+        at = row.lower().find(word.lower()) if word else -1
+        if at < 0:
+            out.append(clip(row, 2 * FRAGMENT_CONTEXT))
+            continue
+        start, end = max(0, at - FRAGMENT_CONTEXT), at + len(word) + FRAGMENT_CONTEXT
+        out.append(("…" if start else "") + row[start:end] + ("…" if end < len(row) else ""))
+    return out
 
 
 def clip(text: str, limit: int = MAX_PROMPT_CHARS, mode: ClipMode = ClipMode.HEAD) -> str:
@@ -288,7 +314,6 @@ def ask(
     validate: Callable[[Any], T],
     retries: int,
     known_values: Sequence[str] = (),
-    hints: Sequence[str] = (),
     prompt_chars: int = MAX_PROMPT_CHARS,
     clip_mode: ClipMode = ClipMode.HEAD,
     max_output_tokens: int | None = None,
@@ -312,7 +337,6 @@ def ask(
             similar,
             feedback,
             known_values=known_values,
-            hints=hints,
             second_look=second_look,
         )
         raw = llm.generate(system=system, prompt=prompt, schema=schema, max_output_tokens=max_output_tokens)

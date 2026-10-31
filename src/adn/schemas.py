@@ -92,17 +92,18 @@ class ExtractAnswer(BaseModel):
 
     pattern: str
     value: str | None = None
+    # measure: число з групи × scale = value (рядок пише іншу одиницю, ніж hint). Одиниць рушій не знає.
+    scale: float | None = None
 
     _blank = field_validator("value", mode="before")(_blank_to_none)
     _regex = field_validator("pattern", mode="before")(_restore_regex)
 
-
-class VerifyAnswer(BaseModel):
-    """parse: номери рядків вибірки, де шаблон узяв не те число (порожньо — усе правильно)."""
-
-    model_config = ConfigDict(extra="ignore")
-
-    wrong: list[int] = []
+    @field_validator("scale")
+    @classmethod
+    def _positive(cls, value: float | None) -> float | None:
+        if value is not None and value <= 0:
+            raise ValueError("scale має бути додатним числом або null")
+        return None if value == 1 else value
 
 
 class SplitItem(BaseModel):

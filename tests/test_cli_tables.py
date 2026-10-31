@@ -156,14 +156,14 @@ def test_max_calls_zero_needs_no_credentials(project: dict[str, Path], monkeypat
 def test_customs_source_narrows_prompt_without_changing_pdv() -> None:
     market = MarketConfig.model_validate({"name": "A", "description": "B"})
     pdv = cli._options(500, cli.PDV, market)
-    assert pdv.prompt_chars == 500
+    assert pdv.prompt_chars == 4000
     assert pdv.examples == 4
     assert pdv.retries == 2
     assert pdv.catalog_key is CatalogKey.FULL
     assert pdv.clip_mode is ClipMode.HEAD
 
     customs = cli._options(500, cli.CUSTOMS, market)
-    assert customs.prompt_chars == 1000
+    assert customs.prompt_chars == 6000
     assert customs.examples == 1
     assert customs.retries == 1
     assert customs.catalog_key is CatalogKey.STABLE

@@ -5,7 +5,8 @@ from pathlib import Path
 import polars as pl
 import pytest
 
-from adn.config import ConfigError, FieldKind, load_config
+from adn.config import ConfigError, FieldKind, MarketConfig, load_config
+from adn.engine import fragments
 from adn.rules import (
     EMPTY_VALUE,
     PatternError,
@@ -16,11 +17,11 @@ from adn.rules import (
     check_pattern,
     clean_pattern,
     extract_values,
+    fill_template,
     is_bulky_pattern,
     literal_pattern,
     match_mask,
-    mixed_numbers,
-    without_capture,
+    scaled_template,
 )
 from adn.schemas import ExtractAnswer, FilterAnswer, parse_answer
 
@@ -142,13 +143,15 @@ def test_extract_values_assigns_concrete_value() -> None:
     assert extract_values(texts, r"пакет", "ціна $5").to_list() == ["ціна $5", "ціна $5", "ціна $5", None]
 
 
-def test_mixed_numbers_detects_distinct_numeric_matches() -> None:
-    texts = pl.Series(["пакет 400 г", "пакет 85 г", "без ваги"])
-    assert mixed_numbers(texts, r"\d+\s*г") == ["400 г", "85 г"]
-    assert mixed_numbers(texts, r"400\s*г") == []
-    sizes = pl.Series(["3 х 3050 х 2050 мм", "лист 2050х3050", "лист 2050х6050"])
-    assert mixed_numbers(sizes[:2], r"3050\s*х\s*2050|2050\s*х\s*3050") == []
-    assert mixed_numbers(sizes, r"2050\s*х\s*\d+") == ["2050х3050", "2050х6050"]
+def test_scaled_template_converts_captured_number() -> None:
+    template = scaled_template("{} кг", 0.001)
+    assert template == "{}*0.001 кг"
+    assert fill_template(template, "500") == "0.5 кг"
+    assert fill_template("{} мм", "3,50") == "3.5 мм"
+    texts = pl.Series(["снек 500 г", "корм 85 г і 85 г", "лист 3 мм та 3050 мм", "без ваги"])
+    assert extract_values(texts, r"(\d+)\s*г", template).to_list() == ["0.5 кг", "0.085 кг", None, None]
+    # Кілька різних чисел у рядку — значення неоднозначне, рядок цим шаблоном не вирішується.
+    assert extract_values(texts, r"(\d+)\s*мм", "{} мм").to_list() == [None, None, None, None]
 
 
 def test_pattern_files_roundtrip_and_validate(tmp_path: Path) -> None:
@@ -187,7 +190,6 @@ def test_capture_group_helpers() -> None:
     assert capture_groups(r"(?:a|b)(\d+(?:[.,]\d+)?)\s*мм") == 1
     assert capture_groups(r"[(]x\(\d+\)") == 0
     assert capture_groups(r"(a)(?P<n>b)") == 2
-    assert without_capture(r"\d+x(\d+(?:[.,]\d+)?)мм") == r"\d+x мм"
     assert [canonical_number(x) for x in ["050", "7,50", "12.0", ".75", "x", None]] == [
         "50",
         "7.5",
@@ -266,3 +268,18 @@ def test_cost_needs_prices():
     usage.add(input_tokens=1_000_000, output_tokens=500_000, thinking_tokens=500_000)
     assert usage.cost(None, None) is None
     assert usage.cost(0.30, 2.50) == 0.30 + 2.50
+
+
+def test_fragments_show_whole_matched_word_far_into_row():
+    # Конфлікт у довгому описі: модель має бачити слово, яке зачепив патерн, а не початок рядка.
+    row = "Загальне митне формулювання. " * 10 + "з поліетилентерефталату PET 0,5 мм"
+    [shown] = fragments(pl.Series([row]), r"\bполіетил\w*")
+    assert "поліетилентерефталату" in shown
+    assert shown.startswith("…")
+
+
+def test_codes_are_digit_prefixes() -> None:
+    market = MarketConfig.model_validate({"name": "A", "description": "B", "codes": [2309, "6806.10"]})
+    assert market.codes == ["2309", "680610"]
+    with pytest.raises(ValueError):
+        MarketConfig.model_validate({"name": "A", "description": "B", "codes": ["—"]})

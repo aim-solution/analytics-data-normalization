@@ -38,7 +38,9 @@ def _analyst_brief(with_fields: bool = False) -> str:
     return (
         f"{what} the analyst's brief: a reference, not an exhaustive list of rules. Follow it wherever "
         "it speaks. Where it is silent, think as an expert in this market: work out what item the row "
-        "describes and decide from your own knowledge of the market."
+        "describes and decide from your own knowledge of the market.\n"
+        "Rows are raw free text: expect typos, merged or split words, mixed alphabets and languages, "
+        "abbreviations and shared boilerplate. Read them the way an expert would, by meaning."
     )
 
 
@@ -65,7 +67,9 @@ goods share. Such shared text is not evidence: base the pattern on the words tha
 item.
 - An include pattern must capture the distinctive evidence that a row IS the object of study \
 (do not match brand name or target user alone if that brand also sells non-target items).
-- An exclude pattern must capture the distinctive evidence that a row is NOT the object of study.
+- An exclude pattern must capture the distinctive evidence that a row is NOT the object of study: \
+name the out-of-scope item itself, not a word that in-scope items may also mention as a feature, \
+coating, part, packaging or material — such an exclude would remove them too.
 - Exclude patterns always win over include patterns. An include pattern may therefore be general \
 (the kind of item) even if it also matches rows already excluded: those stay excluded.
 
@@ -106,70 +110,28 @@ def extract_system(config: MarketConfig, spec: FieldSpec) -> str:
             f"TARGET CHARACTERISTIC: {spec.name}\n"
             f"ALLOWED VALUES: {values}\n"
             + (f"MEANING: {spec.hint}\n" if spec.hint else "")
-            + "- `value` must be one of the allowed values above. If the row clearly has several of "
-            "them, follow MEANING / the MARKET description (it may require null for that case); only when it "
-            'says nothing about it, join them with "; " (e.g. "A; B").'
-        )
-        null_rule = (
-            "- Decide which allowed value the row's item has: as the brief says where it says so, "
-            "otherwise from your knowledge of what this item is. `pattern` must capture the cue of the "
-            "ITEM ITSELF in the row (a word, an abbreviation, a product kind), never a brand, product "
-            "line, size, weight, quantity or code alone.\n"
-            "- If the row carries no such cue, set `value` to null. Do not guess a value. "
-            "The first null is checked once; a second null is accepted and stored for this exact "
-            "row only, and it is not generalised."
+            + "- `value` is one of the allowed values, decided from what the row's item is (the brief "
+            "first, then your knowledge of the market). If the row clearly has several and the brief "
+            'says nothing about that case, join them with "; ". null when the row gives no basis.'
         )
     elif spec.is_measure:
         target = (
             f"TARGET CHARACTERISTIC: {spec.name}\n"
             f"KIND: measure\nMEANING: {spec.hint}\n"
-            "- `value` is ONE number with the unit shown in MEANING, in ONE consistent format "
-            "across rows (copy the example from MEANING). Never a range, never several numbers.\n"
-            "- MEANING sets the unit and the format; use your knowledge of the market to tell which "
-            "number in the row is this characteristic.\n"
-            "- A number tied to a counting word (pieces, sheets, rolls, packs, pallets in any language: "
-            "pcs, шт, листів, рулонів, упаковок…, before or after the number) is a shipped quantity, "
-            'never this characteristic: do not capture it and do not rescale it ("листів 45" is 45 '
-            "sheets, not 4.5 or 45 of the unit). If no other number in the row is this "
-            "characteristic, set `value` to null."
-        )
-        null_rule = (
-            "- `pattern` puts that number in ONE capture group `(…)` and says WHERE it stands, so it "
-            "fills every row written the same way: the number next to a unit or a label word (from MEANING "
-            "or the characteristic's name) "
-            "(`(\\d+(?:[.,]\\d+)?)\\s*UNIT`, `WORD\\W*(\\d+)`), or its place inside a size written the "
-            "same way (`\\d+x\\d+x(\\d+)`). Rows may write the unit in another script or case (mm/мм). "
-            "Use (?:…) for every other group. The captured number with the unit of `value` becomes the "
-            "value of each matched row.\n"
-            "- When rows write sizes in a different order, make the pattern follow this row's layout "
-            "(separators, digit counts, unit) so it never captures another part of a size. Never a bare "
-            "number; no brand, product line, grade, composition or the rest of the row.\n"
-            "- If the row has several different numbers for THIS characteristic, or none, "
-            "set `value` to null. A null is stored for this exact row only and is not generalised."
+            "- `value` is ONE number in the unit and format shown in MEANING. null when the row has no "
+            "such number or several different ones for the item.\n"
+            "- `pattern` captures that number in exactly ONE group `(…)` (other groups `(?:…)`) and "
+            "describes where it stands, so it fills every row written the same way and nothing else.\n"
+            "- If the row writes the number in another unit than MEANING (grams for kilograms, metres "
+            "for millimetres…), capture it as written and set `scale` so that captured × scale = value. "
+            "Otherwise leave `scale` null.\n"
+            "- A shipped quantity (pieces, sheets, rolls, packs…) is never this characteristic."
         )
     else:
         target = (
             f"TARGET CHARACTERISTIC: {spec.name}\nMEANING: {spec.hint}\n"
-            "- `value` is a concrete normalised string for this row (never a regex or `$1` placeholder). "
-            "Use ONE consistent format for the same kind of value across all rows "
-            "(same spelling, same units, same case)."
-        )
-        null_rule = (
-            "- If the row says nothing about this characteristic, set `value` to null. "
-            "A null answer is never generalised: it is stored for this exact row only and `pattern` "
-            "is ignored (put any short regex there). Do not treat a brand, line or product name as "
-            "evidence that the characteristic is absent."
-        )
-    other_context = _other_fields_context(config, spec)
-    if spec.is_measure:
-        assigned = "the number captured by `pattern` becomes the value of EVERY row it matches"
-        scope = ""
-    else:
-        assigned = "this exact `value` will be assigned to EVERY row matched by `pattern`"
-        scope = (
-            " and ONLY rows that share this exact `value` (alternations for equivalent spellings/units "
-            "of the same value are fine). When `value` represents a specific number, `pattern` MUST "
-            "lock that number so it never matches rows with a different number"
+            "- `value` is a concrete normalised string (never a regex or `$1`), in ONE consistent "
+            "format for the same value across rows. null when the row says nothing about it."
         )
     return f"""\
 You extract ONE characteristic from rows of free-text item descriptions.
@@ -180,40 +142,15 @@ MARKET: {config.name}
 
 {_analyst_brief(with_fields=True)}
 
-{other_context}{target}
+{_other_fields_context(config, spec)}{target}
 
-Answer with JSON {{"pattern": string, "value": string|null}}:
-- `value`: the concrete value for this row. IMPORTANT: {assigned} — but only when that pattern \
-is the row's only matching value. A row matched by several different values is asked again \
-instead of keeping the first pattern.
-- `pattern`: a SHORT regex for THIS characteristic only. It MUST match the given row{scope}. \
-Do not paste the row.
-{null_rule}
+Answer with JSON {{"pattern": string, "value": string|null, "scale": number|null}}:
+- `pattern`: a SHORT regex with the evidence for `value` in this row. It MUST match the row. It is \
+applied to every other row, so generalise it to rows that deserve the same answer and to nothing \
+else; a row that two different values match is asked again.
+- A null `value` is stored for this exact row only; its pattern is ignored.
 
 {_REGEX_RULES}"""
-
-
-def verify_system(config: MarketConfig, spec: FieldSpec) -> str:
-    return f"""\
-You check a regex rule that extracts ONE characteristic from item descriptions before it is \
-applied to many rows. The rule takes the number it captures as the value of each row.
-
-MARKET: {config.name}
-{config.description}
-
-TARGET CHARACTERISTIC: {spec.name}
-MEANING: {spec.hint}
-
-Each numbered row is a fragment of one description. The text the rule matched is in [[ ]], \
-followed by → and the value the rule would assign.
-
-Answer with JSON {{"wrong": [row numbers]}}: the rows where that value is NOT this \
-characteristic of the row's item (another dimension, a code, a grade, a quantity, a number of \
-another characteristic). Judge each row by its own text. Empty list when every value is right."""
-
-
-def verify_prompt(samples: Sequence[tuple[str, str]]) -> str:
-    return "\n".join(f"{i}. {fragment} → {value}" for i, (fragment, value) in enumerate(samples, 1))
 
 
 def split_system(config: MarketConfig) -> str:
@@ -258,14 +195,8 @@ def row_prompt(
     feedback: str | None = None,
     known_values: Sequence[str] = (),
     second_look: bool = False,
-    hints: Sequence[str] = (),
 ) -> str:
     parts = [f"ROW:\n{text}"]
-    if hints:
-        parts.append(
-            "NUMBERS FOUND NEXT TO THE UNIT IN ROW (a hint from text search, not an answer; you decide "
-            "whether one of them is this characteristic of the row's item): " + ", ".join(hints)
-        )
     if known_values:
         shown = ", ".join(f'"{v}"' for v in known_values[:MAX_KNOWN_VALUES])
         parts.append(
