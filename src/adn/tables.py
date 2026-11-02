@@ -40,6 +40,16 @@ def read_table(path: Path, sheet: str | None = None) -> pl.DataFrame:
     return frame
 
 
+def sheet_names(path: Path) -> list[str]:
+    """Аркуші книги (без читання даних). Запис на місці зберігає лише один аркуш."""
+    import fastexcel
+
+    try:
+        return list(fastexcel.read_excel(path).sheet_names)
+    except Exception as exc:  # fastexcel кидає власні типи помилок
+        raise TableError(f"Не вдалося прочитати {path.name}: {exc}") from exc
+
+
 def resolve_column(frame: pl.DataFrame, wanted: str) -> str:
     """Точна назва колонки; допускає розбіжність регістру й зайві пробіли."""
     if wanted in frame.columns:
@@ -49,9 +59,7 @@ def resolve_column(frame: pl.DataFrame, wanted: str) -> str:
         if " ".join(name.split()).casefold() == norm:
             return name
     close = [m[0] for m in process.extract(wanted, frame.columns, scorer=fuzz.WRatio, limit=3)]
-    raise TableError(
-        f"Колонку {wanted!r} не знайдено. Схожі: {', '.join(map(repr, close))}."
-    )
+    raise TableError(f"Колонку {wanted!r} не знайдено. Схожі: {', '.join(map(repr, close))}.")
 
 
 def write_table(frame: pl.DataFrame, path: Path, *, sheet_name: str = "data") -> None:

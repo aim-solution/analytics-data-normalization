@@ -9,6 +9,8 @@ from conftest import FakeLLM
 from typer.testing import CliRunner
 
 from adn import cli
+from adn.config import MarketConfig
+from adn.engine import CatalogKey, ClipMode
 from adn.tables import TableError, read_table, resolve_column, write_table
 
 runner = CliRunner()
@@ -79,7 +81,7 @@ def test_full_pipeline_updates_same_file_in_place(
             return {"include_pattern": None, "exclude_pattern": "послуг"}
         return {"include_pattern": "корм", "exclude_pattern": None}
 
-    monkeypatch.setattr(cli, "_llm", lambda: FakeLLM(responder))
+    monkeypatch.setattr(cli, "_llm", lambda command: FakeLLM(responder))
     args = [
         "pdv",
         "filter",
@@ -100,7 +102,7 @@ def test_full_pipeline_updates_same_file_in_place(
     assert yaml.safe_load((project["out"] / "exclude_patterns.yml").read_text("utf-8")) == ["послуг"]
 
     class PerField(FakeLLM):
-        def generate(self, *, system: str, prompt: str, schema: type) -> str:
+        def generate(self, *, system: str, prompt: str, schema: type, **kwargs) -> str:
             self.is_type = "TARGET CHARACTERISTIC: тип" in system
             return super().generate(system=system, prompt=prompt, schema=schema)
 
@@ -112,7 +114,7 @@ def test_full_pipeline_updates_same_file_in_place(
         return {"pattern": brand, "value": brand}
 
     llm = PerField(parse_responder)
-    monkeypatch.setattr(cli, "_llm", lambda: llm)
+    monkeypatch.setattr(cli, "_llm", lambda command: llm)
     # Передаємо ТОЙ ЖЕ --file у команду parse
     args = ["pdv", "parse", "demo", "--config", str(project["config"]), "--file", str(project["source"])]
     result = runner.invoke(cli.app, args)
@@ -149,3 +151,81 @@ def test_max_calls_zero_needs_no_credentials(project: dict[str, Path], monkeypat
     result = runner.invoke(cli.app, [*args, "--max-calls", "0"])
     assert result.exit_code == 0, result.output
     assert "Не вирішено 4 рядків" in result.output
+
+
+def test_customs_source_narrows_prompt_without_changing_pdv() -> None:
+    market = MarketConfig.model_validate({"name": "A", "description": "B"})
+    pdv = cli._options(500, cli.PDV, market)
+    assert pdv.prompt_chars == 4000
+    assert pdv.examples == 4
+    assert pdv.retries == 2
+    assert pdv.catalog_key is CatalogKey.FULL
+    assert pdv.clip_mode is ClipMode.HEAD
+
+    customs = cli._options(500, cli.CUSTOMS, market)
+    assert customs.prompt_chars == 6000
+    assert customs.examples == 1
+    assert customs.retries == 1
+    assert customs.catalog_key is CatalogKey.STABLE
+    assert customs.clip_mode is ClipMode.ENDS
+
+
+def test_customs_filter_reads_ccd_sd_txt_not_pdv_column(
+    project: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    customs = project["source"].with_name("customs.xlsx")
+    write_table(
+        pl.DataFrame(
+            {
+                "id": [1, 2],
+                "CCD_SD_TXT": ["Плити мінераловатні IZOVAT", "Серветки целюлозні"],
+            }
+        ),
+        customs,
+    )
+
+    def responder(row: str, prompt: str) -> dict:
+        if "сервет" in row.lower():
+            return {"include_pattern": None, "exclude_pattern": "сервет"}
+        return {"include_pattern": "мінераловат", "exclude_pattern": None}
+
+    monkeypatch.setattr(cli, "_llm", lambda command: FakeLLM(responder))
+    args = ["customs", "filter", "demo", "-c", str(project["config"]), "-f", str(customs)]
+    result = runner.invoke(cli.app, args)
+    assert result.exit_code == 0, result.output
+    assert "CCD_SD_TXT" in result.output
+    after = read_table(customs)
+    assert after.columns == ["id", "CCD_SD_TXT", "include"]
+    assert after["include"].to_list() == [True, False]
+
+    pdv = runner.invoke(cli.app, ["pdv", "filter", "demo", "-c", str(project["config"]), "-f", str(customs)])
+    assert pdv.exit_code == 1
+    assert "Колонку" in pdv.output
+
+
+def test_time_formatting() -> None:
+    from adn.ui import clock, duration
+
+    assert clock(7.9) == "0:07"
+    assert clock(754) == "12:34"
+    assert clock(3723) == "1:02:03"
+    assert duration(0.42) == "0.4 с"
+    assert duration(42) == "42 с"
+    assert duration(185) == "3 хв 05 с"
+    assert duration(3720) == "1 год 02 хв"
+
+
+def test_progress_clock_keeps_running_after_task_completes(monkeypatch: pytest.MonkeyPatch) -> None:
+    from rich.progress import Progress
+
+    from adn import ui
+
+    now = [100.0]
+    monkeypatch.setattr(ui.time, "monotonic", lambda: now[0])
+    column = ui._WallClockColumn()
+    progress = Progress()
+    task_id = progress.add_task("x", total=1)
+    progress.update(task_id, completed=1)  # завдання «завершене» — вбудований таймер став би
+    task = progress.tasks[0]
+    now[0] += 65
+    assert column.render(task).plain == "1:05"

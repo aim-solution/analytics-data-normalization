@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Protocol
 
 from pydantic import BaseModel
@@ -16,6 +17,20 @@ class LLMError(RuntimeError):
     """Збій транспорту / автентифікації / квоти — відновлення неможливе."""
 
 
+# Роздуми Gemini входять у ліміт вихідних токенів. LLM_MAX_OUTPUT_TOKENS — ліміт самої відповіді,
+# тож бюджет роздумів додається зверху: інакше вони з'їдають ліміт, і JSON обривається.
+DYNAMIC_THINKING_RESERVE = 8192  # роздуми без явного бюджету (-1 або не передано)
+
+
+def output_limit(settings: LLMSettings, answer_tokens: int | None = None) -> int:
+    """Ліміт вихідних токенів запиту: відповідь + роздуми."""
+    answer = answer_tokens or settings.max_output_tokens
+    thinking = settings.thinking_budget
+    if thinking == 0:
+        return answer
+    return answer + (thinking if thinking and thinking > 0 else DYNAMIC_THINKING_RESERVE)
+
+
 @dataclass
 class Usage:
     calls: int = 0
@@ -24,6 +39,7 @@ class Usage:
     thinking_tokens: int = 0
     cached_tokens: int = 0
     seconds: float = 0.0
+    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
 
     def add(
         self,
@@ -34,15 +50,18 @@ class Usage:
         cached_tokens: int = 0,
         seconds: float = 0.0,
     ) -> None:
-        self.calls += 1
-        self.input_tokens += input_tokens
-        self.output_tokens += output_tokens
-        self.thinking_tokens += thinking_tokens
-        self.cached_tokens += cached_tokens
-        self.seconds += seconds
+        with self._lock:
+            self.calls += 1
+            self.input_tokens += input_tokens
+            self.output_tokens += output_tokens
+            self.thinking_tokens += thinking_tokens
+            self.cached_tokens += cached_tokens
+            self.seconds += seconds
 
-    def cost(self, price_input_1m: float, price_output_1m: float) -> float:
-        """USD. «Роздуми» тарифікуються як вихідні токени; кеш не дисконтується (верхня оцінка)."""
+    def cost(self, price_input_1m: float | None, price_output_1m: float | None) -> float | None:
+        """USD або None, якщо ціни не задано. «Роздуми» — вихідні токени; кеш не дисконтується."""
+        if price_input_1m is None or price_output_1m is None:
+            return None
         billed_out = self.output_tokens + self.thinking_tokens
         return (self.input_tokens * price_input_1m + billed_out * price_output_1m) / 1_000_000
 
@@ -51,9 +70,11 @@ class LLMClient(Protocol):
     model: str
     usage: Usage
 
-    def cost(self) -> float: ...
+    def cost(self) -> float | None: ...
 
-    def generate(self, *, system: str, prompt: str, schema: type[BaseModel]) -> str:
+    def generate(
+        self, *, system: str, prompt: str, schema: type[BaseModel], max_output_tokens: int | None = None
+    ) -> str:
         """Повертає сирий JSON-текст відповіді (валідація — на боці викликача)."""
         ...
 
@@ -95,16 +116,30 @@ class GeminiClient:
                 http_options=http_options,
             )
 
-    def cost(self) -> float:
+    def cost(self) -> float | None:
         return self.usage.cost(self.settings.price_input_1m, self.settings.price_output_1m)
 
-    def generate(self, *, system: str, prompt: str, schema: type[BaseModel]) -> str:
+    def generate(
+        self, *, system: str, prompt: str, schema: type[BaseModel], max_output_tokens: int | None = None
+    ) -> str:
+        limit = output_limit(self.settings, max_output_tokens)
+        response = self._generate(system, prompt, schema, limit)
+        if self._truncated(response):
+            # Відповідь обірвано лімітом: один повтор із подвоєним лімітом, а не та сама помилка знову.
+            response = self._generate(system, prompt, schema, limit * 2)
+        return response.text or ""
+
+    def _truncated(self, response: object) -> bool:
+        candidates = getattr(response, "candidates", None) or []
+        return bool(candidates) and candidates[0].finish_reason == self._types.FinishReason.MAX_TOKENS
+
+    def _generate(self, system: str, prompt: str, schema: type[BaseModel], limit: int) -> object:
         types = self._types
         s = self.settings
         config = types.GenerateContentConfig(
             system_instruction=system,
             temperature=s.temperature,
-            max_output_tokens=s.max_output_tokens,
+            max_output_tokens=limit,
             response_mime_type="application/json",
             response_schema=schema,
             thinking_config=(
@@ -127,7 +162,7 @@ class GeminiClient:
             cached_tokens=(meta.cached_content_token_count or 0) if meta else 0,
             seconds=time.perf_counter() - started,
         )
-        return response.text or ""
+        return response
 
 
 def _explain(exc: Exception) -> str:
@@ -148,18 +183,25 @@ class LazyClient:
         self._factory = factory
         self._client: LLMClient | None = None
         self._idle = Usage()
+        self._init_lock = threading.Lock()
 
     @property
     def usage(self) -> Usage:
         return self._client.usage if self._client else self._idle
 
     def cost(self) -> float:
-        return self._client.cost() if self._client else 0.0
+        return self._client.cost() if self._client else None
 
-    def generate(self, *, system: str, prompt: str, schema: type[BaseModel]) -> str:
+    def generate(
+        self, *, system: str, prompt: str, schema: type[BaseModel], max_output_tokens: int | None = None
+    ) -> str:
         if self._client is None:
-            self._client = self._factory(self.settings)
-        return self._client.generate(system=system, prompt=prompt, schema=schema)
+            with self._init_lock:
+                if self._client is None:
+                    self._client = self._factory(self.settings)
+        return self._client.generate(
+            system=system, prompt=prompt, schema=schema, max_output_tokens=max_output_tokens
+        )
 
 
 def create_client(settings: LLMSettings) -> LLMClient:

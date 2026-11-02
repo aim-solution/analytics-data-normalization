@@ -14,7 +14,9 @@ Responder = Callable[[str, str], dict[str, Any] | str]
 
 
 def row_of(prompt: str) -> str:
-    """Рядок ROW із промпту, який бачить модель."""
+    """Рядок ROW із промпту, який бачить модель ("" — промпт без ROW, як перевірка шаблону)."""
+    if "ROW:\n" not in prompt:
+        return ""
     return prompt.split("ROW:\n", 1)[1].split("\n\n", 1)[0]
 
 
@@ -23,18 +25,24 @@ class FakeLLM:
 
     model = "fake"
 
-    def __init__(self, responder: Responder) -> None:
+    def __init__(self, responder: Responder, *, by_system: bool = False) -> None:
         self.responder = responder
+        self.by_system = by_system  # responder(row, prompt, system): поля parse йдуть паралельно
         self.usage = Usage()
         self.prompts: list[str] = []
+        self.systems: list[str] = []
 
-    def generate(self, *, system: str, prompt: str, schema: type) -> str:
+    def generate(
+        self, *, system: str, prompt: str, schema: type, max_output_tokens: int | None = None
+    ) -> str:
         self.prompts.append(prompt)
+        self.systems.append(system)
         self.usage.add(input_tokens=len(system + prompt) // 3, output_tokens=20)
-        reply = self.responder(row_of(prompt), prompt)
+        args = (row_of(prompt), prompt, system) if self.by_system else (row_of(prompt), prompt)
+        reply = self.responder(*args)
         return reply if isinstance(reply, str) else json.dumps(reply, ensure_ascii=False)
 
-    def cost(self) -> float:
+    def cost(self) -> float | None:
         return self.usage.cost(0.30, 2.50)
 
 
