@@ -131,7 +131,11 @@ def extract_system(config: MarketConfig, spec: FieldSpec) -> str:
         target = (
             f"TARGET CHARACTERISTIC: {spec.name}\nMEANING: {spec.hint}\n"
             "- `value` is a concrete normalised string (never a regex or `$1`), in ONE consistent "
-            "format for the same value across rows. null when the row says nothing about it."
+            "format for the same value across rows. null when the row says nothing about it.\n"
+            "- Without groups, `value` is the same for EVERY row the pattern matches. When `value` "
+            "contains numbers written in the row that differ from row to row, capture each of them "
+            "in its own group `(…)` (other groups `(?:…)`), in the order they appear in `value`: "
+            "every matched row then gets `value` in the same format with its own numbers."
         )
     return f"""\
 You extract ONE characteristic from rows of free-text item descriptions.
@@ -217,4 +221,151 @@ def row_prompt(
         )
     elif feedback:
         parts.append(f"YOUR PREVIOUS ANSWER WAS REJECTED: {feedback}\nReturn a corrected JSON.")
+    return "\n\n".join(parts)
+
+
+# ── research: пошук припущень у вебі ─────────────────────────────────────────
+
+
+SEARCH_QUERIES = 2  # скільки пошукових запитів модель може зробити на групу (тарифікується кожен)
+
+
+def research_system(config: MarketConfig) -> str:
+    return (
+        f"MARKET: {config.name}\n{config.description}\n\n"
+        "You investigate ONE product for a market analyst: several rows of customs or sales data that "
+        "describe the same product or product line. Use Google Search to identify the product: "
+        "manufacturer, model or line, technical specification. Make at most "
+        f"{SEARCH_QUERIES} search queries: search by the product subject first, refine only if needed. "
+        "Then write down what you found for each characteristic the analyst asks about: the value, the "
+        "evidence with its source, and the KIND of evidence:\n"
+        "- exact: a source names this very product (its model, article, trade name or standard number "
+        "from the rows) and states the value;\n"
+        "- line: a source states it for the manufacturer's product line or range this product belongs to;\n"
+        "- indirect: inferred from similar products, a typical range, composition or other circumstantial "
+        "evidence.\n"
+        "A measure is one number for this product: when sources give a range or values for several "
+        "variants, find which one this product is (grade, model, size) and say why.\n"
+        "If nothing lets a source single out this product or its maker, say the characteristic is not "
+        "established instead of picking a likely candidate. A product without a brand or maker has no "
+        'value, not a placeholder like "generic". Do not invent values. Be concise.'
+    )
+
+
+def research_prompt(
+    subject: str,
+    rows: Sequence[tuple[str, dict[str, str]]],
+    fields: Sequence[FieldSpec],
+) -> str:
+    """Група: що шукати (subject), кілька її описів із уже вирішеними значеннями й поля для пошуку."""
+    parts = ["PRODUCT:", subject, "", "ROWS OF THIS PRODUCT (with values already decided from the text):"]
+    for row, decided in rows:
+        pairs = "; ".join(f"{name}={value}" for name, value in decided.items())
+        parts.append(f'- "{row}"' + (f" → {pairs}" if pairs else ""))
+    parts += ["", "CHARACTERISTICS TO FIND:", *(f"- {_research_field(spec)}" for spec in fields)]
+    return "\n".join(parts)
+
+
+def group_system(config: MarketConfig) -> str:
+    return (
+        f"MARKET: {config.name}\n{config.description}\n\n"
+        "Rows below are product descriptions in which some characteristics are still missing. A web "
+        "search will look them up, and each search costs money, so group the rows: one group per product "
+        "or product line of one maker, so that ONE search answers the missing characteristics of every "
+        "row in the group. Rows of the same line with different sizes belong together when the missing "
+        "characteristics do not depend on the size.\n"
+        'Answer with JSON {"groups": [{"subject": string, "rows": [id], "researchable": bool, '
+        '"fields": [string]}]}:\n'
+        "- `subject`: a short search query that identifies the product: maker or brand plus the line, "
+        "model or grade as written in the rows. Not a sentence. To add rows to an EXISTING GROUP, repeat "
+        "its subject exactly.\n"
+        "- `researchable`: false when the rows give nothing a search could identify the product by (no "
+        "maker, brand, model or line) — such rows are not searched.\n"
+        "- `fields`: which of the rows' missing characteristics (see their meanings) a search for this "
+        "subject can establish. Leave out characteristics the subject cannot determine (for example, a "
+        "value that differs between items of the line and the rows do not say which item).\n"
+        "- Every row id appears in exactly one group."
+    )
+
+
+def group_prompt(
+    rows: Sequence[tuple[int, str, dict[str, str], Sequence[str]]],
+    fields: Sequence[FieldSpec],
+    existing: Sequence[str] = (),
+    feedback: str = "",
+) -> str:
+    parts = ["CHARACTERISTICS:", *(f"- {_research_field(spec)}" for spec in fields)]
+    if existing:
+        parts += ["", "EXISTING GROUPS:", *(f"- {subject}" for subject in existing)]
+    parts += ["", "ROWS TO GROUP:"]
+    for row_id, text, decided, missing in rows:
+        known = "; ".join(f"{name}={value}" for name, value in decided.items())
+        parts.append(f"[{row_id}] {text}\n    decided: {known or '—'} | missing: {', '.join(missing)}")
+    if feedback:
+        parts += ["", f"YOUR PREVIOUS ANSWER WAS NOT ACCEPTED: {feedback}"]
+    return "\n".join(parts)
+
+
+def derive_system(config: MarketConfig, spec: FieldSpec, source: FieldSpec) -> str:
+    if spec.is_closed:
+        target = f"ALLOWED VALUES: {', '.join(spec.values)}\n- `value` is one of the allowed values."
+    else:
+        target = "- `value` is ONE number in the unit and format shown in MEANING."
+    return (
+        f"MARKET: {config.name}\n{config.description}\n\n"
+        f"{_analyst_brief(with_fields=True)}\n\n"
+        f"You derive the characteristic {spec.name!r} from values of the characteristic "
+        f"{source.name!r}.\n"
+        f"SOURCE CHARACTERISTIC: {source.name} — {source.hint or 'as written'}\n"
+        f"TARGET CHARACTERISTIC: {spec.name}\nMEANING: {spec.hint}\n{target}\n"
+        "- null when the source value does not determine the target.\n"
+        'Answer with JSON {"items": [{"id": number, "value": string|null}]}, one item per source value.'
+    )
+
+
+def derive_prompt(items: Sequence[tuple[int, str]], feedback: str = "") -> str:
+    lines = [f"[{item_id}] {value}" for item_id, value in items]
+    parts = ["SOURCE VALUES:", *lines]
+    if feedback:
+        parts += ["", f"YOUR PREVIOUS ANSWER WAS NOT ACCEPTED:\n{feedback}"]
+    return "\n".join(parts)
+
+
+def _research_field(spec: FieldSpec) -> str:
+    if spec.is_closed:
+        kind = f"one of: {', '.join(spec.values)}"
+    elif spec.is_measure:
+        kind = "a number with its unit"
+    else:
+        kind = "free text, short"
+    meaning = f" — {spec.hint}" if spec.hint else ""
+    return f"{spec.name} ({kind}){meaning}"
+
+
+def research_format_system() -> str:
+    return (
+        "You turn a product research note into JSON. Return "
+        '{"items": [{"field", "value", "basis", "confidence"}]} '
+        "with one item per requested characteristic, using its exact name. `value`: for a closed list, "
+        "exactly one of the allowed values; for a measure, one number with the unit shown in the "
+        "characteristic's meaning; for free text, a short string in the format its meaning asks for. "
+        "When the note gives a range or several values, choose the one that fits THIS product "
+        "(its grade, model, size or other identifier), with the evidence for it; null when nothing in "
+        "the note singles one out. `value` is null when the note does not establish it. "
+        "`basis`: one short sentence in Ukrainian saying what the value rests on and which "
+        "source it comes from, or why it is null. `confidence` follows the kind of evidence the note gives "
+        "for that value: exact → high, line → medium, indirect → low; when the note does not say, low. "
+        "null when value is null. A placeholder for a missing value (generic, unbranded, n/a) is null. "
+        "Never add a value the note does not support."
+    )
+
+
+def research_format_prompt(
+    notes: str, fields: Sequence[FieldSpec], text: str = "", feedback: str = ""
+) -> str:
+    lines = "\n".join(f"- {_research_field(spec)}" for spec in fields)
+    parts = [f"PRODUCT:\n{text}\n"] if text else []
+    parts += [f"CHARACTERISTICS:\n{lines}", f"RESEARCH NOTE:\n{notes or '(empty — no sources found)'}"]
+    if feedback:
+        parts.append(f"YOUR PREVIOUS ANSWER WAS NOT ACCEPTED:\n{feedback}")
     return "\n\n".join(parts)

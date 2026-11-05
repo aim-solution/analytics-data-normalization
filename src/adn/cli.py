@@ -3,24 +3,47 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Annotated
 
 import polars as pl
 import typer
-from rich.text import Text
 
 from adn import __version__
-from adn.config import INCLUDE_COLUMN, ITEM_TEXT_COLUMN, ConfigError, MarketConfig, load_config
+from adn.config import (
+    ADN_GROUP_COLUMN,
+    ADN_KEY_COLUMN,
+    INCLUDE_COLUMN,
+    ITEM_TEXT_COLUMN,
+    ConfigError,
+    MarketConfig,
+    load_config,
+)
+from adn.derive import DERIVED_FILE, DerivedStore
 from adn.engine import MAX_PROMPT_CHARS, CatalogKey, ClipMode, LoopOptions
 from adn.filtering import filter_rows
 from adn.llm import LLMClient, LLMError, create_client
-from adn.parsing import PENDING_FILE, parse_fields
-from adn.rules import EMPTY_VALUE, PatternError, PatternList, PendingStore, RowMarks, ValuePatterns
+from adn.parsing import parse_fields
+from adn.research import (
+    CATALOG_SHEET,
+    RESEARCH_FILE,
+    ResearchReport,
+    ResearchStore,
+    apply_catalog_edits,
+    catalog_sheet,
+)
+from adn.rules import PatternError, PatternList, RowMarks, ValuePatterns
 from adn.settings import load_llm_settings
 from adn.splitting import SplitCache, split_rows
-from adn.tables import TableError, read_table, resolve_column, sheet_names, write_table
+from adn.tables import (
+    TableError,
+    read_table,
+    resolve_column,
+    sheet_names,
+    write_research_workbook,
+    write_table,
+)
 from adn.ui import (
     console,
     fail,
@@ -165,6 +188,15 @@ FreshOpt = Annotated[
     bool,
     typer.Option("--fresh", help="Ігнорувати та скинути збережені патерни (почати з нуля)."),
 ]
+SearchOpt = Annotated[
+    int,
+    typer.Option(
+        "--max-search",
+        min=0,
+        help="Ліміт пошукових запитів Google для research [dim](тарифікуються окремо від токенів)[/]. "
+        "Невирішені описи групуються, один пошук — на групу. 0 — лише групи в Catalog, без пошуку.",
+    ),
+]
 OnlyOpt = Annotated[
     list[str] | None,
     typer.Option("--only", help="Розібрати лише ці характеристики (можна повторювати)."),
@@ -183,12 +215,16 @@ def _load(
     *,
     require_fields: bool,
     items: bool = False,
+    catalog: bool = False,
 ) -> tuple[MarketConfig, pl.DataFrame, str]:
-    """`items=True` — читати текст товару після split (`item_text`), якщо він є."""
+    """`items=True` — читати текст товару після split (`item_text`), якщо він є.
+
+    `catalog=True` — команда сама перезаписує аркуш Catalog (parse), тож книга data + Catalog
+    допустима на місці; інші команди його втратили б."""
     config = load_config(config_path, require_fields=require_fields)
     if output is None or output.resolve() == file.resolve():
         sheets = sheet_names(file)
-        if len(sheets) > 1:
+        if len(sheets) > 1 and not (catalog and set(sheets) <= {"data", CATALOG_SHEET}):
             raise TableError(
                 f"{file.name} має {len(sheets)} аркуші(в); запис на місці збереже лише перший. "
                 "Вкажіть -o інший.xlsx."
@@ -299,23 +335,34 @@ def _run_parse(
     max_calls: int,
     fresh: bool,
     source: Source,
+    max_search: int = 0,
 ) -> None:
     target = _out_dir(project)
     patterns = ValuePatterns(target / "patterns.yml")
     marks = RowMarks(target / "rows.yml")
-    pending = PendingStore(target / PENDING_FILE)
+    research = ResearchStore(target / RESEARCH_FILE)
+    derived = DerivedStore(target / DERIVED_FILE)
     try:
-        market, frame, col = _load(config, file, source, output, require_fields=True, items=True)
+        market, frame, col = _load(
+            config, file, source, output, require_fields=True, items=True, catalog=True
+        )
         patterns.load()
         marks.load()
-        pending.load()
+        derived.load()
+        wanted = {name.casefold() for name in only} if only else None
+        if fresh and wanted is None:
+            research.clear()  # і групи: їх складено за попередніми рішеннями (старий формат — теж)
+        else:
+            research.load()
         if fresh:
-            wanted = {name.casefold() for name in only} if only else None
             for name in market.fields:
                 if wanted is None or name.casefold() in wanted:
                     patterns.clear(name)
                     marks.clear_field(name)
-                    pending.clear_field(name)
+                    derived.clear_field(name)
+                    if wanted is not None:
+                        research.clear_field(name)
+        edits = _catalog_edits([file, output or file], research, market)
         scoped = INCLUDE_COLUMN in frame.columns
         console.print(
             f"[bold]{market.name}[/] · {n(frame.height)} рядків · колонка [cyan]{col}[/] · "
@@ -327,10 +374,10 @@ def _run_parse(
                 "Спершу запустіть filter, щоб не платити за зайве.[/]"
             )
         llm = _llm("parse")
-        options = _options(max_calls, source, market)
+        options = replace(_options(max_calls, source, market), research=True, max_search=max_search)
         with step_progress("parse") as on_step:
             result = parse_fields(
-                frame, col, market, llm, patterns, options, on_step, only, marks, pending
+                frame, col, market, llm, patterns, options, on_step, only, marks, research, derived
             )
         patterns.save()  # файл існує навіть якщо нових патернів не було
     except KeyboardInterrupt:
@@ -341,7 +388,15 @@ def _run_parse(
 
     destination = output or file
     with console.status(f"Записую {destination.name}…"):
-        write_table(result.frame, destination, sheet_name="data")
+        write_research_workbook(
+            result.frame,
+            destination,
+            catalog=catalog_sheet(research, market.field_specs(), result.research),
+            cells=result.research_cells,
+            key_column=ADN_GROUP_COLUMN,
+            hidden_columns=(ADN_KEY_COLUMN, ADN_GROUP_COLUMN),
+            catalog_sheet=CATALOG_SHEET,
+        )
 
     print_parse_stats(result.scope_rows, result.stats)
     print_usage(llm)
@@ -350,75 +405,62 @@ def _run_parse(
             "[yellow]Частину рядків не розібрано[/] (ліміт викликів або збої). "
             "Повторіть команду, збільште --max-calls."
         )
-    if len(pending):
+    if edits:
         console.print(
-            f"[yellow]{n(len(pending))} пропозицій моделі чекають рішення:[/] "
-            f"adn {source.name} review {project}, далі parse --max-calls 0."
+            f"Правок аналітика з аркуша {CATALOG_SHEET}: {n(edits)} (збережено в {research.path.name})."
+        )
+    if result.research is not None:
+        _print_research(result.research, llm)
+    researched = sum(int(cell.rows.sum()) for cell in result.research_cells)
+    if researched:
+        console.print(
+            f"[yellow]{n(researched)} клітинок — припущення research[/] (жовті; значення й джерела — "
+            f"аркуш {CATALOG_SHEET}, правки там підтягуються формулою)."
         )
     console.print(f"\n[bold green]Готово.[/]\n  файл:    {destination}\n  патерни: {patterns.path}")
 
 
-def _marked(text: str, entry: dict[str, object], value: str) -> Text:
-    """Повний рядок, де виділено збіг шаблону моделі та число значення (без обрізання)."""
-    shown = Text(text, style="dim")
-    shown.pad_left(2)
-    marks: list[str] = []
-    pattern = str(entry.get("pattern") or "")
-    if pattern:
-        marks.append(pattern)
-    for number in re.findall(r"\d+(?:[.,]\d+)?", value):
-        marks.append(
-            r"(?<![\d.,])" + re.escape(number.replace(",", ".")).replace(r"\.", "[.,]") + r"(?![\d])"
-        )
-    for mark in marks:
-        try:
-            shown.highlight_regex(re.compile(mark, re.IGNORECASE), "bold yellow")
-        except re.error:
-            continue
-    return shown
-
-
-def _run_review(project: str, approve_all: bool) -> None:
-    """Пропозиції з pending.yml → точні рішення в rows.yml (approve) або «значення немає» (reject)."""
-    target = _out_dir(project)
-    pending = PendingStore(target / PENDING_FILE)
-    marks = RowMarks(target / "rows.yml")
-    try:
-        pending.load()
-        marks.load()
-    except PatternError as exc:
-        raise _fail_exit(exc) from exc
-    items = pending.items()
-    if not items:
-        console.print("Пропозицій на review немає.")
+def _print_research(report: ResearchReport, llm: LLMClient) -> None:
+    if not (report.groups or report.skipped or report.ungrouped):
         return
-    approved = rejected = 0
-    for i, (field, key, entry) in enumerate(items, 1):
-        value = str(entry.get("value", ""))
-        if not approve_all:
-            console.print(f"\n[bold]{i}/{len(items)}[/] · [cyan]{field}[/] → [bold]{value}[/]")
-            console.print(_marked(str(entry.get("text") or entry.get("preview", "")), entry, value))
-            console.print(f"  [dim]шаблон моделі: {entry.get('pattern', '')}[/]")
-            for reason in entry.get("reasons") or []:
-                console.print(f"  [yellow]відхилено:[/] {reason}")
-            choice = typer.prompt(
-                "  a — прийняти, r — значення немає, s — пропустити, q — вийти", default="s"
-            )
-            choice = choice.strip().lower()[:1]
-            if choice == "q":
-                break
-            if choice not in {"a", "r"}:
-                continue
-        else:
-            choice = "a"
-        marks.add_field_key(field, key, value if choice == "a" else EMPTY_VALUE)
-        pending.drop(field, [key])
-        approved += choice == "a"
-        rejected += choice == "r"
-    console.print(
-        f"\nПрийнято {n(approved)}, «значення немає» {n(rejected)}, лишилось {n(len(pending))}. "
-        "Застосуйте: parse --max-calls 0."
-    )
+    parts = [f"груп {n(report.groups)}"]
+    if report.unsearchable:
+        parts.append(f"без ідентифікатора {n(report.unsearchable)}")
+    parts.append(f"досліджено {n(report.searched)}")
+    if report.searched:
+        parts.append(f"знайдено значень {n(report.found)}, без значення {n(report.empty)}")
+    parts.append(f"запитів Google {n(llm.usage.searches)}")
+    console.print("Research: " + " · ".join(parts))
+    if report.skipped:
+        console.print(f"[dim]Описів без жодної вирішеної характеристики (не шукались): {n(report.skipped)}")
+    if report.ungrouped:
+        console.print(f"[yellow]Не згруповано описів: {n(report.ungrouped)}[/] — наступний parse спробує ще.")
+    if report.failed:
+        console.print(f"[yellow]Збій структури відповіді: {n(report.failed)} груп[/]")
+    if report.budget_hit:
+        console.print(
+            "[yellow]Ліміт пошуків вичерпано[/] — решта груп у Catalog без значень; "
+            "повторіть parse з більшим --max-search."
+        )
+
+
+def _catalog_edits(paths: list[Path], research: ResearchStore, market: MarketConfig) -> int:
+    """Значення, які аналітик змінив в аркуші Catalog, — у research.yml (до розбору).
+
+    Читає вхідний файл і файл результату (-o): Catalog живе там, куди його записав попередній parse."""
+    changed = 0
+    rejected: list[str] = []
+    for path in dict.fromkeys(p.resolve() for p in paths):
+        if path.is_file() and CATALOG_SHEET in sheet_names(path):
+            rows = read_table(path, CATALOG_SHEET).to_dicts()
+            changed += apply_catalog_edits(research, rows, market.field_specs(), rejected)
+    if rejected:
+        console.print(
+            f"[yellow]Правки з аркуша {CATALOG_SHEET} не прийнято ({n(len(rejected))}):[/] значення поза "
+            f"переліком чи не одне число виміру; Catalog буде перезаписано попереднім значенням. "
+            f"[dim]{', '.join(rejected[:5])}[/]"
+        )
+    return changed
 
 
 def _run_split(
@@ -498,28 +540,20 @@ def _bind_source(group: typer.Typer, source: Source) -> None:
         only: OnlyOpt = None,
         max_calls: MaxCallsOpt = 500,
         fresh: FreshOpt = False,
+        max_search: SearchOpt = 100,
     ) -> None:
         """Витягує характеристики з поля опису за [bold]fields[/] із конфігу.
 
         Результат: ТОЙ ЖЕ ФАЙЛ (або -o) із колонкою на кожну характеристику та [bold]patterns.yml[/]
         (характеристика → значення → патерни). Якщо у файлі є колонка [bold]include[/]
         (результат filter) — розбираються лише рядки з include = true.
-        """
-        _run_parse(project, config, file, output, only, max_calls, fresh, source)
 
-    @group.command("review")
-    def review_cmd(
-        project: ProjectArg,
-        approve_all: Annotated[
-            bool, typer.Option("--approve-all", help="Прийняти всі пропозиції без питань.")
-        ] = False,
-    ) -> None:
-        """Переглядає відповіді моделі, які parse не прийняв автоматично ([bold]pending.yml[/]).
-
-        a — прийняти значення для цього рядка (rows.yml), r — «значення немає», s — пропустити.
-        Потім parse з --max-calls 0 застосує рішення без LLM.
+        Що лишилось невизначеним, модель групує за спільними ознаками (товар, лінійка виробника), і
+        кожна група досліджується одним пошуком у вебі (до --max-search запитів). Групи й припущення з
+        джерелом — на аркуші [bold]Catalog[/]; у робочому аркуші вони жовті й тягнуться з Catalog
+        формулою, тож правка в Catalog одразу видна. Наступний parse зберігає правки.
         """
-        _run_review(project, approve_all)
+        _run_parse(project, config, file, output, only, max_calls, fresh, source, max_search)
 
     if not source.splittable:
         return

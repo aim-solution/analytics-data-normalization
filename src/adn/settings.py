@@ -27,6 +27,8 @@ class LLMSettings(BaseSettings):
     model_filter: str | None = Field(None, validation_alias="LLM_MODEL_FILTER")
     model_split: str | None = Field(None, validation_alias="LLM_MODEL_SPLIT")
     model_parse: str | None = Field(None, validation_alias="LLM_MODEL_PARSE")
+    # Research (пошук у вебі за припущеннями): модель з Google Search grounding; порожньо — модель parse.
+    model_research: str | None = Field(None, validation_alias="LLM_MODEL_RESEARCH")
     temperature: float = Field(
         0.0,
         ge=0,
@@ -55,16 +57,25 @@ class LLMSettings(BaseSettings):
     # Ціни за 1M токенів, USD (для підсумку витрат). Типово — gemini-2.5-flash.
     price_input_1m: float | None = Field(None, ge=0, validation_alias="LLM_PRICE_INPUT_1M")
     price_output_1m: float | None = Field(None, ge=0, validation_alias="LLM_PRICE_OUTPUT_1M")
+    # Ціна 1000 пошукових запитів Google Search grounding (research), USD.
+    price_search_1k: float | None = Field(None, ge=0, validation_alias="LLM_PRICE_SEARCH_1K")
 
     @field_validator(
-        "project", "api_key", "thinking_budget", "model_filter", "model_split", "model_parse", mode="before"
+        "project",
+        "api_key",
+        "thinking_budget",
+        "model_filter",
+        "model_split",
+        "model_parse",
+        "model_research",
+        mode="before",
     )
     @classmethod
     def _blank_is_none(cls, value: object) -> object:
         return None if isinstance(value, str) and not value.strip() else value
 
     def for_command(self, command: str) -> LLMSettings:
-        """Налаштування з моделлю цієї команди (filter / split / parse), якщо її задано."""
+        """Налаштування з моделлю цієї команди (filter / split / parse / research), якщо її задано."""
         model = getattr(self, f"model_{command}", None)
         return self.model_copy(update={"model": model}) if model else self
 

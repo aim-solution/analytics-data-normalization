@@ -658,17 +658,16 @@ def test_non_numeric_or_closed_value_ignores_numbers_in_pattern(config, tmp_path
 
 def test_literal_value_is_fine_when_matches_share_the_same_number(config, tmp_path: Path) -> None:
     frame = pl.DataFrame({COLUMN: ["Пакет 400 г сухий", "Пакет 400 г вологий", "Пакет 85 г"]})
-    answers = iter(
-        [
-            {"pattern": r"400\s*г", "value": "0.4 кг"},
-            {"pattern": r"85\s*г", "value": "0.085 кг"},
-        ]
-    )
-    llm = FakeLLM(lambda row, prompt: next(answers))
+    def answer(row: str, prompt: str) -> dict:
+        if "400" in row:
+            return {"pattern": r"400\s*г", "value": "0.4 кг"}
+        return {"pattern": r"85\s*г", "value": "0.085 кг"}
+
+    llm = FakeLLM(answer)
     spec = MarketConfig.model_validate({"name": "A", "description": "B", "fields": {"вага": "вага"}})
     result = parse_fields(frame, COLUMN, spec, llm, ValuePatterns(tmp_path / "patterns.yml"), LoopOptions())
     assert result.frame["вага"].to_list() == ["0.4 кг", "0.4 кг", "0.085 кг"]
-    assert llm.usage.calls == 2
+    assert llm.usage.calls == 2  # стале значення: охоплення не перепитується
 
 
 def test_parse_passes_other_fields_and_existing_values_into_prompts(tmp_path: Path) -> None:
@@ -947,7 +946,7 @@ def test_measure_keeps_short_unit_pattern(tmp_path: Path) -> None:
     patterns = ValuePatterns(tmp_path / "patterns.yml")
     result = parse_fields(frame, COLUMN, _measure_spec(), llm, patterns, LoopOptions())
     assert result.frame["товщина (мм)"].to_list() == [100.0, 100.0]
-    assert llm.usage.calls == 1
+    assert llm.usage.calls == 1  # стале значення: охоплення не перепитується
     assert patterns.data["товщина"]["100 мм"] == [r"100\s*мм"]
 
 
@@ -1132,7 +1131,7 @@ def test_measure_capture_template_fills_rows_with_their_own_number(tmp_path: Pat
     result = parse_fields(frame, COLUMN, _measure_spec(), llm, patterns, LoopOptions())
     assert result.frame["товщина (мм)"].to_list() == [100.0, 50.0, 50.0, None]
     assert patterns.data["товщина"]["{} мм"] == [r"\d+x\d+x(\d+(?:[.,]\d+)?)\s*мм"]
-    assert llm.usage.calls == 1  # рядок без цифр закрито без виклику
+    assert llm.usage.calls == 2  # + підтвердження охоплення; рядок без цифр закрито без виклику
 
 
 def test_pattern_with_latin_twin_of_cyrillic_letter_is_folded(tmp_path: Path) -> None:
@@ -1276,56 +1275,6 @@ def test_normalize_drops_dot_thousands_before_decimal_comma() -> None:
     ]
 
 
-def test_unresolved_answer_goes_to_review_and_approve_applies(tmp_path: Path, monkeypatch) -> None:
-    from typer.testing import CliRunner
-
-    from adn import cli
-    from adn.rules import PendingStore
-
-    monkeypatch.chdir(tmp_path)
-    target = tmp_path / "data/output/proj"
-    spec = MarketConfig.model_validate(
-        {"name": "A", "description": "B", "fields": {"тип": ["вологий", "сухий"]}}
-    )
-    frame = pl.DataFrame({COLUMN: ["Корм 1 кг"]})
-    llm = FakeLLM(lambda row, prompt: {"pattern": "гранули", "value": "сухий"})  # шаблону немає в рядку
-    patterns = ValuePatterns(target / "patterns.yml")
-    marks = RowMarks(target / "rows.yml")
-    pending = PendingStore(target / "pending.yml")
-    events: list[StepEvent] = []
-    result = parse_fields(
-        frame, COLUMN, spec, llm, patterns, LoopOptions(), events.append, marks=marks, pending=pending
-    )
-    assert result.frame["тип"].to_list() == [None]
-    assert events[-1].kind == "unresolved" and "pending.yml" in events[-1].note
-    assert [entry["value"] for _f, _k, entry in PendingStore(pending.path).load().items()] == ["сухий"]
-
-    outcome = CliRunner().invoke(cli.app, ["customs", "review", "proj", "--approve-all"])
-    assert outcome.exit_code == 0, outcome.output
-    assert len(PendingStore(pending.path).load()) == 0
-
-    again = parse_fields(
-        frame,
-        COLUMN,
-        spec,
-        FakeLLM(lambda row, prompt: pytest.fail("LLM не потрібна")),
-        ValuePatterns(patterns.path).load(),
-        LoopOptions(max_calls=0),
-        marks=RowMarks(marks.path).load(),
-    )
-    assert again.frame["тип"].to_list() == ["сухий"]
-
-
-def test_review_shows_full_row_with_value_marked() -> None:
-    from adn.cli import _marked
-
-    text = "Листи PMMA " + "опис " * 60 + "(0,75mm) white листів 12"
-    shown = _marked(text, {"pattern": r"\(([0-9]+[.,][0-9]+)mm\)"}, "0.75 мм")
-    assert shown.plain.strip() == text  # без обрізання
-    marked = {shown.plain[span.start : span.end] for span in shown.spans}
-    assert "(0,75mm)" in marked and "0,75" in marked
-
-
 def test_measure_scale_converts_other_unit_and_generalises(tmp_path: Path) -> None:
     spec = MarketConfig.model_validate(
         {
@@ -1346,7 +1295,7 @@ def test_measure_scale_converts_other_unit_and_generalises(tmp_path: Path) -> No
     result = parse_fields(frame, COLUMN, spec, llm, patterns, LoopOptions())
     assert result.frame["вага (кг)"].to_list() == [0.5, 0.085, 2.0, None]
     assert patterns.data["вага"]["{}*0.001 кг"] == [r"(\d+(?:[.,]\d+)?)\s*г\b"]
-    assert llm.usage.calls == 2  # «Миска» без цифр — без виклику
+    assert llm.usage.calls == 3  # + підтвердження охоплення; «Миска» без цифр — без виклику
 
 
 def test_measure_value_in_another_unit_is_sent_back(tmp_path: Path) -> None:
@@ -1476,3 +1425,80 @@ def test_rows_outside_codes_are_excluded_without_llm(config, tmp_path: Path) -> 
     assert result.frame["include"].to_list() == [True, False]
     assert result.frame[COLUMN].to_list() == frame[COLUMN].to_list()
     assert (llm.usage.calls, result.stats.outside, result.stats.blank) == (1, 1, 0)
+
+
+def _sizes_spec() -> MarketConfig:
+    return MarketConfig.model_validate(
+        {"name": "A", "description": "B", "fields": {"розміри": "розміри виробу в мм через «x»"}}
+    )
+
+
+def test_text_template_fills_each_row_with_its_own_numbers_in_model_format(tmp_path: Path) -> None:
+    frame = pl.DataFrame({COLUMN: ["Плита 50х1200х7000мм", "Плита 100х600х1000мм", "Плита без розміру"]})
+    seen: list[str] = []
+
+    def answer(row: str, prompt: str) -> dict:
+        seen.append(prompt)
+        if "х" in row:
+            return {"pattern": r"(\d+)х(\d+)х(\d+)мм", "value": "50x1200x7000"}
+        return {"pattern": "без розміру", "value": None}
+
+    patterns = ValuePatterns(tmp_path / "patterns.yml")
+    result = parse_fields(frame, COLUMN, _sizes_spec(), FakeLLM(answer), patterns, LoopOptions())
+    assert result.frame["розміри"].to_list() == ["50x1200x7000", "100x600x1000", None]
+    number = r"(\d+(?:[.,]\d+)?)"
+    assert patterns.data["розміри"]["{}x{}x{}"] == [f"{number}х{number}х{number}мм"]
+    # Перед збереженням модель бачить, що шаблон дасть іншому рядку.
+    assert any("«100x600x1000» — 1 рядк." in prompt for prompt in seen)
+
+
+def test_text_template_group_must_be_a_number_of_value(tmp_path: Path) -> None:
+    frame = pl.DataFrame({COLUMN: ["Рулон 1,2*6,25 м"]})
+    answers = iter(
+        [
+            {"pattern": r"(\d+,\d+)\*(\d+,\d+)\s*м", "value": "1200x6250"},  # переведено в мм — не слоти
+            {"pattern": r"1,2\*6,25\s*м", "value": "1200x6250"},
+        ]
+    )
+    patterns = ValuePatterns(tmp_path / "patterns.yml")
+    result = parse_fields(
+        frame, COLUMN, _sizes_spec(), FakeLLM(lambda row, prompt: next(answers)), patterns, LoopOptions()
+    )
+    assert result.frame["розміри"].to_list() == ["1200x6250"]
+    assert list(patterns.data["розміри"]) == ["1200x6250"]
+
+
+def test_spread_preview_lets_model_narrow_a_template(tmp_path: Path) -> None:
+    """Шаблон бере третє число; в іншому рядку там довжина — модель бачить «1185 мм» і звужує."""
+    frame = pl.DataFrame({COLUMN: ["Плита 1200х600х100мм", "Плита 1200х600х100мм", "Плита 50х585х1185мм"]})
+    seen: list[str] = []
+
+    def answer(row: str, prompt: str) -> dict:
+        seen.append(prompt)
+        if "1185" in row:
+            return {"pattern": r"\b(\d+)х585х1185", "value": "50 мм"}
+        if "«1185 мм»" in prompt:
+            return {"pattern": r"\d+х600х(\d+)мм", "value": "100 мм"}
+        return {"pattern": r"\d+х\d+х(\d+)мм", "value": "100 мм"}
+
+    patterns = ValuePatterns(tmp_path / "patterns.yml")
+    result = parse_fields(frame, COLUMN, _measure_spec(), FakeLLM(answer), patterns, LoopOptions())
+    assert result.frame["товщина (мм)"].to_list() == [100.0, 100.0, 50.0]
+    assert any("«1185 мм» — 1 рядк." in prompt for prompt in seen)
+    assert patterns.data["товщина"]["{} мм"][0] == r"\d+х600х(\d+(?:[.,]\d+)?)мм"
+
+
+def test_constant_value_with_numbers_needs_groups_or_literal_numbers(tmp_path: Path) -> None:
+    frame = pl.DataFrame({COLUMN: ["Плита 1180x580x50", "Плита 1200x600x20"]})
+    seen: list[str] = []
+
+    def answer(row: str, prompt: str) -> dict:
+        seen.append(prompt)
+        if "будь-якими числами" in prompt:
+            return {"pattern": r"(\d+)x(\d+)x(\d+)", "value": row.split()[1]}
+        return {"pattern": r"\d+x\d+x\d+", "value": row.split()[1]}
+
+    result = parse_fields(
+        frame, COLUMN, _sizes_spec(), FakeLLM(answer), ValuePatterns(tmp_path / "p.yml"), LoopOptions()
+    )
+    assert result.frame["розміри"].to_list() == ["1180x580x50", "1200x600x20"]

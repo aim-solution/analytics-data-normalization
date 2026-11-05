@@ -159,9 +159,15 @@ def print_usage(llm: LLMClient) -> None:
     cached = f", кеш {n(u.cached_tokens)}" if u.cached_tokens else ""
     cost = llm.cost()
     price = f" · [/][bold]≈ ${cost:.4f}[/]" if cost is not None else "[/]"
+    searches = ""
+    if u.searches:
+        priced = getattr(getattr(llm, "settings", None), "price_search_1k", None)
+        searches = f" · пошуків Google {n(u.searches)}" + (
+            f" (≈ ${u.search_cost(priced):.4f} у сумі)" if priced else " (ціну LLM_PRICE_SEARCH_1K не задано)"
+        )
     console.print(
         f"[dim]LLM {escape(llm.model)}: {n(u.calls)} викликів · вхід {n(u.input_tokens)}{cached} · "
-        f"вихід {n(u.output_tokens)}{thinking} токенів · у LLM {duration(u.seconds)}{price}"
+        f"вихід {n(u.output_tokens)}{thinking} токенів{searches} · у LLM {duration(u.seconds)}{price}"
     )
 
 

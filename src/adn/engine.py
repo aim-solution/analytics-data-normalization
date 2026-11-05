@@ -24,7 +24,7 @@ from adn.schemas import RecheckRequest, ResponseError, is_json_error, parse_answ
 MAX_SIMILAR_POOL = 20_000  # скільки незакритих рядків порівнювати при пошуку «схожих»
 MAX_PROMPT_CHARS = 4000  # модель бачить рядок повністю; обрізання — лише запобіжник
 JSON_RETRIES = 2  # обрізаний JSON не витрачає семантичні retries (customs має retries=1)
-RECHECKS = 1  # повторна перевірка value=null на закритому полі — теж окремо
+RECHECKS = 2  # перепитування (null на закритому полі, конфлікт, охоплення) — окремо від retries
 
 
 class PickStrategy(StrEnum):
@@ -45,6 +45,9 @@ class ClipMode(StrEnum):
 @dataclass(frozen=True)
 class LoopOptions:
     max_calls: int = 500  # ліміт викликів LLM (разом із повторами) на одне завдання
+    # parse: групове research невирішених описів (групування — завжди; пошук — до max_search запитів)
+    research: bool = False
+    max_search: int = 0  # ліміт пошукових запитів Google на запуск; 0 — без пошуку
     examples: int = 4  # скільки «схожих» незакритих рядків показати моделі
     pick: PickStrategy = PickStrategy.FREQUENT
     retries: int = 2  # повторні спроби після відповіді, що не пройшла валідацію

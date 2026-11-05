@@ -31,7 +31,7 @@ Then choose an LLM provider in `.env`:
 - **Vertex AI** (default): set `GOOGLE_CLOUD_PROJECT`, then run `gcloud auth application-default login`.
 - **Gemini API**: set `LLM_PROVIDER=gemini` and `GEMINI_API_KEY`.
 
-`.env.example` documents the model and timeouts. Token usage is read from the API response; set the optional `LLM_PRICE_*` variables to also see an estimated cost.
+`.env.example` documents the model and timeouts. Token usage is read from the API response; set the optional `LLM_PRICE_*` variables to also see an estimated cost. Research search queries are billed apart from tokens. Their count is always shown, and `LLM_PRICE_SEARCH_1K` adds them to the cost (for Gemini 3 on Vertex, $14 per 1000 queries after a free monthly quota, which the estimate does not subtract).
 Check the install with `adn --version`.
 
 ## Describe the market
@@ -62,6 +62,39 @@ or just the field name when it already is the unit (`"кг"` → `кг`). Withou
 column keeps the field name. Patterns and saved state keep the unit (`{} мм`). When a row writes the
 number in another unit (grams for a kilogram field), the model returns a multiplier and the pattern
 is saved as `{}*0.001 кг`; ADN itself knows no units.
+
+A free-text field can take its numbers from each row as well. When the model captures numbers
+in groups `(…)`, every captured number becomes a `{}` slot in its value, and every matched row
+gets the value in the same format with its own numbers. For example, `розміри` with
+`(\d+)х(\d+)х(\d+)мм` is saved as `{}x{}x{}`. The format (separators, order) comes from the
+model following the `hint`; ADN only substitutes the numbers. Without groups the value is the
+same for every row the pattern matches.
+
+Before a template (a value with `{}` slots) is saved, the model is shown what it would give the
+other rows of the file that are not decided yet: values with row counts and an example fragment.
+It then narrows the pattern, or confirms it by returning the same answer. This catches
+a template that takes the wrong number in rows written differently (a length instead of a
+thickness). A constant value is the same everywhere, so it is not shown. A constant value that
+holds numbers cannot come with a pattern that matches any number (`\d`): every row would get
+the numbers of this one. The model must either capture the numbers in groups or write them into
+the pattern.
+
+A field can be **derived from another field** instead of the row text, with `from`:
+
+```yaml
+  "розміри": "розміри виробу в мм, числа через «x», наприклад «1000x600x100»"
+  "товщина":
+    type: measure
+    from: розміри
+    hint: "товщина виробу в мм — найменший із розмірів, наприклад «100 мм»"
+```
+
+The model gets the unique values of the source field (`1180x580x50`, `100x1200x7500`), up to 50
+per call, and returns the target value for each one. No regex is involved, so a value never
+depends on where a number stands in the text. ADN checks the structure (one number in the
+config's unit, or a value from the closed list), asks once more about rejected values, and saves
+the answers in `derived.yml`. The source can be a text, list or measure field, but not another
+derived field. `from` works on `measure` and closed-list fields.
 
 Keep the field list short: anything an analyst can compute with a formula from other columns (area
 from quantity × size, tonnes from `KOL1`, volume from tonnes / density) does not need a field. Every
@@ -106,6 +139,55 @@ adn customs parse  my-project -c $CFG -f $FILE   # 3. extract fields        → 
    for the market). Without a shared unit, equally. Out-of-market items are dropped along with their share.
 3. **parse**: fills one column per field. On a split file it reads `item_text`, so each product is
    parsed on its own. Fields run in parallel (up to 4 at a time), each with its own call budget.
+   What stays empty afterwards goes to **research** (below), in the same run.
+
+### Research and the Catalog sheet
+
+After the fields are parsed, ADN collects the cells that are still empty and looks them up on
+the web (Google Search grounding), once per **group** of descriptions rather than once per row:
+
+1. **Skip rows with nothing to go on.** A description for which parse decided no field at all is
+   left out: a search would have nothing to start from.
+2. **Group the rows.** The model gets the remaining descriptions, up to 40 per call, with their
+   decided values (brand, type, size…) and missing fields. It groups them so that one search
+   answers a whole group (the same product, or one maker's product line), names each group with
+   a search query (`subject`), and says which of the missing fields a search for that subject can
+   establish (`fields`). A group with no maker, brand or model to search by is marked
+   `researchable: false`. The model also sees the existing groups, so new rows join them on later
+   runs.
+3. **Search.** Groups are searched largest first: one grounded call (at most 2 Google queries are
+   asked for) and a second call that turns the note into `value` + `basis` per field. ADN checks
+   the structure (closed list, one number for a measure). A value that fails, such as a range, is
+   asked once more with the reason, and the model picks the value that fits this product. The
+   value goes to every row of the group that has no value from the rules. `--max-search N` caps the
+   Google queries per run (default 100; checked before each wave of 4 groups, so the last wave can
+   go slightly over). `0` builds the groups and the Catalog without searching.
+
+The workbook gets a second sheet, **Catalog**, with one row per group and empty field, sorted by
+field and then by group size. Rows stay even when nothing was found, so the analyst sees why (not
+searched, nothing to search by, search limit reached) and can type a value in.
+
+| Column | Meaning |
+|---|---|
+| `товар` | the group's search subject |
+| `характеристика`, `значення`, `одиниця` | the field, the value (the only editable column; a closed list gets a drop-down), the unit of a measure |
+| `впевненість` | `high`: a source names this product; `medium`: its product line or maker; `low`: similar products |
+| `рядків`, `приклад опису` | how many rows of the file the group covers, and one of its descriptions |
+| `обґрунтування`, `джерело`, `посилання` | what the value rests on and the pages the search used |
+
+The technical columns `lookup`, `adn_value` and `origin` are hidden. The sheet is protected
+without a password: only `значення` can be edited, while sorting and filtering still work.
+
+In the `data` sheet the assumed cells are **yellow** and hold a formula that reads the value from
+Catalog by the row's group (`adn_group`, a hidden column next to `adn_key`). An edit in Catalog
+therefore shows up at once in every row of the group. The next `parse` reads Catalog first and
+keeps the analyst's edits (`origin: analyst`). An edit is a `значення` that differs from the
+hidden `adn_value` (the value ADN wrote), so a Catalog older than `research.yml` (after a crash or
+`--fresh`) is not read as edits. Patterns always win over research: once a rule decides the cell,
+it is no longer an assumption.
+
+Formula cells carry no cached value until Excel (or LibreOffice) recalculates the file; the workbook
+asks for recalculation on open. ADN itself never reads them: it takes the values from `research.yml`.
 
 ### When the model's answer is not accepted
 
@@ -116,28 +198,20 @@ gives the value), and stores the decision. Deciding what the value is stays with
 - **The pattern also covers rows that are already decided with another value.** The model sees those
   rows once. If it keeps its answer, the value is saved for this exact row only (`rows.yml`) and the
   decided rows stay as they are.
-- **Anything else after the retries.** The row stays empty. If the model proposed a value, the proposal
-  goes into `pending.yml` together with the rejection reasons, and parse reports how many are waiting:
+- **Anything else after the retries.** The row stays empty for the rules and goes to research; the
+  assumption, if any, lands in Catalog for the analyst to check.
 
-  ```bash
-  adn customs review my-project                # full row with the value highlighted; a / r / s / q
-  adn customs review my-project --approve-all  # accept everything
-  adn customs parse my-project -c $CFG -f $FILE --max-calls 0   # apply the decisions without the LLM
-  ```
-
-  `a` saves the value for that exact row (`rows.yml`). `r` records "no value", so the row is never
-  asked again. `s` leaves the proposal in the queue.
-
-By default the file is updated in place (data only, no formatting). Use `-o out.xlsx` to write
-elsewhere; this is required when the workbook has more than one sheet.
+By default the file is updated in place (data only, no formatting). `parse` writes two sheets, `data`
+and `Catalog`, and accepts such a workbook in place. Any other multi-sheet workbook needs `-o out.xlsx`.
 
 ### Useful options
 
 | Option | Effect |
 |---|---|
-| `--max-calls N` | LLM call budget (default 500; per field for `parse`). `0` re-applies saved patterns only, without credentials. |
-| `--fresh` | Discard the project's saved patterns (including pending proposals for those fields) and start over. |
+| `--max-calls N` | LLM call budget (default 500; per field for `parse`). `0` re-applies saved patterns, groups and research values only, with no LLM call. |
+| `--fresh` | Discard the project's saved patterns, derived values and research for those fields (all research groups when no `--only`) and start over. |
 | `--only FIELD` | `parse` just this field (repeatable). |
+| `--max-search N` | `parse`: at most N Google queries for research (default 100). `0`: groups and Catalog without searching. |
 
 Interrupting with Ctrl+C is safe: everything learned so far is saved, and the next run continues from there.
 
@@ -152,7 +226,8 @@ it is human-readable, and you can edit it.
 | `patterns.yml` | field → value → regexes |
 | `rows.yml` | decisions for single long rows, stored as row hashes |
 | `splits.yml` | cached split of each multi-product declaration |
-| `pending.yml` | model proposals waiting for `review` (full row, value, pattern, reasons) |
+| `derived.yml` | derived fields: field → source value → value |
+| `research.yml` | research groups: subject, member rows, searchable fields, and values with basis, sources, origin (`model` / `analyst`) |
 
 The final columns depend only on these files, so the same files always give the same table.
 After changing how text is normalized, ADN warns about saved exact matches that no longer

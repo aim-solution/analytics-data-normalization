@@ -11,7 +11,7 @@ import os
 import re
 import tempfile
 import threading
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from decimal import Decimal
 from functools import wraps
 from pathlib import Path
@@ -90,8 +90,9 @@ def match_mask(texts: pl.Series, pattern: str) -> pl.Series:
     return texts.str.contains(full_pattern(pattern)).fill_null(False)
 
 
-# Шаблон значення: `{}` замінюється числом, яке захоплює єдина група `(…)` патерна
-# («{} mm» + `(\d+)x\d+x\d+\s*mm`). Один патерн закриває всі рядки з такою ознакою.
+# Шаблон значення: кожен `{}` замінюється числом, яке захоплює група `(…)` патерна з тим самим
+# порядковим номером («{} mm» + `(\d+)x\d+x\d+\s*mm`; «{}x{}» + `(\d+)\*(\d+)`). Формат значення —
+# від моделі; рушій лише підставляє числа рядка. Один патерн закриває всі рядки з такою ознакою.
 # `{}*0.001 кг` — число з групи множиться на множник, який дала модель (рядок пише іншу одиницю).
 VALUE_SLOT = "{}"
 _SLOT = re.compile(r"\{\}(?:\*(\d+(?:\.\d+)?))?")
@@ -207,39 +208,54 @@ def scaled_template(template: str, scale: float | None) -> str:
     return template.replace(VALUE_SLOT, f"{VALUE_SLOT}*{factor}", 1)
 
 
-def fill_template(template: str, raw: str | None) -> str | None:
-    """Шаблон + число з групи → значення рядка («{}*0.001 кг» + «500» → «0.5 кг»); не число — None."""
-    number = canonical_number(raw)
-    slot = _SLOT.search(template)
-    if number is None or slot is None:
+def template_slots(template: str) -> int:
+    return len(_SLOT.findall(template))
+
+
+def fill_template(template: str, raw: str | Sequence[str | None] | None) -> str | None:
+    """Шаблон + числа з груп → значення рядка («{}*0.001 кг» + «500» → «0.5 кг»,
+    «{}x{}» + («1200», «600») → «1200x600»). Слот бере число групи з тим самим порядковим номером;
+    не число чи бракує групи — None."""
+    raws = [raw] if raw is None or isinstance(raw, str) else list(raw)
+    slots = list(_SLOT.finditer(template))
+    if not slots or len(raws) < len(slots):
         return None
-    if slot.group(1):
-        number = canonical_number(format((Decimal(number) * Decimal(slot.group(1))).normalize(), "f"))
-    return template[: slot.start()] + str(number) + template[slot.end() :]
+    out, at = [], 0
+    for slot, item in zip(slots, raws, strict=False):
+        number = canonical_number(item)
+        if number is None:
+            return None
+        if slot.group(1):
+            number = canonical_number(format((Decimal(number) * Decimal(slot.group(1))).normalize(), "f"))
+        out += [template[at : slot.start()], str(number)]
+        at = slot.end()
+    return "".join([*out, template[at:]])
 
 
 def extract_values(texts: pl.Series, pattern: str, value: str) -> pl.Series:
-    """Значення правила для кожного рядка: `value` (або число з групи для шаблону) / null.
+    """Значення правила для кожного рядка: `value` (або числа з груп для шаблону) / null.
 
-    Шаблон, що захоплює в рядку кілька різних чисел, цей рядок не вирішує: значення неоднозначне."""
+    Шаблон, що в рядку дає кілька різних значень (різні збіги — різні числа), цей рядок не
+    вирішує: значення неоднозначне."""
     mask = match_mask(texts, pattern)
     if not is_template(value):
         return pl.select(pl.when(mask).then(pl.lit(value)).otherwise(None)).to_series()
     full = full_pattern(pattern)
+    groups = [f"g{n}" for n in range(1, template_slots(value) + 1)]
     found = (
         pl.DataFrame({"i": pl.int_range(len(texts), eager=True), "m": texts.str.extract_all(full)})
         .explode("m")
         .drop_nulls("m")
-        .with_columns(pl.col("m").str.extract(full, 1).alias("g"))
-        .drop_nulls("g")
-        .group_by("i")
-        .agg(pl.col("g").unique())
+        .with_columns(pl.col("m").str.extract(full, n).alias(g) for n, g in enumerate(groups, 1))
     )
+    options: dict[int, set[str | None]] = {}
+    for i, *raws in found.select("i", *groups).iter_rows():
+        options.setdefault(i, set()).add(fill_template(value, raws))
     filled: list[str | None] = [None] * len(texts)
-    for i, groups in found.iter_rows():
-        numbers = {canonical_number(raw) for raw in groups} - {None}
-        if len(numbers) == 1:
-            filled[i] = fill_template(value, numbers.pop())
+    for i, values in options.items():
+        values.discard(None)
+        if len(values) == 1:
+            filled[i] = values.pop()
     return pl.Series("value", filled, dtype=pl.String)
 
 
@@ -525,84 +541,11 @@ class RowMarks:
         if self.path is not None:
             _atomic_write(self.path, self.data)
 
-    @_locked
-    def add_field_key(self, field: str, key: str, value: str = EMPTY_VALUE) -> None:
-        """Рішення за вже відомим хешем рядка (review: тексту рядка під рукою немає)."""
-        keys = self.data[FIELDS_SECTION].setdefault(field, {}).setdefault(value, [])
-        if key not in keys:
-            keys.append(key)
-        self.save()
-
     def _append(self, keys: list[str], text: str) -> None:
         key = row_key(text)
         if key not in keys:
             keys.append(key)
         self.save()
-
-
-# ── Пропозиції на review ─────────────────────────────────────────────────────
-
-
-class PendingStore:
-    """pending.yml: відповіді моделі, які рушій не прийняв, — чекають рішення аналітика.
-
-    `характеристика → хеш рядка → {text, value, pattern, reasons}`. approve у review стає
-    точним рішенням для цього рядка в rows.yml; reject — точним «значення немає».
-    `path=None` — лише в пам'яті (тести, виклики без проєкту)."""
-
-    def __init__(self, path: Path | None) -> None:
-        self.path = path
-        self.data: dict[str, dict[str, dict[str, object]]] = {}
-        self._lock = threading.RLock()
-
-    def load(self) -> PendingStore:
-        raw = _read_yaml(self.path) if self.path else None
-        if raw is None:
-            self.data = {}
-            return self
-        if not isinstance(raw, dict) or not all(isinstance(v, dict) for v in raw.values()):
-            raise PatternError(f"{self.path}: очікується словник «характеристика → хеш → пропозиція»")
-        self.data = {str(field): dict(entries) for field, entries in raw.items()}
-        return self
-
-    @_locked
-    def propose(self, field: str, text: str, value: str, pattern: str, reasons: list[str]) -> None:
-        self.data.setdefault(field, {})[row_key(text)] = {
-            "text": text,  # повний рядок: аналітик має бачити, звідки модель взяла значення
-            "value": value,
-            "pattern": pattern,
-            "reasons": list(dict.fromkeys(reasons)),
-        }
-        self.save()
-
-    @_locked
-    def items(self) -> list[tuple[str, str, dict[str, object]]]:
-        return [(field, key, entry) for field, entries in self.data.items() for key, entry in entries.items()]
-
-    @_locked
-    def drop(self, field: str, keys: Iterable[str]) -> int:
-        entries = self.data.get(field, {})
-        gone = [key for key in keys if key in entries]
-        for key in gone:
-            del entries[key]
-        if not entries:
-            self.data.pop(field, None)
-        if gone:
-            self.save()
-        return len(gone)
-
-    @_locked
-    def clear_field(self, field: str) -> None:
-        if self.data.pop(field, None) is not None:
-            self.save()
-
-    def __len__(self) -> int:
-        return sum(len(entries) for entries in self.data.values())
-
-    @_locked
-    def save(self) -> None:
-        if self.path is not None:
-            _atomic_write(self.path, self.data)
 
 
 def _hashes(raw: object, source: Path | None) -> list[str]:

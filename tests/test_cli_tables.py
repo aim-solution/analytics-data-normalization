@@ -121,7 +121,7 @@ def test_full_pipeline_updates_same_file_in_place(
     assert result.exit_code == 0, result.output
 
     parsed = read_table(project["source"])
-    assert parsed.columns == ["id", COLUMN, "include", "бренд", "тип"]
+    assert parsed.columns == ["id", COLUMN, "include", "бренд", "тип", "adn_key", "adn_group"]
     assert parsed["бренд"].to_list() == ["Alpha", "Beta", None, "Alpha"]
     assert parsed["тип"].to_list() == ["сухий", "вологий", None, "сухий"]
     saved = yaml.safe_load((project["out"] / "patterns.yml").read_text("utf-8"))

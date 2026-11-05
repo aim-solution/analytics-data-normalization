@@ -8,11 +8,19 @@ from __future__ import annotations
 import re
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 import polars as pl
 
-from adn.config import INCLUDE_COLUMN, RESERVED_COLUMNS, FieldSpec, MarketConfig
+from adn.config import (
+    ADN_GROUP_COLUMN,
+    ADN_KEY_COLUMN,
+    INCLUDE_COLUMN,
+    RESERVED_COLUMNS,
+    FieldSpec,
+    MarketConfig,
+)
 from adn.engine import (
     Asked,
     Catalog,
@@ -24,6 +32,7 @@ from adn.engine import (
     ask,
     build_catalog,
     clip,
+    fragments,
 )
 from adn.llm import LLMClient
 from adn.prompts import extract_system
@@ -31,7 +40,6 @@ from adn.rules import (
     EMPTY_VALUE,
     VALUE_SLOT,
     PatternError,
-    PendingStore,
     RowMarks,
     ValuePatterns,
     canonical_number,
@@ -51,8 +59,14 @@ from adn.rules import (
     scaled_template,
 )
 from adn.schemas import ExtractAnswer, RecheckRequest, ResponseError
+from adn.tables import LookupCells
+
+if TYPE_CHECKING:  # research і derive імпортують хелпери з parsing; зв'язок — лише в parse_fields
+    from adn.derive import DerivedStore
+    from adn.research import ResearchReport, ResearchStore
 
 MAX_FIELD_WORKERS = 4  # поля розбираються паралельно: у кожного свій ledger і свій ліміт викликів
+
 
 @dataclass(frozen=True)
 class FieldStats:
@@ -68,9 +82,11 @@ class FieldStats:
 
 @dataclass(frozen=True)
 class ParseResult:
-    frame: pl.DataFrame  # той самий файл + колонка на кожну характеристику
+    frame: pl.DataFrame  # той самий файл + колонка на кожну характеристику + ADN_KEY_COLUMN
     scope_rows: int  # рядків, що розбирались (include = true або без колонки include)
     stats: list[FieldStats]
+    research_cells: list[LookupCells] = field(default_factory=list)
+    research: ResearchReport | None = None
 
 
 _NULL_RECHECK = (
@@ -83,6 +99,7 @@ _BULKY_PATTERN = (
 )
 _WHY_BULKY = "шаблон копіює рядок замість короткої ознаки"
 _NUMBER = re.compile(r"\d+(?:[.,]\d+)?")
+_ANY_DIGIT = re.compile(r"\\d|\[[^]]*0-9")  # патерн бере будь-яку цифру: `\d` чи клас `[0-9]`
 _MEASURE_BAD_NUMBER = (
     "value для measure має містити рівно одне число. Кілька чисел або жодного — поверни null."
 )
@@ -219,38 +236,127 @@ def parse_fields(
     on_step: StepCallback | None = None,
     only: list[str] | None = None,
     marks: RowMarks | None = None,
-    pending: PendingStore | None = None,
+    research: ResearchStore | None = None,
+    derived: DerivedStore | None = None,
 ) -> ParseResult:
+    """Звичайні поля — з опису (патерни), далі групове research невирішених, наприкінці похідні поля
+    (`from`) — зі значень їхнього джерела, уже з урахуванням research."""
+    from adn.derive import DerivedStore, derive_values
+    from adn.research import ResearchStore, run_research
+
     marks = marks if marks is not None else RowMarks(None)
-    pending = pending if pending is not None else PendingStore(None)
+    store = research if research is not None else ResearchStore(None)
+    derived = derived if derived is not None else DerivedStore(None)
     specs = _select_specs(config, only)
     _check_columns(specs, column)
     scope = include_scope(frame)
     catalog = build_catalog(frame, column, scope, catalog_key=options.catalog_key)
-    dropped = {spec.name: _drop_disallowed(spec, patterns, marks) for spec in specs}
-    for spec in specs:
+    base = [spec for spec in specs if not spec.is_derived]
+    late = [spec for spec in specs if spec.is_derived]
+    dropped = {spec.name: _drop_disallowed(spec, patterns, marks) for spec in base}
+    for spec in base:
         if spec.is_measure:  # значення попередніх запусків — в один запис («3мм» → «3 мм»)
             patterns.rename_values(spec.name, lambda value, s=spec: measure_format(value, s))
             marks.rename_field_values(spec.name, lambda value, s=spec: measure_format(value, s))
-    stale = {spec.name: _stale_exact(catalog, patterns, marks, spec.name) for spec in specs}
+    stale = {spec.name: _stale_exact(catalog, patterns, marks, spec.name) for spec in base}
     _run_parallel(
-        specs,
-        lambda spec, stop, step: _run_field(
-            catalog, config, spec, llm, patterns, options, step, marks, pending, stop
-        ),
+        base,
+        lambda spec, stop, step: _run_field(catalog, config, spec, llm, patterns, options, step, marks, stop),
         on_step,
     )
 
-    out = frame
-    stats: list[FieldStats] = []
-    for spec in specs:
-        final = replay(
-            catalog, patterns.rules(spec.name), marks.field_marks(spec.name), _no_digits(catalog, spec)
+    finals = {spec.name: _final(catalog, spec, patterns, marks) for spec in base}
+    report = None
+    if options.research and base:
+        report = run_research(
+            llm, config, catalog, finals, base, store, options.max_search, allow_llm=options.max_calls > 0
         )
-        pending.drop(spec.name, row_keys(final.texts.filter(final.settled)).to_list())
-        out = _attach(out, catalog, final, spec)
+
+    texts = catalog.texts.to_list()
+    out = frame.drop(ADN_KEY_COLUMN, ADN_GROUP_COLUMN, strict=False)
+    stats: list[FieldStats] = []
+    cells: list[LookupCells] = []
+    resolved: dict[str, list[str | None]] = {}
+    for spec in base:
+        final = finals[spec.name]
+        fallback = store.overrides(spec.name, texts)
+        out, researched = _attach(out, catalog, final, spec, fallback)
+        resolved[spec.name] = _resolved(final, fallback)
+        if researched.any():
+            cells.append(LookupCells(_column_of(spec), spec.name, researched))
         stats.append(_stats(spec, catalog, final, patterns, marks, stale[spec.name], dropped[spec.name]))
-    return ParseResult(frame=out, scope_rows=catalog.total_rows, stats=stats)
+
+    by_name = {spec.name: spec for spec in config.field_specs()}
+    for spec in late:
+        origin = by_name[str(spec.source)]
+        if origin.name not in resolved:  # --only без джерела: його значення — зі збережених правил
+            fallback = store.overrides(origin.name, texts)
+            resolved[origin.name] = _resolved(_final(catalog, origin, patterns, marks), fallback)
+        sources = resolved[origin.name]
+        if options.max_calls > 0:
+            derive_values(llm, config, spec, origin, [v for v in sources if v], derived, options.max_calls)
+        mapped = [derived.get(spec.name, value) if value else None for value in sources]
+        out = _put_column(out, catalog, spec, pl.Series("v", [m or None for m in mapped], dtype=pl.String))
+        stats.append(_derived_stats(spec, catalog, sources, mapped, derived))
+
+    # Останніми — службові: ключ опису і його група research, за якою формули знаходять Catalog.
+    out = out.with_columns(_row_keys(catalog), _by_row(catalog, store.groups_of(texts), ADN_GROUP_COLUMN))
+    return ParseResult(
+        frame=out,
+        scope_rows=catalog.total_rows,
+        stats=stats,
+        research_cells=cells,
+        research=report,
+    )
+
+
+def _final(catalog: Catalog, spec: FieldSpec, patterns: ValuePatterns, marks: RowMarks) -> Ledger:
+    return replay(catalog, patterns.rules(spec.name), marks.field_marks(spec.name), _no_digits(catalog, spec))
+
+
+def _resolved(ledger: Ledger, fallback: pl.Series) -> list[str | None]:
+    """Значення кожного унікального опису: рішення правил, інакше research; None — немає."""
+    out: list[str | None] = []
+    for settled, value, assumed in zip(
+        ledger.settled.to_list(), ledger.values.to_list(), fallback.to_list(), strict=True
+    ):
+        out.append(value if settled and value and value != EMPTY_VALUE else assumed)
+    return out
+
+
+def _derived_stats(
+    spec: FieldSpec,
+    catalog: Catalog,
+    sources: list[str | None],
+    mapped: list[str | None],
+    derived: DerivedStore,
+) -> FieldStats:
+    counts = catalog.counts.to_list()
+    filled = sum(c for c, m in zip(counts, mapped, strict=True) if m)
+    undecided = sum(c for c, s, m in zip(counts, sources, mapped, strict=True) if s and m is None)
+    return FieldStats(
+        name=spec.name,
+        filled=filled,
+        empty=sum(counts) - filled - undecided,
+        undecided=undecided,
+        patterns=derived.mapped(spec.name),
+        uniques=len(sources),
+    )
+
+
+def _row_keys(catalog: Catalog) -> pl.Series:
+    """Ключ рядка файлу (хеш опису) — службова колонка для звірок і формул."""
+    return _by_row(catalog, row_keys(catalog.texts), ADN_KEY_COLUMN)
+
+
+def _by_row(catalog: Catalog, per_text: pl.Series, name: str) -> pl.Series:
+    """Значення по унікальних описах → по рядках файлу (рядок поза розбором — null)."""
+    mapping = dict(zip(catalog.texts.to_list(), per_text.to_list(), strict=True))
+    return pl.Series(name, [mapping.get(text) for text in catalog.keys.to_list()], dtype=pl.String)
+
+
+def _column_of(spec: FieldSpec) -> str:
+    return measure_column(spec) if spec.is_measure else spec.name
 
 
 def _run_parallel(specs: list[FieldSpec], run, on_step: StepCallback | None) -> None:
@@ -367,7 +473,6 @@ def _run_field(
     options: LoopOptions,
     on_step: StepCallback | None,
     marks: RowMarks,
-    pending: PendingStore | None = None,
     stop: threading.Event | None = None,
 ) -> None:
     given_up: pl.Series | None = None
@@ -384,7 +489,7 @@ def _run_field(
         text = ledger.texts[idx]
         before = ledger.settled
         known = patterns.known_values(spec.name) if not spec.is_closed else []
-        gates = [False, False]  # [null уже перепитано, конфлікт уже показано]
+        gates = [False, False, False]  # [null перепитано, конфлікт показано, охоплення показано]
         asked: Asked[tuple[str, str, bool]] = ask(
             llm,
             system=system,
@@ -404,8 +509,7 @@ def _run_field(
             # Зірвана відповідь — не «ознаки немає»: рядок лишається невирішеним до наступного запуску.
             ledger.give_up(idx)
             given_up = ledger.given_up
-            queued = pending is not None and _queue_for_review(pending, asked, text, spec)
-            note = _unresolved_note(asked, queued)
+            note = _unresolved_note(asked)
             _emit(on_step, llm, ledger, spec, "unresolved", "", None, (0, 0), note, text)
             continue
         note = _retry_note(asked)
@@ -426,8 +530,6 @@ def _run_field(
 
 
 _NEXT_RUN = "рядок лишається без значення; наступний запуск спитає його знову"
-_NEXT_REVIEW = "рядок лишається без значення; пропозицію моделі додано в pending.yml (команда review)"
-PENDING_FILE = "pending.yml"
 
 
 def _join(*notes: str) -> str:
@@ -448,31 +550,12 @@ def _retry_note(asked: Asked[tuple[str, str]]) -> str:
     return f"з {len(asked.rejected) + 1}-ї спроби; до того відхилено: {reasons}"
 
 
-def _unresolved_note(asked: Asked[tuple[str, str]], queued: bool = False) -> str:
+def _unresolved_note(asked: Asked[tuple[str, str]]) -> str:
     """Чому рядок лишився без значення: кожна відповідь моделі й причина відмови."""
     lines = [
         f"спроба {i}: {_proposal(answer)} — {reason}" for i, (answer, reason) in enumerate(asked.rejected, 1)
     ]
-    return "\n".join([*lines, _NEXT_REVIEW if queued else _NEXT_RUN])
-
-
-def _queue_for_review(
-    pending: PendingStore, asked: Asked[tuple[str, str]], text: str, spec: FieldSpec
-) -> bool:
-    """Остання відповідь моделі зі значенням — у pending.yml на рішення аналітика."""
-    answer = asked.partial
-    if not isinstance(answer, ExtractAnswer):
-        return False
-    try:
-        value = normalize_value(answer.value, spec)
-    except ResponseError:
-        return False
-    if spec.is_measure:
-        value = measure_format(value, spec)
-    if value == EMPTY_VALUE:
-        return False
-    pending.propose(spec.name, text, value, answer.pattern or "", [reason for _a, reason in asked.rejected])
-    return True
+    return "\n".join([*lines, _NEXT_RUN])
 
 
 def _shown_value(text: str, pattern: str, value: str) -> str:
@@ -521,7 +604,7 @@ def _validate(
         # «Немає значення» не узагальнюється: лише ідентичний (повний) рядок, патерн моделі ігнорується.
         return literal_pattern(text), value, True
     pattern = clean_pattern(answer.pattern)
-    if spec.is_measure:
+    if spec.is_measure or (not spec.is_closed and capture_groups(pattern)):
         pattern = _widen_number(pattern)
     if is_bulky_pattern(pattern):
         raise ResponseError(_BULKY_PATTERN, _WHY_BULKY)
@@ -536,22 +619,122 @@ def _validate(
                 "pattern не збігається з наданим рядком (ROW)", "шаблон не знаходиться в самому рядку"
             )
         pattern = folded
-    stored = _measure_rule(pattern, value, text, answer.scale, spec) if spec.is_measure else value
-    clash = ledger.clashes(extract_values(ledger.texts, pattern, stored), pattern)
-    if not clash:
-        return pattern, stored, False
-    if gates[1]:
-        # Модель бачила конфлікт і наполягла: рішення лише для цього рядка, вирішені не чіпаємо.
-        return pattern, stored, True
-    gates[1] = True
-    shown = "; ".join(f"«{row}» уже {old or 'без значення'} (нове {new})" for row, old, new in clash)
-    brief = "; ".join(f"{old or 'без значення'} → {new}" for _row, old, new in clash)
-    raise RecheckRequest(
-        f"pattern збігається й з уже вирішеними рядками з іншим значенням: {shown}. Якщо твоє значення "
-        "для ROW правильне — звуж pattern, щоб він їх не зачіпав, або поверни ту саму відповідь "
-        "(тоді вона діятиме лише для ROW).",
-        f"{_WHY_CLASH} ({brief})",
+    if spec.is_measure:
+        stored = _measure_rule(pattern, value, text, answer.scale, spec)
+    elif not spec.is_closed and capture_groups(pattern):
+        stored = _slot_rule(pattern, value, text)
+    elif not spec.is_closed and _NUMBER.search(value) and _ANY_DIGIT.search(pattern):
+        # Патерн бере будь-які числа, а value стале зі своїми числами: іншим рядкам дісталися б
+        # числа ROW. Структурна суперечність, не знання про ринок.
+        raise ResponseError(
+            "value містить числа, а pattern без груп збігається з будь-якими числами (\\d), тож кожен "
+            "рядок отримав би числа ROW. Або виділи числа value групами (…) — тоді кожен рядок отримає "
+            "свої, — або впиши ці числа в pattern буквально.",
+            "стале значення з числами під патерн, що бере будь-які числа",
+        )
+    else:
+        stored = value
+    new_values = extract_values(ledger.texts, pattern, stored)
+    clash = ledger.clashes(new_values, pattern)
+    if clash:
+        if gates[1]:
+            # Модель бачила конфлікт і наполягла: рішення лише для цього рядка, вирішені не чіпаємо.
+            return pattern, stored, True
+        gates[1] = True
+        shown = "; ".join(f"«{row}» уже {old or 'без значення'} (нове {new})" for row, old, new in clash)
+        brief = "; ".join(f"{old or 'без значення'} → {new}" for _row, old, new in clash)
+        raise RecheckRequest(
+            f"pattern збігається й з уже вирішеними рядками з іншим значенням: {shown}. Якщо твоє "
+            "значення для ROW правильне — звуж pattern, щоб він їх не зачіпав, або поверни ту саму "
+            "відповідь (тоді вона діятиме лише для ROW).",
+            f"{_WHY_CLASH} ({brief})",
+        )
+    if is_template(stored) and not gates[2]:
+        # Шаблон бере значення з кожного рядка, а модель бачила лише ROW: перед збереженням
+        # показуємо, що він дасть іншим ще не вирішеним рядкам файлу. Стале значення однакове
+        # скрізь — його охоплення стережуть конфлікти й перевірка чисел вище.
+        preview = _spread(ledger, new_values, pattern, text)
+        if preview:
+            gates[2] = True
+            raise RecheckRequest(
+                f"pattern застосується й до інших рядків файлу і дасть їм: {preview}. Перевір кожне: "
+                "якщо для котрогось рядка значення хибне (це інша ознака, інше число, інший товар) — "
+                "зміни pattern, щоб він давав правильне значення або не зачіпав такі рядки. Якщо все "
+                "правильно — поверни ту саму відповідь.",
+                _WHY_SPREAD,
+            )
+    return pattern, stored, False
+
+
+_SPREAD_VALUES = 6  # скільки різних значень показати моделі
+_WHY_SPREAD = "показано, що шаблон дасть іншим рядкам файлу"
+
+
+def _spread(ledger: Ledger, new_values: pl.Series, pattern: str, text: str) -> str:
+    """Що нове правило дасть іще не вирішеним рядкам (крім ROW): значення × рядків, з фрагментом."""
+    reach = (new_values.is_not_null() & ~ledger.settled & (ledger.texts != text)).fill_null(False)
+    if not reach.any():
+        return ""
+    hits = pl.DataFrame(
+        {"i": reach.arg_true(), "value": new_values.filter(reach), "rows": ledger.counts.filter(reach)}
     )
+    top = (
+        hits.group_by("value")
+        .agg(pl.col("i").first(), pl.col("rows").sum(), pl.len().alias("uniques"))
+        .sort("rows", "value", descending=[True, False])
+    )
+    shown = top.head(_SPREAD_VALUES)
+    examples = fragments(ledger.texts.gather(shown["i"]), pattern)
+    parts = [
+        f"«{value}» — {rows} рядк. (напр. «{example}»)"
+        for value, rows, example in zip(shown["value"], shown["rows"], examples, strict=True)
+    ]
+    rest = top.height - shown.height
+    if rest:
+        parts.append(f"і ще {rest} інших значень")
+    return "; ".join(parts)
+
+
+_WHY_SLOTS = "групи шаблону не відповідають числам у значенні"
+
+
+def _slot_rule(pattern: str, value: str, text: str) -> str:
+    """Шаблон відкритого значення з числами рядка: група N → N-те число value, стає `{}`.
+
+    Формат (роздільники, порядок, слова довкола) — з value моделі; рушій лише позначає, які числа
+    беруться з кожного рядка. «1200x600» + `(\\d+)\\*(\\d+)` → «{}x{}»."""
+    full = full_pattern(pattern)
+    row = pl.Series([text])
+    captured = [row.str.extract(full, n)[0] for n in range(1, capture_groups(pattern) + 1)]
+    numbers = [canonical_number(raw) for raw in captured]
+    if any(number is None for number in numbers):
+        raise ResponseError(
+            "кожна група (…) має захоплювати в ROW одне число (решта дужок — (?:…)). Якщо значення не "
+            "складається з чисел рядка — прибери групи: тоді value стале для кожного збігу.",
+            _WHY_SLOTS,
+        )
+    out, at = [], 0
+    for number in numbers:
+        found = next(
+            (m for m in _NUMBER.finditer(value, at) if canonical_number(m.group()) == number), None
+        )
+        if found is None:
+            raise ResponseError(
+                f"група (…) захоплює в ROW {number}, а в value після попередніх чисел його немає. Групи "
+                "мають захоплювати числа value як вони написані в рядку, у тому ж порядку; якщо value "
+                "переводить чи переставляє числа — прибери групи (тоді value стале для кожного збігу).",
+                _WHY_SLOTS,
+            )
+        out += [value[at : found.start()], VALUE_SLOT]
+        at = found.end()
+    template = "".join([*out, value[at:]])
+    if extract_values(row, pattern, template)[0] is None:
+        raise ResponseError(
+            "pattern знаходить у ROW кілька різних наборів чисел. Зроби його специфічним для запису "
+            "саме цієї характеристики (одиниця, роздільники, сусідні слова).",
+            "шаблон бере в рядку кілька різних наборів чисел",
+        )
+    return template
 
 
 def _measure_rule(pattern: str, value: str, text: str, scale: float | None, spec: FieldSpec) -> str:
@@ -633,6 +816,37 @@ def measure_column(spec: FieldSpec) -> str:
     if key in _unit_key(spec.name):
         return spec.name
     return f"{spec.name} ({unit})"
+
+
+def measure_checked(value: str, spec: FieldSpec) -> str:
+    """Вимір без патерна (research): рівно одне число в одиниці конфігу, як і в parse.
+
+    Діапазон («10–12»), наближення («≈12») чи інша одиниця — ResponseError: таке значення не
+    лягає в числову колонку однозначно."""
+    value = measure_format(value, spec)
+    if value == EMPTY_VALUE:
+        return value
+    match = _MEASURE_VALUE.fullmatch(value)
+    if _value_number(value) is None or measure_number(value) is None or match is None:
+        raise ResponseError(_MEASURE_BAD_NUMBER, _WHY_BAD_NUMBER)
+    units = _hint_unit_spellings(spec)
+    if units and match.group(2) and _unit_key(match.group(2)) not in units:
+        raise ResponseError(
+            "value не в одиниці конфігу", f"значення не в одиниці конфігу ({', '.join(units.values())})"
+        )
+    return value
+
+
+def checked_value(raw: str | None, spec: FieldSpec) -> str:
+    """Значення без патерна (research, похідне поле): перелік — канонічний, вимір — одне число."""
+    value = normalize_value(raw, spec)
+    return measure_checked(value, spec) if spec.is_measure else value
+
+
+def measure_unit(spec: FieldSpec) -> str:
+    """Одиниця виміру з прикладу в hint («100 мм» → «мм»); без однозначної одиниці — порожньо."""
+    units = _hint_unit_spellings(spec)
+    return next(iter(units.values())) if len(units) == 1 else ""
 
 
 def measure_number(value: str | None) -> float | None:
@@ -749,17 +963,38 @@ def _emit(
 _ROW_CHARS = 100  # скільки символів рядка показати в лозі (початок і кінець)
 
 
-def _attach(frame: pl.DataFrame, catalog: Catalog, ledger: Ledger, spec: FieldSpec) -> pl.DataFrame:
-    values = pl.DataFrame({"key": ledger.texts, "value": ledger.values})
+def _attach(
+    frame: pl.DataFrame, catalog: Catalog, ledger: Ledger, spec: FieldSpec, fallback: pl.Series
+) -> tuple[pl.DataFrame, pl.Series]:
+    """Колонка характеристики: рішення правил; де його немає — значення з research (`fallback`).
+
+    Повертає фрейм і маску рядків, узятих із research (для формул у книзі)."""
+    values = pl.DataFrame({"key": ledger.texts, "value": ledger.values, "fallback": fallback})
     joined = catalog.keys.to_frame().join(values, on="key", how="left", maintain_order="left")
-    column = joined.select(
-        pl.when(pl.col("value") == EMPTY_VALUE).then(None).otherwise(pl.col("value")).alias(spec.name)
-    ).to_series()
+    decided = pl.col("value").is_not_null() & (pl.col("value") != EMPTY_VALUE)
+    chosen = (
+        pl.when(decided)
+        .then(pl.col("value"))
+        .when(pl.col("fallback").is_not_null())
+        .then(pl.col("fallback"))
+        .otherwise(None)
+    )
+    column = joined.select(chosen.alias(spec.name)).to_series()
+    researched = joined.select((~decided & pl.col("fallback").is_not_null()).alias("r")).to_series()
+    return _with_column(frame, spec, column), researched
+
+
+def _put_column(frame: pl.DataFrame, catalog: Catalog, spec: FieldSpec, values: pl.Series) -> pl.DataFrame:
+    """Колонка характеристики зі значень по унікальних описах (похідні поля)."""
+    return _with_column(frame, spec, _by_row(catalog, values, spec.name))
+
+
+def _with_column(frame: pl.DataFrame, spec: FieldSpec, column: pl.Series) -> pl.DataFrame:
     if spec.is_measure:  # у таблиці — число; одиниця в назві колонки (стан із «3 мм» лишається в patterns)
         column = pl.Series(
             measure_column(spec), [measure_number(value) for value in column.to_list()], dtype=pl.Float64
         )
-    return frame.drop(spec.name, column.name, strict=False).with_columns(column)
+    return frame.drop(spec.name, column.name, strict=False).with_columns(column.alias(column.name))
 
 
 def _stats(

@@ -297,7 +297,9 @@ def test_cli_split_then_parse_reads_item_text(project: dict[str, Path], monkeypa
     parsed = read_table(project["source"])
     assert parsed.filter(pl.col("source_row") == 3)["Brand"].to_list() == ["ТЕХНО"]
 
-    again = runner.invoke(cli.app, split)
+    in_place = runner.invoke(cli.app, split)  # на місці split втратив би аркуш Catalog
+    assert in_place.exit_code == 1 and "аркуші" in in_place.output
+    again = runner.invoke(cli.app, [*split, "-o", str(project["source"].with_name("again.xlsx"))])
     assert again.exit_code == 1
     assert "уже розбито" in again.output
 
