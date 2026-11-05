@@ -17,10 +17,9 @@ from adn.engine import LoopOptions
 from adn.llm import ResearchFindings, ResearchSource, Usage
 from adn.parsing import parse_fields
 from adn.research import (
-    CATALOG_HEADER,
-    LOOKUP_COLUMN,
-    VALUE_COLUMN,
-    WRITTEN_COLUMN,
+    GROUP_COLUMN,
+    OPEN_COLUMN,
+    WRITTEN_PREFIX,
     ResearchStore,
     apply_catalog_edits,
     catalog_sheet,
@@ -143,9 +142,10 @@ def test_unsearchable_group_and_field_outside_group_fields_are_not_searched(tmp_
     result, store = _parse(tmp_path, llm)
     assert llm.research_prompts == []
     sheet = catalog_sheet(store, MarketConfig.model_validate(CONFIG).field_specs(), result.research)
-    basis = {row[0]: row[CATALOG_HEADER.index("обґрунтування")] for row in sheet.rows}
-    assert basis["IZOVAT Fasad 10"] == research._NOT_FOR_SUBJECT
-    assert basis["скловата без марки"] == research._NOT_SEARCHABLE
+    density = sheet.header.index("густина (кг/м³)")
+    notes = {row[0].value: row[density].note for row in sheet.rows}
+    assert notes["IZOVAT Fasad 10"] == research._NOT_FOR_SUBJECT
+    assert notes["скловата без марки"] == research._NOT_SEARCHABLE
 
 
 def test_row_without_any_decided_characteristic_is_not_grouped(tmp_path: Path) -> None:
@@ -267,34 +267,45 @@ def test_catalog_workbook_layout_and_group_edit_roundtrip(tmp_path: Path, monkey
 
     catalog = book["Catalog"]
     names = [c.value for c in catalog[1]]
-    assert names == CATALOG_HEADER
-    for name in (LOOKUP_COLUMN, WRITTEN_COLUMN, "origin"):
+    # Довідник: рядок на групу, колонка на характеристику в порядку конфігу.
+    assert names[:8] == [
+        "товар",
+        "рядків",
+        "бренд",
+        "густина (кг/м³)",
+        "тип",
+        "впевненість",
+        "джерело",
+        "приклад опису",
+    ]
+    for name in names[8:]:
         assert catalog.column_dimensions[catalog.cell(1, names.index(name) + 1).column_letter].hidden
     assert catalog.protection.sheet
-    value_col = names.index(VALUE_COLUMN) + 1
-    lines = [
-        {name: catalog.cell(r, i + 1).value for i, name in enumerate(names)}
-        for r in range(2, catalog.max_row + 1)
-    ]
-    # Порядок: за полями конфігу (бренд, густина), далі за кількістю рядків групи.
-    assert [(row["товар"], row["характеристика"]) for row in lines] == [
-        ("скловата без марки", "бренд"),
-        ("IZOVAT Fasad 10", "густина"),
-        ("скловата без марки", "густина"),
-    ]
-    first = lines[1]
-    assert (first["товар"], first["характеристика"], first[VALUE_COLUMN]) == (
-        "IZOVAT Fasad 10",
-        "густина",
-        110,
-    )
-    assert first["рядків"] == 2 and first["джерело"] == SOURCE.title and first["посилання"] == SOURCE.url
-    assert catalog.cell(3, value_col).protection.locked is False
-    assert catalog.cell(3, 1).protection.locked is not False
+    at = {name: i + 1 for i, name in enumerate(names)}
+    assert catalog.max_row == 3
+    izovat, glass = 2, 3  # найбільша група першою
+    assert catalog.cell(izovat, at["товар"]).value == "IZOVAT Fasad 10"
+    assert catalog.cell(izovat, at["рядків"]).value == 2
+
+    found_cell = catalog.cell(izovat, at["густина (кг/м³)"])  # значення Researcher: жовте, редагується
+    assert found_cell.value == 110 and found_cell.protection.locked is False
+    assert found_cell.fill.fgColor.rgb.endswith("FFFF00")
+    assert "medium" in found_cell.comment.text and "сайт виробника" in found_cell.comment.text
+    brand = catalog.cell(izovat, at["бренд"])  # визначено з тексту: сіре, лише перегляд
+    assert brand.value == "IZOVAT" and brand.protection.locked is not False
+    assert catalog.cell(izovat, at["впевненість"]).value == "medium"
+    link = catalog.cell(izovat, at["джерело"])
+    assert link.value == SOURCE.title and link.hyperlink.target == SOURCE.url
+    assert SOURCE.url in link.comment.text
+    empty = catalog.cell(glass, at["бренд"])  # відкрито, не шукали: порожня, можна вписати
+    assert empty.value is None and empty.protection.locked is False
+    assert empty.comment.text == research._NOT_SEARCHABLE
+    assert catalog.cell(glass, at["тип"]).value == "GW"
 
     # Аналітик змінює значення групи й вписує значення для групи, яку не шукали.
-    catalog.cell(3, value_col).value = 95
-    catalog.cell(4, value_col).value = 20
+    catalog.cell(izovat, at["густина (кг/м³)"]).value = 95
+    catalog.cell(glass, at["густина (кг/м³)"]).value = 20
+    catalog.cell(glass, at["тип"]).value = "SW"  # заблокована клітинка: не читається як правка
     book.save(source)
     monkeypatch.setattr(
         cli, "_llm", lambda command: FakeLLM(lambda *_: pytest.fail("LLM не потрібна"), by_system=True)
@@ -305,11 +316,15 @@ def test_catalog_workbook_layout_and_group_edit_roundtrip(tmp_path: Path, monkey
     saved = ResearchStore(tmp_path / "data/output/demo/research.yml").load()
     assert saved.value(group_id("IZOVAT Fasad 10"), "густина") == "95 кг/м³"
     assert saved.entry(group_id("скловата без марки"), "густина")["origin"] == "analyst"
-    frame = pl.read_excel(source, sheet_name="Catalog")
-    assert frame[VALUE_COLUMN].cast(pl.String).to_list()[1:] == ["95", "20"]
+    assert saved.entry(group_id("скловата без марки"), "тип") is None
+    book = load_workbook(source)
+    catalog = book["Catalog"]
+    edited = catalog.cell(glass, at["густина (кг/м³)"])
+    assert edited.value == 20 and edited.fill.fgColor.rgb.endswith("C6EFCE")  # правка аналітика — зелена
+    assert catalog.cell(glass, at["тип"]).value == "GW"
 
 
-def test_closed_field_gets_dropdown_in_catalog(tmp_path: Path) -> None:
+def test_closed_field_gets_dropdown_on_its_catalog_column(tmp_path: Path) -> None:
     from adn.tables import write_research_workbook
 
     store = ResearchStore(None)
@@ -320,7 +335,9 @@ def test_closed_field_gets_dropdown_in_catalog(tmp_path: Path) -> None:
     path = tmp_path / "book.xlsx"
     write_research_workbook(pl.DataFrame({"a": [1]}), path, catalog=sheet, cells=[], key_column="a")
     validations = load_workbook(path)["Catalog"].data_validations.dataValidation
-    assert [v.formula1 for v in validations] == ['"SW,GW"']
+    column = sheet.header.index("тип") + 1
+    letter = "ABCDEFGHIJ"[column - 1]
+    assert [(v.formula1, str(v.sqref)) for v in validations] == [('"SW,GW"', f"{letter}2")]
 
 
 def test_stale_catalog_is_not_read_as_analyst_edits() -> None:
@@ -329,9 +346,11 @@ def test_stale_catalog_is_not_read_as_analyst_edits() -> None:
     old = ResearchStore(None)
     gid = old.add_member("Alpha", "k1", "Плита Alpha", researchable=True, fields=["бренд"])
     old.set(gid, "бренд", "Gamma", basis="b", origin="model")
-    report = research.ResearchReport(groups=1, group_rows={gid: 1}, open_fields={gid: ["бренд"]})
-    rows = [dict(zip(CATALOG_HEADER, row, strict=True)) for row in catalog_sheet(old, specs, report).rows]
-    assert rows[0][WRITTEN_COLUMN] == "Gamma"
+    report = research.ResearchReport(groups=1, group_rows={gid: 1}, open_fields={gid: ["бренд", "тип"]})
+    sheet = catalog_sheet(old, specs, report)
+    rows = [{name: cell.value for name, cell in zip(sheet.header, line, strict=True)} for line in sheet.rows]
+    assert rows[0][f"{WRITTEN_PREFIX}бренд"] == "Gamma" and rows[0][GROUP_COLUMN] == gid
+    assert rows[0][OPEN_COLUMN] == "бренд|тип"
 
     fresh = ResearchStore(None)
     fresh.add_member("Alpha", "k1", "Плита Alpha", researchable=True, fields=["бренд"])
@@ -339,13 +358,11 @@ def test_stale_catalog_is_not_read_as_analyst_edits() -> None:
     assert apply_catalog_edits(fresh, rows, specs) == 0
     assert fresh.entry(gid, "бренд")["origin"] == "model"
 
-    rows[0][VALUE_COLUMN] = "Omega"  # справжня правка аналітика
+    rows[0]["бренд"] = "Omega"  # справжня правка аналітика
     assert apply_catalog_edits(fresh, rows, specs) == 1
     assert fresh.value(gid, "бренд") == "Omega"
 
-    rows[0][VALUE_COLUMN] = "XX"  # закрите поле: значення поза переліком не береться
-    rows[0][LOOKUP_COLUMN] = f"{gid}|тип"
-    rows[0][WRITTEN_COLUMN] = ""
+    rows[0]["тип"] = "XX"  # закрите поле: значення поза переліком не береться
     rejected: list[str] = []
     assert apply_catalog_edits(fresh, rows, specs, rejected) == 0 and rejected == [f"{gid}|тип"]
 
@@ -501,3 +518,24 @@ def test_fresh_parse_recovers_from_old_research_file(tmp_path: Path, monkeypatch
     result = CliRunner().invoke(cli.app, [*args, "--fresh"])
     assert result.exit_code == 0, result.output
     assert "groups" in yaml.safe_load(old.read_text(encoding="utf-8"))
+
+
+def test_catalog_says_when_parse_did_not_settle_a_field_and_shows_full_example() -> None:
+    specs = MarketConfig.model_validate(CONFIG).field_specs()
+    store = ResearchStore(None)
+    gid = store.add_member("Alpha", "k1", "Плита Alpha", researchable=True, fields=[])
+    long = "Плити з пластмаси, непористі, неармовані " * 6 + "Торговельна марка: ALPHA"
+    report = research.ResearchReport(
+        groups=1,
+        group_rows={gid: 1},
+        open_fields={gid: ["бренд"]},
+        examples={gid: long},
+        unsettled={gid: {"бренд"}},
+    )
+    sheet = catalog_sheet(store, specs, report)
+    [line] = sheet.rows
+    cells = dict(zip(sheet.header, line, strict=True))
+    assert cells["бренд"].note == research._UNSETTLED  # не «пошук не встановить»: parse не розібрав
+    example = cells["приклад опису"]
+    assert example.value.endswith("ALPHA") and "…" in example.value  # хвіст із маркою видно
+    assert example.note == long

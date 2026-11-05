@@ -64,6 +64,7 @@ PIPES_ANSWER = {
     ]
 }
 SINGLE = "Плити IZOVAT 90, 1200х600х100мм - 43,2 м.кв."
+SINGLE_ANSWER = {"items": [{"start": "Плити IZOVAT 90", "target": True, "quantity": 43.2, "unit": "m2"}]}
 
 
 def market() -> MarketConfig:
@@ -73,7 +74,7 @@ def market() -> MarketConfig:
 
 
 def answers(row: str, prompt: str) -> dict:
-    return {IZOVAT: IZOVAT_ANSWER, MIXED: MIXED_ANSWER, PIPES: PIPES_ANSWER}[row]
+    return {IZOVAT: IZOVAT_ANSWER, MIXED: MIXED_ANSWER, PIPES: PIPES_ANSWER, SINGLE: SINGLE_ANSWER}[row]
 
 
 def declarations() -> pl.DataFrame:
@@ -167,7 +168,7 @@ def test_split_rows_creates_item_records_and_allocates_amounts(tmp_path: Path) -
     llm = FakeLLM(answers)
     result = run(declarations(), llm, tmp_path)
     out = result.frame
-    assert llm.usage.calls == 3  # IZOVAT (двічі у файлі) + MIXED + PIPES; SINGLE без LLM
+    assert llm.usage.calls == 4  # IZOVAT (двічі у файлі) + SINGLE + MIXED + PIPES
     assert out["source_row"].to_list() == [1, 1, 1, 2, 3, 4, 5, 6, 6, 6]
     assert out["split_status"].to_list()[:5] == ["split", "split", "split", "single", "split"]
 
@@ -191,6 +192,11 @@ def test_split_rows_creates_item_records_and_allocates_amounts(tmp_path: Path) -
     outside = out.filter(pl.col("source_row") == 5)
     assert outside["split_status"].to_list() == [None]
     assert outside["GRN"].to_list() == [5.0]  # поза областю filter — рядок без змін
+
+    single = out.filter(pl.col("source_row") == 2)  # один товар: кількість теж із відповіді моделі
+    assert single["item_quantity"].to_list() == [43.2] and single["item_unit"].to_list() == ["m2"]
+    assert single["GRN"].to_list() == [50.0]
+    assert single["item_text"].to_list() == [SINGLE]  # один товар — опис без змін
 
     stats = result.stats
     assert (stats.split, stats.single, stats.no_target, stats.failed) == (3, 1, 1, 0)
@@ -230,7 +236,7 @@ def test_max_calls_zero_makes_no_calls(tmp_path: Path) -> None:
     llm = FakeLLM(answers)
     result = run(declarations(), llm, tmp_path, max_calls=0)
     assert llm.usage.calls == 0
-    assert result.stats.failed == 4  # кандидати лишились цілими
+    assert result.stats.failed == 5  # рядки з кількістю лишились цілими
 
 
 def test_already_split_file_is_refused(tmp_path: Path) -> None:
@@ -239,19 +245,19 @@ def test_already_split_file_is_refused(tmp_path: Path) -> None:
         run(once, FakeLLM(answers), tmp_path)
 
 
-def test_candidate_needs_two_quantities() -> None:
+def test_candidate_is_any_row_with_a_quantity() -> None:
     assert is_candidate(IZOVAT)
-    assert not is_candidate(SINGLE)
-    assert not is_candidate("КІЛЬКІСТЬ - 20.736 М3 - 288 ШТ")  # один товар у двох одиницях
-    assert not is_candidate("густина 35 кг/м3, 120 кг/м3; 10 м3")
-    assert is_candidate("10 упаковок; 12 упаковок")
-    assert is_candidate("ALU M 20x1000 - 150 рулонів. ALU M 30x1000 - 180 рулонів.")
+    assert is_candidate(SINGLE)  # один товар: модель дає його кількість
+    assert is_candidate("IZOVAT 90 плита - 20.736 М3")
+    assert is_candidate("КІЛЬКІСТЬ - 20.736 М3 - 288 ШТ")
     assert is_candidate("47,52м3Плита 21,12м3")
-    assert not is_candidate("IZOVAT 90 плита - 20.736 М3")
     # Одиниці будь-якого ринку, не лише з переліку: рушій їх не тлумачить.
-    assert is_candidate("Олія соняшникова 5 л; Олія оливкова 10 л")
-    assert is_candidate("Черевики шкіряні 12 пар; Чоботи 8 пар")
-    assert not is_candidate("Труба сталева 57х3, 1200х600х50мм - 10 М3")
+    assert is_candidate("Олія соняшникова 5 л")
+    assert is_candidate("Черевики шкіряні 12 пар")
+    # Розмір, роздільник розміру й величина «на одиницю» — не кількість.
+    assert not is_candidate("Плити IZOVAT 90, 1200х600х100мм")
+    assert not is_candidate("Труба сталева 57х3")
+    assert not is_candidate("густина 35 кг/м3")
 
 
 # ── CLI ──────────────────────────────────────────────────────────────────────
@@ -325,3 +331,39 @@ def test_stabilize_keeps_decimal_amount_after_article_dash() -> None:
 
     key = stabilize(normalize(pl.Series(["POLYCRYL 1,5мм арт. 90202792-1500,60м2. Торговельна марка"])))[0]
     assert "1500,60м2" in key and "90202792" not in key
+
+
+TOTAL_ROW = (
+    "1. Плити XPS PNP, призначені для утеплення будівель 100,2448 м3 (363 пачки):прямокутної форми :- "
+    "плити XPS PNP 150 W, (20x585x1185) C, в кількості 11,12 м3 (40 пачок);з L-подібною кромкою :- "
+    "плити XPS PNP 150 W, (30x585x1185) T-15, в кількості 18,9280 м3 (70 пачок);- "
+    "плити XPS PNP 150 W, (40x585x1185) T-15, в кількості 16,62 м3 (60 пачок);- "
+    "плити XPS PNP 150 W, (50x585x1185) T-15, в кількості 53,5768 м3 (193 пачки)."
+)
+_TOTAL = {"start": "1. Плити XPS PNP, призначені", "target": True, "quantity": 100.2448, "unit": "m3"}
+_PARTS = [
+    {"start": "плити XPS PNP 150 W, (20x585x1185)", "target": True, "quantity": 11.12, "unit": "m3"},
+    {"start": "плити XPS PNP 150 W, (30x585x1185)", "target": True, "quantity": 18.928, "unit": "m3"},
+    {"start": "плити XPS PNP 150 W, (40x585x1185)", "target": True, "quantity": 16.62, "unit": "m3"},
+    {"start": "плити XPS PNP 150 W, (50x585x1185)", "target": True, "quantity": 53.5768, "unit": "m3"},
+]
+
+
+def test_total_written_before_items_is_sent_back_once(tmp_path: Path) -> None:
+    """Кількість «товару» = сума інших: модель перепитують; виправлена відповідь — без підсумку."""
+    frame = pl.DataFrame({COLUMN: [TOTAL_ROW], "KOL1": [2080.0], "include": [True]})
+    replies = iter([{"items": [_TOTAL, *_PARTS]}, {"items": _PARTS}])
+    llm = FakeLLM(lambda row, prompt: next(replies))
+    out = run(frame, llm, tmp_path).frame
+    assert llm.usage.calls == 2 and "дорівнює сумі" in llm.prompts[1]
+    assert out.height == 4
+    assert out["KOL1"].sum() == pytest.approx(2080.0)  # вага ділиться між товарами, не з підсумком
+    assert out["item_quantity"].to_list() == pytest.approx([11.12, 18.928, 16.62, 53.5768])
+
+
+def test_model_may_insist_that_the_sum_is_an_item(tmp_path: Path) -> None:
+    frame = pl.DataFrame({COLUMN: [TOTAL_ROW], "include": [True]})
+    llm = FakeLLM(lambda row, prompt: {"items": [_TOTAL, *_PARTS]})
+    out = run(frame, llm, tmp_path).frame
+    assert llm.usage.calls == 2  # одне перепитування, далі рішення моделі
+    assert out.height == 5

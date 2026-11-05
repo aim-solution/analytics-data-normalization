@@ -133,7 +133,8 @@ adn customs parse  my-project -c $CFG -f $FILE   # 3. extract fields        → 
    or narrows it. A confirmed exclude never flips rows already included: they go back to the queue,
    the model judges each on its own, and that per-row decision (`rows.yml`) beats every pattern.
 2. **split** (customs only): a declaration listing several products becomes one row per in-market
-   product. It adds `item_text`, `item_share`, `item_quantity`, `item_unit` (the item's own quantity and normalized unit from the text; empty when unknown), `source_row`, `item_no`, `item_count` and `split_status`.
+   product. Every row that states a quantity goes to the model, single-product rows too, so their
+   quantity is captured as well. It adds `item_text`, `item_share`, `item_quantity`, `item_unit` (the item's own quantity and normalized unit from the text; empty when unknown), `source_row`, `item_no`, `item_count` and `split_status`.
    Amount columns (`KOL1`, `GRN`, `USD`, …) are divided in proportion to each item's quantity in the
    unit all items of the row share (the model picks it; say in the `description` which unit matters
    for the market). Without a shared unit, equally. Out-of-market items are dropped along with their share.
@@ -163,26 +164,33 @@ the web (Google Search grounding), once per **group** of descriptions rather tha
    Google queries per run (default 100; checked before each wave of 4 groups, so the last wave can
    go slightly over). `0` builds the groups and the Catalog without searching.
 
-The workbook gets a second sheet, **Catalog**, with one row per group and empty field, sorted by
-field and then by group size. Rows stay even when nothing was found, so the analyst sees why (not
-searched, nothing to search by, search limit reached) and can type a value in.
+The workbook gets a second sheet, **Catalog**: a product directory with one row per group (largest
+first) and one column per field, in config order (a measure column carries its unit, as in `data`:
+`густина (кг/м³)`). Cells show what is known about the group:
 
-| Column | Meaning |
+| Cell | Meaning |
 |---|---|
-| `товар` | the group's search subject |
-| `характеристика`, `значення`, `одиниця` | the field, the value (the only editable column; a closed list gets a drop-down), the unit of a measure |
-| `впевненість` | `high`: a source names this product; `medium`: its product line or maker; `low`: similar products |
-| `рядків`, `приклад опису` | how many rows of the file the group covers, and one of its descriptions |
-| `обґрунтування`, `джерело`, `посилання` | what the value rests on and the pages the search used |
+| **yellow** | value found by research; editable |
+| **green** | the analyst's edit; editable |
+| white, empty | the rules found no value and neither did research; the comment says why (not searched, nothing to search by, search limit reached); type a value in |
+| grey | decided from the rows' text; read-only, shown for context (several values: `; `) |
 
-The technical columns `lookup`, `adn_value` and `origin` are hidden. The sheet is protected
-without a password: only `значення` can be edited, while sorting and filtering still work.
+A research cell's comment holds its confidence (`high`: a source names this product; `medium`: its
+product line or maker; `low`: similar products or a value picked from a range) and what it rests on.
+`впевненість` is the lowest confidence in the row, `джерело` links the first page the search used
+(all pages are in its comment), `рядків` and `приклад опису` show how many rows of the file the
+group covers and one of its descriptions. A closed list gets a drop-down. Derived fields (`from`)
+are not in Catalog: `parse` computes them from their source.
+
+The technical columns `adn_group`, `adn_open` and `adn:<column>` are hidden. The sheet is protected
+without a password: only the yellow, green and empty field cells can be edited, while sorting and
+filtering still work.
 
 In the `data` sheet the assumed cells are **yellow** and hold a formula that reads the value from
 Catalog by the row's group (`adn_group`, a hidden column next to `adn_key`). An edit in Catalog
 therefore shows up at once in every row of the group. The next `parse` reads Catalog first and
-keeps the analyst's edits (`origin: analyst`). An edit is a `значення` that differs from the
-hidden `adn_value` (the value ADN wrote), so a Catalog older than `research.yml` (after a crash or
+keeps the analyst's edits (`origin: analyst`). An edit is a field cell that differs from the
+hidden `adn:<column>` (the value ADN wrote), so a Catalog older than `research.yml` (after a crash or
 `--fresh`) is not read as edits. Patterns always win over research: once a rule decides the cell,
 it is no longer an assumption.
 
@@ -225,7 +233,7 @@ it is human-readable, and you can edit it.
 | `include_patterns.yml`, `exclude_patterns.yml` | filter regexes |
 | `patterns.yml` | field → value → regexes |
 | `rows.yml` | decisions for single long rows, stored as row hashes |
-| `splits.yml` | cached split of each multi-product declaration |
+| `splits.yml` | cached split (items and quantities) of each declaration that states a quantity |
 | `derived.yml` | derived fields: field → source value → value |
 | `research.yml` | research groups: subject, member rows, searchable fields, and values with basis, sources, origin (`model` / `analyst`) |
 

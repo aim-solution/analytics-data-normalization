@@ -229,7 +229,7 @@ def print_split_stats(stats: SplitStats) -> None:
     table.add_column(justify="right")
     table.add_row("рядків у файлі", n(stats.rows))
     table.add_row("у роботі (include = true)", n(stats.scope))
-    table.add_row("з кількома кількостями (кандидати)", n(stats.candidates))
+    table.add_row("з кількістю в тексті (до моделі)", n(stats.candidates))
     table.add_row("[magenta]розбито на товари[/]", n(stats.split))
     table.add_row("один товар", n(stats.single))
     if stats.no_target:

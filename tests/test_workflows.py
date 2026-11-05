@@ -658,6 +658,7 @@ def test_non_numeric_or_closed_value_ignores_numbers_in_pattern(config, tmp_path
 
 def test_literal_value_is_fine_when_matches_share_the_same_number(config, tmp_path: Path) -> None:
     frame = pl.DataFrame({COLUMN: ["Пакет 400 г сухий", "Пакет 400 г вологий", "Пакет 85 г"]})
+
     def answer(row: str, prompt: str) -> dict:
         if "400" in row:
             return {"pattern": r"400\s*г", "value": "0.4 кг"}
@@ -705,6 +706,7 @@ def test_parse_passes_other_fields_and_existing_values_into_prompts(tmp_path: Pa
     # На другому кроці розбору TM модель бачить уже знайдене значення "Alpha"
     assert "EXISTING VALUES ALREADY EXTRACTED" in tm_prompts[1]
     assert '"Alpha"' in tm_prompts[1]
+
 
 def test_filter_prompt_follows_the_description_without_item_kinds() -> None:
     from adn.prompts import filter_system
@@ -902,6 +904,7 @@ def test_parse_fields_run_in_parallel_with_their_own_patterns(tmp_path: Path) ->
     assert result.frame["тип"].to_list() == ["сухий", "вологий"]
     assert llm.usage.calls == 4
     assert set(ValuePatterns(patterns.path).load().data) == {"бренд", "тип"}
+
 
 def test_max_calls_budget_is_per_field(tmp_path: Path) -> None:
     frame = pl.DataFrame({COLUMN: ["Набір А", "Набір Б", "Набір В"]})
@@ -1378,6 +1381,7 @@ def test_exclude_sweeping_unseen_market_rows_is_shown_and_narrowed(config, tmp_p
     frame = pl.DataFrame(
         {COLUMN: ["Корм для рибок", *["Корм для рибок акваріумних"] * 9, "Корм для котів з рибою"]}
     )
+
     def answer(row: str, prompt: str) -> dict:
         if "рибок" not in row:
             return {"include_pattern": "корм", "exclude_pattern": None}
@@ -1502,3 +1506,64 @@ def test_constant_value_with_numbers_needs_groups_or_literal_numbers(tmp_path: P
         frame, COLUMN, _sizes_spec(), FakeLLM(answer), ValuePatterns(tmp_path / "p.yml"), LoopOptions()
     )
     assert result.frame["розміри"].to_list() == ["1180x580x50", "1200x600x20"]
+
+
+@pytest.mark.parametrize(
+    ("value", "kept"),
+    [
+        ("1.5x1250x2050", "1.5x1250x2050"),  # числа рядка в іншому порядку: групи не підходять
+        ("1.5x1250x9999", None),  # числа 9999 у рядку немає — не береться
+    ],
+)
+def test_rejected_pattern_keeps_value_from_row_only_for_that_row(tmp_path: Path, value, kept) -> None:
+    rows = ["Plyta AXPET 1,50 2050,00 1250,00 (mm*mm*mm)", "Plyta AXPET 2,00 3050,00 2050,00 (mm*mm*mm)"]
+    frame = pl.DataFrame({COLUMN: rows})
+    spec = MarketConfig.model_validate(
+        {"name": "A", "description": "B", "fields": {"розміри": "розміри листа в мм, «3x2050x3050»"}}
+    )
+    patterns = ValuePatterns(tmp_path / "patterns.yml")
+    llm = FakeLLM(lambda row, prompt: {"pattern": r"(\d+,\d+)\s+(\d+,\d+)\s+(\d+,\d+)", "value": value})
+    result = parse_fields(frame, COLUMN, spec, llm, patterns, LoopOptions(retries=0, max_calls=1))
+    assert result.frame["розміри"].to_list() == [kept, None]  # лише для свого рядка, без узагальнення
+
+
+def test_brand_is_kept_for_row_when_pattern_misses_word_boundary(tmp_path: Path) -> None:
+    text = "Полікарбонатний лист POLICAMBRANDED 3.00мм Торговельна марка : POLICAMКраїна виробництва : TR"
+    spec = MarketConfig.model_validate({"name": "A", "description": "B", "fields": {"Brand": "марка"}})
+    llm = FakeLLM(lambda row, prompt: {"pattern": r"\bPOLICAM\b", "value": "POLICAM"})
+    result = parse_fields(
+        pl.DataFrame({COLUMN: [text]}),
+        COLUMN,
+        spec,
+        llm,
+        ValuePatterns(tmp_path / "p.yml"),
+        LoopOptions(retries=0),
+    )
+    assert result.frame["Brand"].to_list() == ["POLICAM"]
+
+
+def test_number_group_captures_whole_decimal_not_its_tail(tmp_path: Path) -> None:
+    """Група-число в «1,75мм» брала «75»: тепер число береться цілим, з комою чи крапкою."""
+    rows = ["оргскло прозорий3.00мм 2050х3050мм", "оргскло прозорий1,75мм 2050х3050мм"]
+    spec = MarketConfig.model_validate(
+        {"name": "A", "description": "B", "fields": {"розміри": "розміри листа в мм, «3x2050x3050»"}}
+    )
+    llm = FakeLLM(
+        lambda row, prompt: {
+            "pattern": r"(\d+(?:\.\d+)?)\s*мм\s*(\d+)х(\d+)",
+            "value": "3x2050x3050" if "3.00" in row else "1.75x2050x3050",
+        }
+    )
+    result = parse_fields(
+        pl.DataFrame({COLUMN: rows}), COLUMN, spec, llm, ValuePatterns(tmp_path / "p.yml"), LoopOptions()
+    )
+    assert result.frame["розміри"].to_list() == ["3x2050x3050", "1.75x2050x3050"]
+
+
+def test_saved_rule_with_narrow_number_group_is_widened_on_replay() -> None:
+    from adn.rules import extract_values
+
+    texts = pl.Series(["оргскло прозорий1,75мм 2050х3050мм"])
+    assert extract_values(texts, r"(\d+(?:\.\d+)?)\s*мм\s*(\d+)х(\d+)", "{}x{}x{}").to_list() == [
+        "1.75x2050x3050"
+    ]

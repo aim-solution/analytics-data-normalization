@@ -245,8 +245,10 @@ def research_system(config: MarketConfig) -> str:
         "- indirect: inferred from similar products, a typical range, composition or other circumstantial "
         "evidence.\n"
         "A measure is one number for this product: when sources give a range or values for several "
-        "variants, find which one this product is (grade, model, size) and say why.\n"
-        "If nothing lets a source single out this product or its maker, say the characteristic is not "
+        "variants, find which one this product is (grade, model, size) and say why. When nothing "
+        "singles one out, still write down the range or values found for its line or kind, with "
+        "their source: the analyst needs a working estimate.\n"
+        "If nothing ties a source to this product's maker or line, say the characteristic is not "
         "established instead of picking a likely candidate. A product without a brand or maker has no "
         'value, not a placeholder like "generic". Do not invent values. Be concise.'
     )
@@ -283,7 +285,9 @@ def group_system(config: MarketConfig) -> str:
         "maker, brand, model or line) — such rows are not searched.\n"
         "- `fields`: which of the rows' missing characteristics (see their meanings) a search for this "
         "subject can establish. Leave out characteristics the subject cannot determine (for example, a "
-        "value that differs between items of the line and the rows do not say which item).\n"
+        "value that differs between items of the line and the rows do not say which item). Properties of "
+        "a single item — its dimensions, its shipped quantity — are never established by a search for "
+        "the line: leave them out.\n"
         "- Every row id appears in exactly one group."
     )
 
@@ -350,11 +354,14 @@ def research_format_system() -> str:
         "exactly one of the allowed values; for a measure, one number with the unit shown in the "
         "characteristic's meaning; for free text, a short string in the format its meaning asks for. "
         "When the note gives a range or several values, choose the one that fits THIS product "
-        "(its grade, model, size or other identifier), with the evidence for it; null when nothing in "
-        "the note singles one out. `value` is null when the note does not establish it. "
+        "(its grade, model, size or other identifier), with the evidence for it. When nothing singles "
+        "one out, choose the value most likely for THIS product from its form, use and size in the "
+        "rows, set confidence low and name the range in `basis`. `value` is null when the note gives "
+        "no value at all for this product, its line or kind. "
         "`basis`: one short sentence in Ukrainian saying what the value rests on and which "
         "source it comes from, or why it is null. `confidence` follows the kind of evidence the note gives "
-        "for that value: exact → high, line → medium, indirect → low; when the note does not say, low. "
+        "for that value: exact → high, line → medium, indirect or chosen from a range → low; when the "
+        "note does not say, low. "
         "null when value is null. A placeholder for a missing value (generic, unbranded, n/a) is null. "
         "Never add a value the note does not support."
     )

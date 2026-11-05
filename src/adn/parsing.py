@@ -57,6 +57,7 @@ from adn.rules import (
     match_mask,
     row_keys,
     scaled_template,
+    widen_number_groups,
 )
 from adn.schemas import ExtractAnswer, RecheckRequest, ResponseError
 from adn.tables import LookupCells
@@ -505,6 +506,11 @@ def _run_field(
             clip_mode=options.clip_mode,
         )
         used += asked.calls
+        fallback = _row_value(asked, text, spec) if asked.answer is None else None
+        if fallback is not None:
+            # Жоден шаблон не прийнято, але саме значення моделі структурно коректне й узяте з рядка:
+            # рішення лише для цього рядка (як після конфлікту), без узагальнення на інші.
+            asked.answer = (literal_pattern(text), fallback, True)
         if asked.answer is None:
             # Зірвана відповідь — не «ознаки немає»: рядок лишається невирішеним до наступного запуску.
             ledger.give_up(idx)
@@ -512,12 +518,13 @@ def _run_field(
             note = _unresolved_note(asked)
             _emit(on_step, llm, ledger, spec, "unresolved", "", None, (0, 0), note, text)
             continue
-        note = _retry_note(asked)
+        note = _ROW_ONLY if fallback is not None else _retry_note(asked)
         pattern, value = _keep(catalog, patterns, marks, spec.name, text, idx, asked.answer, given_up)
         kind = "null" if value == EMPTY_VALUE else "pattern"
-        if value != EMPTY_VALUE and pattern != asked.answer[0]:
+        if value != EMPTY_VALUE and (pattern != asked.answer[0] or fallback is not None):
             kind = "exact"
-            note = _join(note, "значення збережено лише для цього рядка")
+            if fallback is None:
+                note = _join(note, "значення збережено лише для цього рядка")
         ledger = _replay_keeping(
             catalog, patterns.rules(spec.name), given_up, marks.field_marks(spec.name), absent
         )
@@ -530,6 +537,37 @@ def _run_field(
 
 
 _NEXT_RUN = "рядок лишається без значення; наступний запуск спитає його знову"
+_ROW_ONLY = "шаблони моделі не прийнято; її значення є в самому рядку — збережено лише для нього"
+
+
+def _row_value(asked: Asked[tuple[str, str, bool]], text: str, spec: FieldSpec) -> str | None:
+    """Значення відхиленої відповіді, яке можна взяти для самого рядка, або None.
+
+    Лише для вільного тексту (розміри, марка): модель назвала значення, але жоден її патерн не
+    пройшов перевірку (порядок груп, межі слова…). Значення береться, якщо воно узяте з рядка: усі
+    його числа є в ROW, а значення без чисел — дослівно в ROW. Закритий перелік і вимір — ні: там
+    відмова стереже від угадування (значення без опори в тексті, «третє число» з розміру).
+    Перша така відповідь; «значення немає» не береться (рядок лишається невирішеним)."""
+    if spec.is_closed or spec.is_measure:
+        return None
+    folded = _squash(text)
+    numbers = {canonical_number(raw) for raw in _NUMBER.findall(text)}
+    for answer, _reason in asked.rejected:
+        if not isinstance(answer, ExtractAnswer) or not answer.value:
+            continue
+        value = normalize_value(answer.value, spec)
+        if value == EMPTY_VALUE or is_template(value):
+            continue
+        found = _NUMBER.findall(value)
+        if found and all(canonical_number(raw) in numbers for raw in found):
+            return value
+        if not found and _squash(value) in folded:
+            return value
+    return None
+
+
+def _squash(text: str) -> str:
+    return "".join(text.casefold().split())
 
 
 def _join(*notes: str) -> str:
@@ -715,9 +753,7 @@ def _slot_rule(pattern: str, value: str, text: str) -> str:
         )
     out, at = [], 0
     for number in numbers:
-        found = next(
-            (m for m in _NUMBER.finditer(value, at) if canonical_number(m.group()) == number), None
-        )
+        found = next((m for m in _NUMBER.finditer(value, at) if canonical_number(m.group()) == number), None)
         if found is None:
             raise ResponseError(
                 f"група (…) захоплює в ROW {number}, а в value після попередніх чисел його немає. Групи "
@@ -857,12 +893,8 @@ def measure_number(value: str | None) -> float | None:
 
 
 # Група `(\d+)` бере ціле: у «1,8 мм» вона знайде «8». Дробова частина — загальний запис числа.
-_INTEGER_GROUP = "(\\d+)"
-_NUMBER_GROUP = "(\\d+(?:[.,]\\d+)?)"
-
-
 def _widen_number(pattern: str) -> str:
-    return pattern.replace(_INTEGER_GROUP, _NUMBER_GROUP)
+    return widen_number_groups(pattern)
 
 
 def _value_number(value: str) -> str | None:

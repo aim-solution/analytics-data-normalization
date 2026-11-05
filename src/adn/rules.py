@@ -99,6 +99,19 @@ _SLOT = re.compile(r"\{\}(?:\*(\d+(?:\.\d+)?))?")
 _NUMBER_TEXT = re.compile(r"^(?:\d+(?:[.,]\d+)?|[.,]\d+)$")  # «.75mm» — теж число
 
 
+# Група, що захоплює число (`(\d+)`, `(\d+(?:\.\d+)?)`, `(\d+[.,]?\d*)`…): лише цифри, десятковий
+# роздільник і квантори. Така група приводиться до повного числа з крапкою чи комою, інакше з «1,75мм»
+# група `(\d+(?:\.\d+)?)\s*мм` бере «75» — шматок числа, а не число.
+_NUMBER_PIECE = r"(?:\\d|\\\.|\[[.,\\]+\]|[.,?*+]|\(\?:(?:\\d|\\\.|\[[.,\\]+\]|[.,?*+])+\))"
+_NUMBER_CAPTURE = re.compile(rf"\((?!\?)\\d{_NUMBER_PIECE}*\)")
+NUMBER_GROUP = "(\\d+(?:[.,]\\d+)?)"
+
+
+def widen_number_groups(pattern: str) -> str:
+    """Кожна група-число патерна захоплює число повністю: цілу частину й дробову після «.» або «,»."""
+    return _NUMBER_CAPTURE.sub(lambda _m: NUMBER_GROUP, pattern)
+
+
 def is_template(value: str) -> bool:
     return VALUE_SLOT in value
 
@@ -237,6 +250,8 @@ def extract_values(texts: pl.Series, pattern: str, value: str) -> pl.Series:
 
     Шаблон, що в рядку дає кілька різних значень (різні збіги — різні числа), цей рядок не
     вирішує: значення неоднозначне."""
+    if is_template(value):
+        pattern = widen_number_groups(pattern)  # і для правил, збережених до цього розширення
     mask = match_mask(texts, pattern)
     if not is_template(value):
         return pl.select(pl.when(mask).then(pl.lit(value)).otherwise(None)).to_series()

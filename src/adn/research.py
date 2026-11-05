@@ -17,13 +17,21 @@ from collections.abc import Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlparse
 
 import polars as pl
 
 from adn.config import FieldSpec, MarketConfig
 from adn.engine import Catalog, ClipMode, Ledger, clip
 from adn.llm import LLMClient, ResearchFindings, ResearchSource
-from adn.parsing import checked_value, measure_format, measure_number, measure_unit, normalize_value
+from adn.parsing import (
+    checked_value,
+    measure_column,
+    measure_format,
+    measure_number,
+    measure_unit,
+    normalize_value,
+)
 from adn.prompts import (
     group_prompt,
     group_system,
@@ -34,51 +42,30 @@ from adn.prompts import (
 )
 from adn.rules import EMPTY_VALUE, PatternError, _atomic_write, _locked, _read_yaml, row_key
 from adn.schemas import GroupAnswer, ResearchAnswer, ResponseError, parse_answer
-from adn.tables import CatalogSheet
+from adn.tables import CatalogCell, CatalogSheet, CellState
 
 RESEARCH_FILE = "research.yml"
 CATALOG_SHEET = "Catalog"
 
-# Колонки аркуша Catalog. Видимі — для аналітика; редагується лише «значення».
+# Аркуш Catalog — довідник: рядок на групу, колонка на характеристику (див. catalog_sheet).
 SUBJECT_COLUMN = "товар"
-FIELD_COLUMN = "характеристика"
-VALUE_COLUMN = "значення"
-LOOKUP_COLUMN = "lookup"  # «група|характеристика»: за ним формула аркуша даних знаходить значення
-# Значення, яке ADN записав у «значення»: правка аналітика — це «значення», що від нього відрізняється.
+ROWS_COLUMN = "рядків"
+CONFIDENCE_COLUMN = "впевненість"
+SOURCE_COLUMN = "джерело"
+EXAMPLE_COLUMN = "приклад опису"
+GROUP_COLUMN = "adn_group"  # ключ групи: за ним формула аркуша даних знаходить рядок
+OPEN_COLUMN = "adn_open"  # характеристики групи, які аналітик може правити (через «|»)
+WRITTEN_PREFIX = (
+    "adn:"  # «adn:<колонка>» — що ADN записав у клітинку; правка — значення, що від нього відрізняється.
+)
 # Так Catalog, старіший за research.yml (збій, --fresh), не читається як правки.
-WRITTEN_COLUMN = "adn_value"
-ORIGIN_COLUMN = "origin"
-CATALOG_HEADER = [
-    SUBJECT_COLUMN,
-    FIELD_COLUMN,
-    VALUE_COLUMN,
-    "одиниця",
-    "впевненість",
-    "рядків",
-    "приклад опису",
-    "обґрунтування",
-    "джерело",
-    "посилання",
-    LOOKUP_COLUMN,
-    WRITTEN_COLUMN,
-    ORIGIN_COLUMN,
-]
-_HIDDEN = (LOOKUP_COLUMN, WRITTEN_COLUMN, ORIGIN_COLUMN)
-_WIDTHS = {
-    SUBJECT_COLUMN: 32,
-    FIELD_COLUMN: 16,
-    VALUE_COLUMN: 18,
-    "одиниця": 9,
-    "впевненість": 12,
-    "рядків": 8,
-    "приклад опису": 60,
-    "обґрунтування": 60,
-    "джерело": 28,
-    "посилання": 40,
-}
-_WRAP = ("приклад опису", "обґрунтування", "посилання")
+_CONFIDENCE = {"low": 0, "medium": 1, "high": 2}
+EXAMPLE_CHARS = 120
+DECIDED_SHOWN = 3  # скільки різних значень з тексту показати в сірій клітинці
 
-ROW_CHARS = 300  # скільки символів опису показати моделі й аналітикові
+# Скільки символів опису показати моделі й аналітикові: початок і кінець (ClipMode.ENDS) — митне
+# формулювання на початку, марка й виробник — у хвості.
+ROW_CHARS = 300
 GROUP_BATCH = 40  # описів в одному виклику групування
 EXISTING_SUBJECTS = 150  # скільки наявних груп показати моделі, щоб вона доповнювала їх
 MEMBER_EXAMPLES = 3  # описів групи в промпті пошуку
@@ -90,6 +77,10 @@ _NO_ANSWER = "модель не дала відповіді по цій хара
 _NOT_SEARCHABLE = "не досліджувалось: у рядках немає, за чим знайти товар (виробник, марка, модель)"
 _NOT_FOR_SUBJECT = "не досліджувалось: пошук за цим товаром не встановить цю характеристику"
 _NOT_YET = "ще не досліджено: вичерпано ліміт пошуків (--max-search)"
+_UNSETTLED = (
+    "parse не розібрав це значення в тексті (відповідь моделі не пройшла перевірку) — наступний parse "
+    "спитає знову; можна вписати значення"
+)
 
 
 def group_id(subject: str) -> str:
@@ -112,6 +103,10 @@ class ResearchReport:
     group_rows: dict[str, int] = field(default_factory=dict)  # група → рядків файлу
     open_fields: dict[str, list[str]] = field(default_factory=dict)  # група → невирішені поля
     examples: dict[str, str] = field(default_factory=dict)  # група → найчастіший опис
+    decided: dict[str, dict[str, list[str]]] = field(default_factory=dict)  # група → поле → значення з тексту
+    unsettled: dict[str, set[str]] = field(
+        default_factory=dict
+    )  # група → поля, які parse не вирішив у всіх її рядках
 
 
 class ResearchStore:
@@ -250,6 +245,7 @@ class OpenRow:
     count: int  # скільки рядків файлу має цей опис
     missing: tuple[str, ...]  # характеристики без значення
     decided: dict[str, str]  # уже вирішені характеристики
+    unsettled: tuple[str, ...] = ()  # з них parse не вирішив (не «значення немає»): спитає знову
 
 
 def _unresolved(ledger: Ledger, index: int) -> bool:
@@ -276,7 +272,10 @@ def open_rows(
         if not decided:
             skipped += 1
             continue
-        found.append(OpenRow(index, row_key(text), text, int(catalog.counts[index]), missing, decided))
+        unsettled = tuple(name for name in missing if not bool(finals[name].settled[index]))
+        found.append(
+            OpenRow(index, row_key(text), text, int(catalog.counts[index]), missing, decided, unsettled)
+        )
     found.sort(key=lambda row: -row.count)
     return found, skipped
 
@@ -315,7 +314,7 @@ def _assign(
     """Один виклик групування; повертає описи, яких модель не віднесла до жодної групи."""
     fields = [by_name[name] for name in dict.fromkeys(n for row in batch for n in row.missing)]
     listed = [
-        (number, clip(row.text, ROW_CHARS, mode=ClipMode.HEAD), row.decided, row.missing)
+        (number, clip(row.text, ROW_CHARS, mode=ClipMode.ENDS), row.decided, row.missing)
         for number, row in enumerate(batch, start=1)
     ]
     existing = store.subjects()[:EXISTING_SUBJECTS]
@@ -347,7 +346,7 @@ def _assign(
                 store.add_member(
                     subject,
                     row.key,
-                    clip(row.text, ROW_CHARS, mode=ClipMode.HEAD),
+                    clip(row.text, ROW_CHARS, mode=ClipMode.ENDS),
                     researchable=group.researchable,
                     fields=wanted,
                 )
@@ -392,7 +391,14 @@ def run_research(
         report.group_rows[gid] = sum(row.count for row in group_rows)
         missing = {name for row in group_rows for name in row.missing}
         report.open_fields[gid] = [spec.name for spec in specs if spec.name in missing]
-        report.examples[gid] = clip(group_rows[0].text, ROW_CHARS, mode=ClipMode.HEAD)
+        report.examples[gid] = clip(group_rows[0].text, ROW_CHARS, mode=ClipMode.ENDS)
+        known: dict[str, list[str]] = {}
+        for row in group_rows:
+            for name, value in row.decided.items():
+                if value and value != EMPTY_VALUE and value not in known.setdefault(name, []):
+                    known[name].append(value)
+        report.decided[gid] = known
+        report.unsettled[gid] = set.intersection(*(set(row.unsettled) for row in group_rows))
     report.groups = len(members)
     report.unsearchable = sum(1 for gid in members if not store.group(gid).get("researchable"))
 
@@ -421,7 +427,7 @@ def run_research(
         gid, wanted = job
         subject = str(store.group(gid).get("subject", ""))
         examples = [
-            (clip(row.text, ROW_CHARS, mode=ClipMode.HEAD), row.decided)
+            (clip(row.text, ROW_CHARS, mode=ClipMode.ENDS), row.decided)
             for row in decided_rows[gid][:MEMBER_EXAMPLES]
         ]
         findings = llm.research(system=system, prompt=research_prompt(subject, examples, wanted))
@@ -566,6 +572,11 @@ def _shown(value: str, spec: FieldSpec) -> str:
         return value
 
 
+def catalog_column(spec: FieldSpec) -> str:
+    """Колонка характеристики в Catalog — як на аркуші даних («товщина (мм)» для виміру)."""
+    return measure_column(spec) if spec.is_measure else spec.name
+
+
 def apply_catalog_edits(
     store: ResearchStore,
     rows: Sequence[dict[str, object]],
@@ -574,30 +585,37 @@ def apply_catalog_edits(
 ) -> int:
     """Правки аналітика в аркуші Catalog → research.yml (origin = analyst). Повертає кількість змін.
 
-    Правка стосується групи — тобто всіх її описів. Аналітик може й вписати значення, якого пошук
-    не дав. Правка, що не проходить структуру (немає в закритому переліку тощо), не береться; її
-    `lookup` дописується в `rejected`, щоб аналітик дізнався, що наступний запис Catalog її не збереже."""
-    by_name = {spec.name: spec for spec in specs}
+    Правка стосується групи — тобто всіх її описів. Читаються лише клітинки, які аналітик міг
+    правити (`adn_open`); значення, визначені з тексту, — ні. Аналітик може й вписати значення,
+    якого пошук не дав. Правка, що не проходить структуру (немає в закритому переліку тощо), не
+    береться; «група|характеристика» дописується в `rejected`, щоб аналітик дізнався, що наступний
+    запис Catalog її не збереже."""
+    by_name = {spec.name: spec for spec in specs if not spec.is_derived}
     changed = 0
     for row in rows:
-        lookup = str(row.get(LOOKUP_COLUMN) or "")
-        gid, _sep, field_name = lookup.partition("|")  # ключ групи — хеш без «|»; назва поля може його мати
-        spec = by_name.get(field_name)
-        if spec is None or gid not in store.groups:
+        gid = str(row.get(GROUP_COLUMN) or "")
+        if gid not in store.groups:
             continue
-        if WRITTEN_COLUMN in row and _same_cell(row.get(VALUE_COLUMN), row.get(WRITTEN_COLUMN)):
-            continue  # аналітик не змінював значення, яке ADN записав у цей Catalog
-        try:
-            value = value_of_cell(row.get(VALUE_COLUMN), spec)
-        except (ResponseError, PatternError):
-            if rejected is not None:
-                rejected.append(lookup)
-            continue
-        current = store.entry(gid, field_name) or {}
-        stored = str(current.get("value", EMPTY_VALUE))
-        # Порівняння з тим, як записане значення читається з клітинки: інакше «100 мм» без однозначної
-        # одиниці в hint читається як «100» і кожен запуск вважав би це правкою аналітика.
-        if value != stored and value != _shown(stored, spec):
+        for field_name in str(row.get(OPEN_COLUMN) or "").split("|"):
+            spec = by_name.get(field_name)
+            if spec is None:
+                continue
+            column = catalog_column(spec)
+            written = f"{WRITTEN_PREFIX}{column}"
+            if column not in row or written not in row or _same_cell(row.get(column), row.get(written)):
+                continue  # аналітик не змінював значення, яке ADN записав у цей Catalog
+            try:
+                value = value_of_cell(row.get(column), spec)
+            except (ResponseError, PatternError):
+                if rejected is not None:
+                    rejected.append(f"{gid}|{field_name}")
+                continue
+            current = store.entry(gid, field_name) or {}
+            stored = str(current.get("value", EMPTY_VALUE))
+            # Порівняння з тим, як записане значення читається з клітинки: інакше «100 мм» без однозначної
+            # одиниці в hint читається як «100» і кожен запуск вважав би це правкою аналітика.
+            if value == stored or value == _shown(stored, spec):
+                continue
             store.set(
                 gid,
                 field_name,
@@ -631,56 +649,131 @@ def _same_cell(value: object, written: object) -> bool:
 def catalog_sheet(
     store: ResearchStore, specs: Sequence[FieldSpec], report: ResearchReport | None
 ) -> CatalogSheet:
-    """Аркуш Catalog: рядок на групу × невирішену характеристику — за порядком полів, потім за розміром.
+    """Аркуш Catalog — довідник: рядок на групу товарів, колонка на характеристику (порядок конфігу).
 
-    Порожнє значення теж має рядок: аналітик бачить, чому його немає, і може вписати власне."""
-    by_name = {spec.name: spec for spec in specs if not spec.is_derived}
-    order = {name: position for position, name in enumerate(by_name)}
-    rows: list[list[object]] = []
-    keys: list[tuple[int, int, str]] = []
-    if report is not None:
-        for gid, open_fields in report.open_fields.items():
-            group = store.group(gid)
-            for name in open_fields:
-                spec = by_name.get(name)
-                if spec is None:
-                    continue
-                entry = store.entry(gid, name)
-                value = str(entry.get("value", EMPTY_VALUE)) if entry else EMPTY_VALUE
-                basis = str(entry.get("basis", "")) if entry else _why_empty(group, name)
-                sources = (entry.get("sources") or []) if entry else []
-                cell = cell_of(value, spec)
-                rows.append(
-                    [
-                        str(group.get("subject", "")),
-                        name,
-                        cell,
-                        measure_unit(spec) if spec.is_measure else "",
-                        str(entry.get("confidence", "")) if entry else "",
-                        report.group_rows.get(gid, 0),
-                        report.examples.get(gid, ""),
-                        basis,
-                        "; ".join(str(s.get("title", "")) for s in sources if isinstance(s, dict)),
-                        "\n".join(str(s.get("url", "")) for s in sources if isinstance(s, dict)),
-                        f"{gid}|{name}",
-                        cell,
-                        str(entry.get("origin", "model")) if entry else "",
-                    ]
+    Клітинка відкритої характеристики (rules її не дали) — значення Researcher (жовта), правка
+    аналітика (зелена) або порожня з поясненням у коментарі; її можна правити. Характеристика, яку
+    визначено з тексту рядків групи, — сіра, лише для перегляду. Похідних полів (`from`) тут немає:
+    їх обчислює parse з джерела. Рядки — найбільші групи першими."""
+    base = [spec for spec in specs if not spec.is_derived]
+    columns = {spec.name: catalog_column(spec) for spec in base}
+    header = [
+        SUBJECT_COLUMN,
+        ROWS_COLUMN,
+        *columns.values(),
+        CONFIDENCE_COLUMN,
+        SOURCE_COLUMN,
+        EXAMPLE_COLUMN,
+        GROUP_COLUMN,
+        OPEN_COLUMN,
+        *(f"{WRITTEN_PREFIX}{column}" for column in columns.values()),
+    ]
+    lines: list[tuple[tuple[int, str], list[CatalogCell]]] = []
+    for gid, open_fields in (report.open_fields if report is not None else {}).items():
+        group = store.group(gid)
+        subject = str(group.get("subject", ""))
+        decided = report.decided.get(gid, {}) if report is not None else {}
+        cells: list[CatalogCell] = []
+        written: list[object] = []
+        editable: list[str] = []
+        confidences: list[str] = []
+        sources: dict[str, str] = {}
+        for spec in base:
+            if spec.name not in open_fields:
+                cells.append(CatalogCell(_decided_cell(decided.get(spec.name, []), spec), CellState.DECIDED))
+                written.append(None)
+                continue
+            editable.append(spec.name)
+            entry = store.entry(gid, spec.name)
+            value = str(entry.get("value", EMPTY_VALUE)) if entry else EMPTY_VALUE
+            unsettled = report is not None and spec.name in report.unsettled.get(gid, set())
+            if entry is None:
+                cell = CatalogCell(
+                    None, CellState.OPEN, _UNSETTLED if unsettled else _why_empty(group, spec.name)
                 )
-                keys.append((order[name], -report.group_rows.get(gid, 0), str(group.get("subject", ""))))
-    ordered = [row for _key, row in sorted(zip(keys, rows, strict=True), key=lambda pair: pair[0])]
-    choices = {spec.name: spec.values for spec in by_name.values() if spec.is_closed}
+            elif value == EMPTY_VALUE:
+                cell = CatalogCell(None, CellState.OPEN, str(entry.get("basis", "")))
+            else:
+                confidence = str(entry.get("confidence", ""))
+                analyst = entry.get("origin") == "analyst"
+                if confidence and not analyst:
+                    confidences.append(confidence)
+                note = " · ".join(
+                    p for p in ("аналітик" if analyst else confidence, str(entry.get("basis", ""))) if p
+                )
+                cell = CatalogCell(
+                    cell_of(value, spec), CellState.ANALYST if analyst else CellState.RESEARCH, note
+                )
+            for source in (entry.get("sources") or []) if entry else []:
+                if isinstance(source, dict) and source.get("url"):
+                    sources.setdefault(str(source["url"]), str(source.get("title") or ""))
+            others = decided.get(spec.name)
+            if others:  # частина рядків групи має значення з тексту — аналітик бачить яке
+                shown = "; ".join(others[:DECIDED_SHOWN])
+                cell = CatalogCell(
+                    cell.value, cell.state, f"{cell.note}\nз тексту в інших рядках: {shown}".strip()
+                )
+            cells.append(cell)
+            written.append(cell.value)
+        rows = report.group_rows.get(gid, 0) if report is not None else 0
+        full = report.examples.get(gid, "") if report is not None else ""
+        line = [
+            CatalogCell(subject),
+            CatalogCell(rows),
+            *cells,
+            CatalogCell(min(confidences, key=lambda c: _CONFIDENCE.get(c, 0)) if confidences else None),
+            _source_cell(sources),
+            CatalogCell(clip(full, EXAMPLE_CHARS, mode=ClipMode.ENDS), CellState.PLAIN, full),
+            CatalogCell(gid),
+            CatalogCell("|".join(editable)),
+            *(CatalogCell(value) for value in written),
+        ]
+        lines.append(((-rows, subject), line))
+    widths: dict[str, float] = {
+        SUBJECT_COLUMN: 30,
+        ROWS_COLUMN: 7,
+        CONFIDENCE_COLUMN: 11,
+        SOURCE_COLUMN: 24,
+        EXAMPLE_COLUMN: 50,
+    }
+    for column in columns.values():
+        widths[column] = min(max(len(column) + 2, 12), 18)
     return CatalogSheet(
-        header=CATALOG_HEADER,
-        rows=ordered,
-        hidden=_HIDDEN,
-        editable=VALUE_COLUMN,
-        lookup=LOOKUP_COLUMN,
-        field_column=FIELD_COLUMN,
-        choices=choices,
-        widths=_WIDTHS,
-        wrap=_WRAP,
+        header=header,
+        rows=[line for _key, line in sorted(lines, key=lambda pair: pair[0])],
+        key=GROUP_COLUMN,
+        fields=columns,
+        hidden=[
+            name for name in header if name in (GROUP_COLUMN, OPEN_COLUMN) or name.startswith(WRITTEN_PREFIX)
+        ],
+        choices={columns[spec.name]: spec.values for spec in base if spec.is_closed},
+        widths=widths,
     )
+
+
+def _decided_cell(values: Sequence[str], spec: FieldSpec) -> object:
+    """Значення з тексту для сірої клітинки: одне — як у колонці даних (число виміру), кілька — через «; »."""
+    if len(values) == 1:
+        return cell_of(values[0], spec)
+    if not values:
+        return None
+    shown = "; ".join(
+        _fmt(c) if isinstance(c, float) else str(c)
+        for c in (cell_of(v, spec) for v in values[:DECIDED_SHOWN])
+    )
+    return shown + ("; …" if len(values) > DECIDED_SHOWN else "")
+
+
+def _source_cell(sources: dict[str, str]) -> CatalogCell:
+    """Перше джерело групи — посиланням (назва сайту), решта — у коментарі."""
+    if not sources:
+        return CatalogCell(None)
+    url, title = next(iter(sources.items()))
+    label = (title or urlparse(url).netloc.removeprefix("www.")) + (
+        f" +{len(sources) - 1}" if len(sources) > 1 else ""
+    )
+    note = "\n".join(f"{t or urlparse(u).netloc} — {u}" for u, t in sources.items())
+    return CatalogCell(label, CellState.PLAIN, note, link=url)
 
 
 def _why_empty(group: dict[str, object], field_name: str) -> str:
