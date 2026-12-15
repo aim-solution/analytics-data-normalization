@@ -26,3 +26,6 @@ data/output/*
 temp/
 
 AIM_Data_TIM_2024_01-12.xlsx
+/dist/
+/build/
+*.spec
