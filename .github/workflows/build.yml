@@ -6,7 +6,21 @@ on:
   workflow_dispatch:
 
 jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-14, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - run: uv run --extra dev pytest
+
   build:
+    needs: test
     strategy:
       fail-fast: false
       matrix:
@@ -29,7 +43,12 @@ jobs:
       - name: Build
         run: ./scripts/build.sh
       - name: Smoke test
-        run: ${{ matrix.binary }} --version
+        run: |
+          ${{ matrix.binary }} --version
+          # Cyrillic in a redirected --help and in .env must not crash (Windows code pages)
+          printf '# Ukrainian: Теплоізоляція\nLLM_PROVIDER=vertex\n' > .env
+          ${{ matrix.binary }} pdv filter --help > help.txt
+          grep -q "Відсіює" help.txt
       - name: Rename
         run: mv ${{ matrix.binary }} ${{ matrix.asset }}
       - uses: actions/upload-artifact@v4
