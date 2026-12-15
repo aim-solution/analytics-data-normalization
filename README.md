@@ -158,6 +158,46 @@ The final columns depend only on these files, so the same files always give the 
 After changing how text is normalized, ADN warns about saved exact matches that no longer
 find their row. Re-run those projects with `--fresh`.
 
+## Standalone build (no Python needed)
+
+Analysts do not need Python or `pip`. A GitHub Actions workflow (`.github/workflows/build.yml`) builds
+single-file executables for **macOS Apple Silicon** and **Windows x64**.
+
+**Publishing a build** (maintainer): push a version tag, e.g. `git tag v0.4.0 && git push origin v0.4.0`.
+The binaries appear on the repo's Releases page as `adn-macos-arm64` and `adn-windows-x64.exe`.
+To test without releasing, run the workflow manually (Actions → build → Run workflow) and
+download the artifacts from the run.
+
+**Running it** (analyst):
+
+1. Make a working folder and put the binary in it. Rename it to `adn` (macOS) or `adn.exe` (Windows).
+2. In the same folder create `.env` (the template is `.env.example` in the repo):
+
+   ```ini
+   # Vertex AI (default)           # or Gemini API
+   LLM_PROVIDER=vertex             LLM_PROVIDER=gemini
+   GOOGLE_CLOUD_PROJECT=my-project GEMINI_API_KEY=...
+   ```
+
+   For Vertex, run `gcloud auth application-default login` once. All other `.env.example` settings are optional.
+3. Put the config and input xlsx in the folder (or under `data/input/`) and run from that folder:
+
+   ```bash
+   # macOS
+   chmod +x adn
+   xattr -d com.apple.quarantine adn      # once, if macOS blocks the downloaded file
+   ./adn pdv filter my-project -c market.config.yaml -f data.xlsx
+
+   # Windows (PowerShell)
+   .\adn.exe pdv filter my-project -c market.config.yaml -f data.xlsx
+   ```
+
+`.env` is read from the **current directory**, and results are written to `data/output/<project>/` there,
+so always start `adn` from the working folder. A variable set in the shell overrides `.env`.
+The builds are unsigned: Windows SmartScreen may warn ("More info → Run anyway").
+
+Local build for the current platform: `./scripts/build.sh` → `dist/adn`.
+
 ## Development
 
 ```bash
