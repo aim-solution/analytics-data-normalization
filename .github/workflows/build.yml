@@ -1,3 +1,5 @@
+# Runner images are pinned (not -latest) so a build does not change without a commit.
+
 name: build
 
 on:
@@ -10,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
+        os: [macos-15, windows-2025]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -25,10 +27,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-latest          # Apple Silicon
+          - os: macos-15          # Apple Silicon
             asset: adn-macos-arm64
             binary: dist/adn
-          - os: windows-latest
+          - os: windows-2025
             asset: adn-windows-x64.exe
             binary: dist/adn.exe
     runs-on: ${{ matrix.os }}
