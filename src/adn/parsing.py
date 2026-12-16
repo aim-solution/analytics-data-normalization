@@ -89,6 +89,7 @@ class ParseResult:
     stats: list[FieldStats]
     research_cells: list[LookupCells] = field(default_factory=list)
     research: ResearchReport | None = None
+    unfilled: int = 0  # рядків у розборі, де лишилась порожня характеристика (не похідна)
 
 
 _NULL_RECHECK = (
@@ -289,7 +290,7 @@ def parse_fields(
             base,
             store,
             options.max_search,
-            allow_llm=options.research and options.max_calls > 0,
+            allow_llm=options.research,
             held=held,
         )
 
@@ -331,6 +332,20 @@ def parse_fields(
         stats=stats,
         research_cells=cells,
         research=report,
+        unfilled=_unfilled(catalog, resolved, held),
+    )
+
+
+def _unfilled(
+    catalog: Catalog, resolved: dict[str, list[str | None]], held: dict[str, set[str]]
+) -> int:
+    """Рядків файлу, де хоч одна характеристика порожня й не чекає review (є що досліджувати)."""
+    keys = row_keys(catalog.texts).to_list()
+    counts = catalog.counts.to_list()
+    return sum(
+        count
+        for index, (key, count) in enumerate(zip(keys, counts, strict=True))
+        if any(values[index] is None and key not in held.get(name, ()) for name, values in resolved.items())
     )
 
 

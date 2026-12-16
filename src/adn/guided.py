@@ -16,6 +16,8 @@ from rich.table import Table
 from adn import __version__, dialogs, onboarding
 from adn.config import ConfigError, load_config
 from adn.dialogs import Option
+from adn.prompts import SEARCH_QUERIES
+from adn.research import RESEARCH_FILE
 from adn.steps import StepResult
 from adn.tables import TableError, peek_columns, resolve_column, sheet_names
 from adn.ui import console, fail, n
@@ -204,11 +206,18 @@ def run_guided(max_calls: int) -> None:
     out_dir = root / "data" / "output" / project
     fresh = False
     if any(out_dir.glob("*.yml")):
+        researched = (out_dir / RESEARCH_FILE).is_file()
         fresh = dialogs.confirm(
             "Почати проєкт з нуля?",
             default=False,
             note=f"Проєкт «{project}» має збережені рішення. «Ні» — продовжити з них (швидше й дешевше); "
-            "«Так» — скинути їх.",
+            "«Так» — скинути їх"
+            + (
+                ", разом із групами й правками в аркуші Catalog (копія результату лишиться)"
+                if researched
+                else ""
+            )
+            + ".",
         )
     result_file = Path("data/output") / project / f"{project}_result.xlsx"
 
@@ -218,6 +227,12 @@ def run_guided(max_calls: int) -> None:
     )
     if not dialogs.confirm("Запустити?"):
         raise typer.Exit(0)
+    # Перший крок перепише результат з вихідного файла: правки в Catalog — спершу в research.yml.
+    edits, backup = cli._keep_result_edits(project, config_path, result_file)
+    if backup is not None:
+        dialogs.done("Попередній результат", backup.name)
+    if edits:
+        dialogs.done("Правки з Catalog", f"{n(edits)} збережено")
 
     # 4. Кроки: перший читає вихідний файл і пише результат, наступні доповнюють результат
     current = {"stage": ""}
@@ -253,7 +268,9 @@ def run_guided(max_calls: int) -> None:
         ):
             cli._run_review(project, approve_all=False)
             stage("parse (застосування рішень)")
-            cli._run_parse(project, config_path, result_file, None, None, 0, False, source)
+            outcome = cli._run_parse(project, config_path, result_file, None, None, 0, False, source)
+        if outcome.unfilled:
+            _research(project, config_path, result_file, source, outcome.unfilled, stage)
     except typer.Exit as exc:
         if exc.exit_code:
             console.print(
@@ -262,14 +279,63 @@ def run_guided(max_calls: int) -> None:
             )
         raise
 
+    catalog = (Path("data/output") / project / RESEARCH_FILE).is_file()
     console.print(
         Panel.fit(
             f"[bold]Результат[/]  {result_file.as_posix()}\n"
-            "[dim]Продовжити чи повторити: adn run — збережені рішення підхопляться.[/]",
+            + (
+                "[dim]Аркуш Catalog: правте значення там — наступний adn run їх збереже "
+                "й перенесе в дані.[/]\n"
+                if catalog
+                else ""
+            )
+            + "[dim]Продовжити чи повторити: adn run — збережені рішення підхопляться.[/]",
             title="[bold green]Готово[/]",
             border_style="green",
             padding=(0, 2),
         )
+    )
+
+
+def _research(
+    project: str, config_path: Path, result_file: Path, source: Source, unfilled: int, stage
+) -> None:
+    """Необов'язковий крок: групи незаповненого (виклики моделі), потім — пошук за окремою згодою.
+
+    Поля заново не питаються (--max-calls 0): від повтору parse аналітик уже відмовився чи
+    він не дав прогресу. Пропозиції, що чекають review, не досліджуються."""
+    from adn import cli
+
+    if not dialogs.confirm(
+        "Дослідити незаповнені характеристики?",
+        default=False,
+        note=f"{n(unfilled)} рядків мають порожні характеристики. ADN згрупує їх за товаром на аркуші "
+        "Catalog (кілька викликів моделі, без пошуку в інтернеті) і покаже, скільки коштуватиме пошук.",
+    ):
+        return
+    stage("research: групи")
+    grouped = cli._run_parse(project, config_path, result_file, None, None, 0, False, source, True, 0)
+    if not grouped.searchable:
+        console.print("[dim]Груп, які може доповнити пошук, немає: Catalog можна заповнити вручну.[/]")
+        return
+    limit = SEARCH_QUERIES * grouped.searchable
+    note = _search_note(grouped.searchable, limit)
+    if not dialogs.confirm("Шукати значення в Google?", default=False, note=note):
+        console.print("[dim]Без пошуку: групи вже на аркуші Catalog, значення можна вписати вручну.[/]")
+        return
+    stage("research: пошук")
+    cli._run_parse(project, config_path, result_file, None, None, 0, False, source, True, limit)
+
+
+def _search_note(groups: int, limit: int) -> str:
+    from adn import cli
+
+    price = cli._search_price()
+    cost = f" ≈ ${limit * price / 1000:.2f}" if price else " (ціну не задано: LLM_PRICE_SEARCH_1K у .env)"
+    return (
+        f"Груп, які може доповнити пошук: {n(groups)}. До {n(limit)} запитів Google{cost}; "
+        "безкоштовна місячна квота Google в оцінці не врахована. Знайдене — жовте, з джерелами "
+        "в аркуші Catalog; перевірте його перед використанням."
     )
 
 

@@ -100,6 +100,7 @@ class ResearchReport:
     empty: int = 0  # характеристик без значення (модель не знайшла основи)
     failed: int = 0  # груп, де структуру відповіді не вдалося отримати
     budget_hit: bool = False  # пошук зупинено лімітом --max-search
+    queued: int = 0  # груп, які пошук може доповнити (досліджувані, з відкритими полями без значення)
     group_rows: dict[str, int] = field(default_factory=dict)  # група → рядків файлу
     open_fields: dict[str, list[str]] = field(default_factory=dict)  # група → невирішені поля
     examples: dict[str, str] = field(default_factory=dict)  # група → найчастіший опис
@@ -429,6 +430,7 @@ def run_research(
         ]
         if wanted:
             queue.append((gid, wanted))
+    report.queued = len(queue)
     if not allow_llm or max_search <= 0 or not queue:
         report.budget_hit = bool(queue) and allow_llm
         return report

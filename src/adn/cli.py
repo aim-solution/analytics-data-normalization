@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import shutil
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Annotated
@@ -288,6 +289,33 @@ def _llm(command: str) -> LLMClient:
     return create_client(load_llm_settings().for_command(command))
 
 
+def _search_price() -> float | None:
+    """Ціна 1000 запитів Google з .env (LLM_PRICE_SEARCH_1K) для оцінки; None — не задано."""
+    try:
+        return load_llm_settings().price_search_1k
+    except Exception:  # оцінка не має зупиняти роботу: без ціни показуємо лише кількість
+        return None
+
+
+def _keep_result_edits(project: str, config: Path, result: Path) -> tuple[int, Path | None]:
+    """adn run перед новим прогоном: перший крок перепише результат з вихідного файла.
+
+    Правки аналітика з аркуша Catalog — у research.yml, а сам результат — копією поруч
+    (`<назва>.prev.xlsx`). Повертає кількість правок і шлях копії (None — результату ще немає)."""
+    if not result.is_file():
+        return 0, None
+    backup = result.with_name(f"{result.stem}.prev{result.suffix}")
+    try:
+        shutil.copy2(result, backup)
+        market = load_config(config, require_fields=True)
+        research = ResearchStore(_out_dir(project) / RESEARCH_FILE).load()
+        return _catalog_edits([result], research, market), backup
+    except OSError as exc:
+        raise _fail_exit(TableError(f"Не вдалося зберегти копію {result.name}: {exc}")) from exc
+    except (ConfigError, TableError, PatternError) as exc:
+        raise _fail_exit(exc, f"Попередній результат збережено: {backup}.") from exc
+
+
 def _options(max_calls: int, source: Source, market: MarketConfig) -> LoopOptions:
     return LoopOptions(
         max_calls=max_calls,
@@ -486,7 +514,10 @@ def _run_parse(
         )
     console.print(f"\n[bold green]Готово.[/]\n  файл:    {destination}\n  патерни: {patterns.path}")
     return StepResult(
-        unfinished=sum(s.undecided for s in result.stats), pending=len(pending)
+        unfinished=sum(s.undecided for s in result.stats),
+        pending=len(pending),
+        unfilled=result.unfilled,
+        searchable=result.research.queued if result.research is not None else 0,
     )
 
 

@@ -631,3 +631,39 @@ def test_group_with_every_row_waiting_for_review_is_not_searched(tmp_path: Path)
     )
     assert llm.research_prompts == []  # платний пошук не витрачено на те, що вирішує аналітик
     assert result.frame["густина (кг/м³)"].to_list() == [None, None, None]
+
+
+def test_research_alone_does_not_ask_fields_again(tmp_path: Path) -> None:
+    """max_calls=0 + research: групування (і пошук) без повторних питань про поля — для adn run,
+    де аналітик уже відмовився від повтору parse."""
+    first = parse_fields(
+        pl.DataFrame({COLUMN: ROWS}),
+        COLUMN,
+        MarketConfig.model_validate(CONFIG),
+        FakeLLM(answers, by_system=True),
+        ValuePatterns(tmp_path / "patterns.yml"),
+        LoopOptions(),
+        marks=RowMarks(tmp_path / "rows.yml"),
+    )
+    assert first.unfilled == 3 and first.research is None  # густини в описах немає
+
+    def grouping_only(row: str, prompt: str, system: str) -> dict:
+        assert "ROWS TO GROUP" in prompt, "поля не мають питатись повторно"
+        return grouping(prompt)
+
+    llm = FakeLLM(grouping_only, by_system=True)  # researcher=None: пошук упав би
+    store = ResearchStore(tmp_path / "research.yml").load()
+    grouped = parse_fields(
+        pl.DataFrame({COLUMN: ROWS}),
+        COLUMN,
+        MarketConfig.model_validate(CONFIG),
+        llm,
+        ValuePatterns(tmp_path / "patterns.yml").load(),
+        LoopOptions(max_calls=0, research=True, max_search=0),
+        marks=RowMarks(tmp_path / "rows.yml").load(),
+        research=store,
+    )
+    report = grouped.research
+    assert report is not None and report.groups == 2 and report.searched == 0
+    assert report.queued == 1  # IZOVAT можна шукати; скловата без марки — ні
+    assert llm.research_prompts == [] and grouped.unfilled == 3

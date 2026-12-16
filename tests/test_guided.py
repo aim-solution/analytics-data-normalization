@@ -72,6 +72,8 @@ class Calls:
                 "output": output,
                 "max_calls": rest[0],
                 "fresh": rest[1],
+                "research": rest[3] if len(rest) > 3 else False,
+                "max_search": rest[4] if len(rest) > 4 else 0,
             }
             self.log.append((name, entry))
             return queue.pop(0) if queue else StepResult()
@@ -323,3 +325,91 @@ def test_run_in_prepared_folder_does_not_restore_deleted_examples(
     (work / "data" / "input" / "raw.xlsx").unlink()
     invoke(["3"])
     assert not (work / "configs" / "examples").exists()
+
+
+# ── дослідження (Catalog) ─────────────────────────────────────────────────────────────────
+
+
+def test_research_is_not_offered_when_nothing_is_empty(work: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = Calls(monkeypatch, parse=[StepResult(unfilled=0)])
+    result = invoke(["1", "1", "", "y"])
+    assert result.exit_code == 0, result.output
+    assert "Дослідити" not in result.output and calls.order == ["filter", "parse"]
+
+
+def test_research_is_declined_by_default(work: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = Calls(monkeypatch, parse=[StepResult(unfilled=3)])
+    result = invoke(["1", "1", "", "y", ""])  # Enter на «Дослідити?» — типова відповідь «Ні»
+    assert result.exit_code == 0, result.output
+    assert "Дослідити" in result.output and calls.order == ["filter", "parse"]
+
+
+def test_research_groups_first_and_searches_only_after_second_consent(
+    work: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cli, "_search_price", lambda: 14.0)
+    calls = Calls(monkeypatch, parse=[StepResult(unfilled=3), StepResult(searchable=4), StepResult()])
+    result = invoke(["1", "1", "", "y", "y", "y"])
+    assert result.exit_code == 0, result.output
+    assert calls.order == ["filter", "parse", "parse", "parse"]
+    groups, search = calls.log[2][1], calls.log[3][1]
+    # поля заново не питаються; спершу групи без пошуку, потім пошук у межах оцінки
+    assert (groups["max_calls"], groups["research"], groups["max_search"]) == (0, True, 0)
+    assert (search["max_calls"], search["research"], search["max_search"]) == (0, True, 8)
+    assert "До 8 запитів Google ≈ $0.11" in result.output
+
+
+def test_search_can_be_declined_after_grouping(work: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cli, "_search_price", lambda: None)
+    calls = Calls(monkeypatch, parse=[StepResult(unfilled=3), StepResult(searchable=2)])
+    result = invoke(["1", "1", "", "y", "y", ""])
+    assert result.exit_code == 0, result.output
+    assert calls.order == ["filter", "parse", "parse"]
+    assert "ціну не задано" in result.output
+
+
+def test_review_comes_before_research(work: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = Calls(monkeypatch, parse=[StepResult(pending=1, unfilled=3), StepResult(unfilled=2)])
+    result = invoke(["1", "1", "", "y", "y", ""])
+    assert result.exit_code == 0, result.output
+    assert calls.order == ["filter", "parse", "review", "parse"]
+    assert "2 рядків мають порожні" in result.output  # підсумок — після застосування review
+
+
+def test_catalog_edit_survives_the_next_run(work: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Повний цикл на справжньому рушії: пошук → правка в Catalog → новий adn run → правка на місці."""
+    from openpyxl import load_workbook
+    from test_research import CONFIG as RESEARCH_CONFIG
+    from test_research import ROWS, answers, found
+
+    (work / "configs" / "market.config.yaml").write_text(
+        yaml.safe_dump(RESEARCH_CONFIG, allow_unicode=True), encoding="utf-8"
+    )
+    write_table(pl.DataFrame({"id": [1, 2, 3], PDV_COLUMN: ROWS}), work / "data" / "input" / "raw.xlsx")
+
+    def filter_llm(row: str, prompt: str) -> dict:
+        return {"include_pattern": "Плита" if "Плита" in row else "Вата", "exclude_pattern": None}
+
+    def llm(command: str) -> FakeLLM:
+        if command == "filter":
+            return FakeLLM(filter_llm)
+        return FakeLLM(answers, by_system=True, researcher=found)
+
+    monkeypatch.setattr(cli, "_llm", llm)
+    monkeypatch.setattr(cli, "_search_price", lambda: None)
+    first = invoke(["1", "1", "", "y", "y", "y"])  # запуск, дослідити, шукати
+    assert first.exit_code == 0, first.output
+    result = work / "data" / "output" / "raw" / "raw_result.xlsx"
+    assert read_table(result)["густина (кг/м³)"].to_list() == [110.0, 110.0, None]
+
+    book = load_workbook(result)
+    catalog = book["Catalog"]
+    header = [c.value for c in catalog[1]]
+    catalog.cell(2, header.index("густина (кг/м³)") + 1).value = 95  # аналітик виправляє групу
+    book.save(result)
+
+    second = invoke(["1", "1", "", "n", "y", ""])  # продовжити проєкт, запуск, не досліджувати
+    assert second.exit_code == 0, second.output
+    assert "Правки з Catalog" in second.output
+    assert read_table(result)["густина (кг/м³)"].to_list() == [95.0, 95.0, None]
+    assert (result.parent / "raw_result.prev.xlsx").is_file()
