@@ -711,3 +711,53 @@ def test_research_value_that_no_longer_fits_the_config_is_dropped(
     assert changed.frame[changed.frame.columns[1]].to_list() == [None, None]
     assert changed.stats[0].dropped  # аналітик бачить, що прибрано
     assert ResearchStore(store.path).load().value(gid, field) is None  # група знову відкрита
+
+
+def test_customs_split_rows_share_a_group_and_rows_out_of_scope_stay_out(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Митні декларації: split → parse --research. Товари з різними артикулами — одна група;
+    рядок include=false не групується й не отримує значення."""
+    monkeypatch.chdir(tmp_path)
+    config = tmp_path / "c.yaml"
+    config.write_text(yaml.safe_dump(CONFIG, allow_unicode=True), encoding="utf-8")
+    rows = [
+        "Плита Izovat Fasad 10 SW арт. 100234 - 10 М3; Плита Izovat Fasad 10 SW арт. 100777 - 12 М3",
+        "Плита Izovat Fasad 10 SW арт. 555001 - 5 М3",
+        "Вата скло GW без марки - 3 М3",
+        "Послуги доставки - 1 ШТ",
+    ]
+    source = tmp_path / "d.xlsx"
+    write_table(
+        pl.DataFrame(
+            {"CCD_SD_TXT": rows, "GRN": [100.0, 50.0, 30.0, 5.0], "include": [True, True, True, False]}
+        ),
+        source,
+    )
+
+    def split_llm(row: str, prompt: str) -> dict:
+        items = [
+            {"start": "Плита Izovat Fasad 10 SW арт. 100234", "quantity": 10, "unit": "м3", "target": True},
+            {"start": "Плита Izovat Fasad 10 SW арт. 100777", "quantity": 12, "unit": "м3", "target": True},
+        ]
+        return {"items": items}
+
+    def llm(command: str) -> FakeLLM:
+        return FakeLLM(split_llm) if command == "split" else FakeLLM(answers, by_system=True, researcher=found)
+
+    monkeypatch.setattr(cli, "_llm", llm)
+    base = ["-c", str(config), "-f", str(source)]
+    assert CliRunner().invoke(cli.app, ["customs", "split", "p", *base]).exit_code == 0
+    parse = ["customs", "parse", "p", *base, "--research", "--max-search", "5"]
+    result = CliRunner().invoke(cli.app, parse)
+    assert result.exit_code == 0, result.output
+
+    data = read_table(source)
+    izovat = group_id("IZOVAT Fasad 10")
+    assert data["adn_group"].to_list() == [izovat, izovat, izovat, group_id("скловата без марки"), None]
+    assert data["густина (кг/м³)"].to_list() == [110, 110, 110, None, None]
+    catalog = load_workbook(source)["Catalog"]
+    assert [[c.value for c in row][:2] for row in catalog.iter_rows(min_row=2)] == [
+        ["IZOVAT Fasad 10", 3],
+        ["скловата без марки", 1],
+    ]
