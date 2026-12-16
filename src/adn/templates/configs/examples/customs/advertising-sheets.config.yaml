@@ -1,8 +1,6 @@
-# Приклад конфігу ринку для митних декларацій (колонка CCD_SD_TXT).
-#
-# adn customs filter  advertising-sheets --config examples/advertising-sheets.customs.config.yaml --file data/input/<файл>.xlsx
-# adn customs split   advertising-sheets --config examples/advertising-sheets.customs.config.yaml --file data/input/<файл>.xlsx
-# adn customs parse   advertising-sheets --config examples/advertising-sheets.customs.config.yaml --file data/input/<файл>.xlsx
+# Приклад конфігу для джерела «Митні декларації». Листові матеріали для реклами та оздоблення: виміри (товщина, кг, м²), закритий тип.
+# Скопіюйте у configs/, змініть під свій ринок і запускайте `adn run`.
+# Формат і поради: docs/config-guide.md. Перевірка файлу: adn check-config <файл>.
 
 name: Листові матеріали для реклами та оздоблення
 

@@ -81,6 +81,37 @@ are dropped on the next `parse`.
 
 The more specific the `description`, the better the results. Working examples live in [`src/adn/templates/configs/`](src/adn/templates/configs/) and are copied to `configs/examples/` by `adn init`.
 
+## Guided mode (`adn run`)
+
+For analysts who do not want to compose commands. `adn run` asks for the input file (from `data/input/`),
+the config (from `configs/`) and a project name, detects the source (VAT register or customs) from the
+column headers, and runs `filter` → (`split`) → `parse` in order. Before the first step it checks the
+LLM access (see [Setup checks](#setup-checks)), and at the end it offers `review` if the model made
+proposals that were not accepted automatically.
+
+- The input file is never modified: the table is written to `data/output/<project>/<project>_result.xlsx`.
+- Steps that end with rows left undecided (call budget, failures) offer to run again; the run stops
+  when a repeat makes no progress.
+- Re-running with the same project name continues from the saved decisions; "start from scratch"
+  resets them after confirmation.
+- Only the first sheet of a workbook is processed (the name is shown).
+
+The direct commands below stay available for scripting and fine control.
+
+## Setup checks
+
+| Command | What it does |
+|---|---|
+| `adn init [folder]` | Creates `configs/` (with examples), `data/input`, `data/output`, `docs/` and `.env`. Never overwrites existing files. |
+| `adn setup` | Asks for the provider (Vertex AI project or Gemini API key), writes `.env`, verifies access. |
+| `adn doctor [--offline]` | Reports folders, `.env` values, Google Cloud sign-in and a minimal live request (tens of tokens). |
+| `adn check-config <file>` | Validates a market config and shows how ADN reads it (use it on AI-drafted configs). |
+
+`adn run` repairs what it can on the way: it fills in a missing `.env` value, offers to run
+`gcloud auth application-default login` (or tells where to install gcloud, or to switch to a Gemini key),
+and turns typical API failures (invalid key, no access, quota, network) into a plain instruction.
+Files held open by Excel produce a "close the file" message instead of a system error.
+
 ## Flow
 
 ```bash
@@ -160,57 +191,48 @@ find their row. Re-run those projects with `--fresh`.
 
 ## Standalone build (no Python needed)
 
-Analysts do not need Python or `pip`. A GitHub Actions workflow (`.github/workflows/build.yml`) builds
-single-file executables for **macOS Apple Silicon** and **Windows x64**.
+Analysts download a zip from the repo's Releases page and need neither Python nor `pip`.
+A GitHub Actions workflow (`.github/workflows/build.yml`) builds it for **macOS Apple Silicon**
+(`adn-<version>-macos-arm64.zip`) and **Windows x64** (`adn-<version>-windows-x64.zip`).
 
-**Publishing a build** (maintainer): push a version tag, e.g. `git tag v0.4.0 && git push origin v0.4.0`.
-The binaries appear on the repo's Releases page as `adn-macos-arm64` and `adn-windows-x64.exe`.
-To test without releasing, run the workflow manually (Actions → build → Run workflow) and
-download the artifacts from the run.
+Each zip holds one ready workspace, `ADN/`:
 
-**Running it** (analyst):
+```
+adn / adn.exe        the program (PyInstaller one-file binary)
+start.command        macOS launcher  |  start.bat  Windows launcher
+.env                 LLM access, filled in by the first launch
+configs/examples/    2 examples for each source (pdv/, customs/) + generic-annotated
+data/input/          source xlsx
+data/output/         results and the saved decisions per project
+docs/                cheatsheet.md (analyst flow), config-guide.md (config format + AI prompt)
+```
 
-1. Make a working folder and put the binary in it. Rename it to `adn` (macOS) or `adn.exe` (Windows).
-2. Create the folder structure with one command (safe to repeat, never overwrites existing files):
+**Analyst's flow:** unzip to a permanent folder → double-click `start.command` / `start.bat` → answer the
+questions of `adn run`. The launcher changes into its own folder, removes the "downloaded from the Internet"
+mark (Gatekeeper / SmartScreen), puts `adn` on `PATH` for that window, runs `adn run`, and leaves the
+terminal open. The first launch walks through the LLM access setup. A one-page guide for analysts:
+[`docs/cheatsheet.md`](src/adn/templates/docs/cheatsheet.md); config format and the prompt for an AI
+assistant: [`docs/config-guide.md`](src/adn/templates/docs/config-guide.md).
 
-   ```bash
-   ./adn init        # macOS      |      .\adn.exe init     # Windows
-   ```
+**Updating:** replace only `adn` / `adn.exe`; `.env`, `configs/` and `data/` hold the user's settings and
+saved decisions.
 
-   ```
-   .env                 # credentials: fill in, never share
-   configs/examples/    # example market configs; copy one to configs/ and edit
-   data/input/          # put source xlsx files here
-   data/output/         # created results per project (patterns, decisions)
-   ```
+**Publishing a build** (maintainer): bump `version` in `pyproject.toml` and `src/adn/__init__.py` in a PR
+to `main`, merge it, then tag the merge commit:
 
-   `adn init some-folder` sets up a different folder instead of the current one.
-3. Fill in `.env`:
+```bash
+git checkout main && git pull
+git tag v0.5.0 && git push origin v0.5.0
+```
 
-   ```ini
-   # Vertex AI (default)           # or Gemini API
-   LLM_PROVIDER=vertex             LLM_PROVIDER=gemini
-   GOOGLE_CLOUD_PROJECT=my-project GEMINI_API_KEY=...
-   ```
+The tag runs the tests (macOS + Windows), builds both zips and attaches them to a Release
+(text from `.github/release-notes.md`). To test without releasing, run the workflow manually
+(Actions → build → Run workflow) and download the artifacts. Local build for the current platform:
+`./scripts/build.sh`, then
+`uv run --no-project python scripts/package.py --binary dist/adn --launcher packaging/start.command --name adn-local`.
 
-   For Vertex, run `gcloud auth application-default login` once. All other settings in the file are optional.
-4. Put your input xlsx in `data/input/`, copy an example config to `configs/` and edit it, then run from the working folder:
-
-   ```bash
-   # macOS
-   chmod +x adn
-   xattr -d com.apple.quarantine adn      # once, if macOS blocks the downloaded file
-   ./adn pdv filter my-project -c configs/market.config.yaml -f data/input/data.xlsx
-
-   # Windows (PowerShell)
-   .\adn.exe pdv filter my-project -c configs/market.config.yaml -f data/input/data.xlsx
-   ```
-
-`.env` is read from the **current directory**, and results are written to `data/output/<project>/` there,
-so always start `adn` from the working folder. A variable set in the shell overrides `.env`.
-The builds are unsigned: Windows SmartScreen may warn ("More info → Run anyway").
-
-Local build for the current platform: `./scripts/build.sh` → `dist/adn`.
+Builds are unsigned. Windows Defender can flag unsigned PyInstaller binaries; signing (or shipping a
+one-folder build) is the fix if that happens.
 
 ## Development
 

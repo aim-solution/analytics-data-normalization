@@ -1,7 +1,6 @@
-# Приклад конфігу ринку. Аналітик заповнює його перед запуском `adn pdv ...`.
-#
-# adn pdv filter           pet-feed --config examples/pet-feed.config.yaml --file data/input/<файл>.xlsx
-# adn pdv parse            pet-feed --config examples/pet-feed.config.yaml --file data/input/<файл>.xlsx
+# Приклад конфігу для джерела «Реєстр ПДВ». Корми для собак і котів: закриті переліки (тип, призначення), бренд і вага з тексту.
+# Скопіюйте у configs/, змініть під свій ринок і запускайте `adn run`.
+# Формат і поради: docs/config-guide.md. Перевірка файлу: adn check-config <файл>.
 
 name: Корми для собак і котів
 

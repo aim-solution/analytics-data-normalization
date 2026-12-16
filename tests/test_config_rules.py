@@ -25,7 +25,7 @@ from adn.rules import (
 )
 from adn.schemas import ExtractAnswer, FilterAnswer, parse_answer
 
-TEMPLATES = Path("src/adn/templates/configs")
+TEMPLATES = Path("src/adn/templates/configs/examples")
 
 
 def write(tmp_path: Path, text: str) -> Path:
@@ -35,7 +35,7 @@ def write(tmp_path: Path, text: str) -> Path:
 
 
 def test_thermal_insulation_example_config_loads() -> None:
-    cfg = load_config(TEMPLATES / "thermal-insulation.config.yaml", require_fields=True)
+    cfg = load_config(TEMPLATES / "customs" / "thermal-insulation.config.yaml", require_fields=True)
     assert cfg.name == "Теплоізоляційні матеріали"
     specs = cfg.field_specs()
     assert [s.name for s in specs] == [
@@ -52,12 +52,10 @@ def test_thermal_insulation_example_config_loads() -> None:
     assert specs[4].is_measure and specs[5].is_measure
 
 
-@pytest.mark.parametrize("source", ["pdv", "customs"])
-def test_advertising_sheets_example_configs_load(source: str) -> None:
-    cfg = load_config(TEMPLATES / f"advertising-sheets.{source}.config.yaml", require_fields=True)
+def test_advertising_sheets_example_config_loads() -> None:
+    cfg = load_config(TEMPLATES / "customs" / "advertising-sheets.config.yaml", require_fields=True)
     specs = cfg.field_specs()
-    names = ["тип", "Brand", "розмір", "товщина"] + (["кг", "м²"] if source == "customs" else [])
-    assert [s.name for s in specs] == names
+    assert [s.name for s in specs] == ["тип", "Brand", "розмір", "товщина", "кг", "м²"]
     assert specs[0].kind is FieldKind.ENUM and len(specs[0].values) == 12
     assert all(s.is_measure for s in specs[3:])
 

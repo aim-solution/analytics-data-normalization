@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "adn"
-version = "0.4.0"
+version = "0.5.0"
 description = "ADN: LLM-first нормалізація описів товарів за config.yaml ринку"
 requires-python = ">=3.11"
 license = { text = "MIT" }
