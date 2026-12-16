@@ -21,6 +21,7 @@ dependencies = [
     "pyyaml>=6.0",
     "google-genai>=1.20",
     "rapidfuzz>=3.9",
+    "readchar>=4.2",
 ]
 
 [project.optional-dependencies]

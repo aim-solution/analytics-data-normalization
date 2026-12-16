@@ -258,7 +258,7 @@ def test_invalid_project_name_is_asked_again(work: Path, monkeypatch: pytest.Mon
 def test_empty_input_folder_can_be_quit(work: Path) -> None:
     (work / "data" / "input" / "raw.xlsx").unlink()
     (work / "data" / "input" / "old.xls").write_text("x")
-    result = invoke(["q"])
+    result = invoke(["3"])
     assert result.exit_code == 0
     assert "немає файлів xlsx" in result.output and "old.xls" in result.output
 
@@ -309,7 +309,7 @@ def test_run_in_bare_folder_asks_before_creating_structure(
     declined = invoke(["n"])
     assert declined.exit_code == 0 and not (tmp_path / "data").exists()
 
-    accepted = invoke(["y", "q"])  # створити; далі в data/input порожньо → вийти
+    accepted = invoke(["y", "3"])  # створити; далі в data/input порожньо → «Вийти»
     assert accepted.exit_code == 0
     assert (tmp_path / ".env").is_file() and (tmp_path / "docs" / "cheatsheet.md").is_file()
 
@@ -321,5 +321,5 @@ def test_run_in_prepared_folder_does_not_restore_deleted_examples(
 
     shutil.rmtree(work / "configs" / "examples")
     (work / "data" / "input" / "raw.xlsx").unlink()
-    invoke(["q"])
+    invoke(["3"])
     assert not (work / "configs" / "examples").exists()

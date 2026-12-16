@@ -6,7 +6,8 @@ from pathlib import Path
 
 import typer
 
-from adn import doctor
+from adn import dialogs, doctor
+from adn.dialogs import Option
 from adn.doctor import Check, SetupError
 from adn.settings import LLMSettings
 from adn.ui import console, fail
@@ -18,30 +19,33 @@ def configure_llm(root: Path, provider: int | None = None) -> None:
     """Питає провайдера (1 — Vertex, 2 — Gemini) та облікові дані й записує їх у .env."""
     choice = provider
     if choice is None:
-        console.print("\n[bold]Доступ до LLM[/]")
-        console.print("  1. Vertex AI — проєкт Google Cloud (потрібен Google Cloud CLI, gcloud)")
-        console.print(f"  2. Gemini API — ключ з Google AI Studio ({doctor.AI_STUDIO_URL})")
-        console.print("[dim]Який варіант використовувати — за політикою вашої компанії.[/]")
-        choice = _ask_number("Номер", default=1, limit=2)
+        choice = 1 + dialogs.select(
+            "Доступ до LLM",
+            [
+                Option("Vertex AI", "проєкт Google Cloud; потрібен Google Cloud CLI (gcloud)"),
+                Option("Gemini API", f"ключ з Google AI Studio: {doctor.AI_STUDIO_URL}"),
+            ],
+            note="Який варіант використовувати — за політикою вашої компанії.",
+        )
     if choice == 1:
-        project = typer.prompt("ID проєкту Google Cloud").strip()
+        project = dialogs.ask(
+            "ID проєкту Google Cloud",
+            validate=lambda v: None if v else "Введіть ID проєкту.",
+        )
         values = {"LLM_PROVIDER": "vertex", "GOOGLE_CLOUD_PROJECT": project}
     else:
-        key = typer.prompt("Ключ Gemini API (введення не відображається)", hide_input=True).strip()
+        key = dialogs.ask(
+            "Ключ Gemini API",
+            secret=True,
+            note="Введення не відображається; ключ зберігається лише в .env у цій папці.",
+            validate=lambda v: None if v else "Введіть ключ.",
+        )
         values = {"LLM_PROVIDER": "gemini", "GEMINI_API_KEY": key}
     doctor.set_env_values(root / ".env", values)
-    console.print("[green]Збережено в .env[/]")
+    dialogs.done("Збережено", ".env")
 
 
-def _ask_number(label: str, *, default: int, limit: int) -> int:
-    while True:
-        raw = typer.prompt(label, default=str(default)).strip()
-        if raw.isdigit() and 1 <= int(raw) <= limit:
-            return int(raw)
-        console.print(f"[yellow]Введіть номер від 1 до {limit}.[/]")
-
-
-def _vertex_login(root: Path) -> None:
+def _vertex_login(root: Path, *, expired: bool = False) -> None:
     """Вхід у Google Cloud: запускає gcloud, якщо він є; інакше пояснює, що встановити."""
     gcloud = doctor.gcloud_path()
     if gcloud is None:
@@ -50,12 +54,15 @@ def _vertex_login(root: Path) -> None:
             f"  Встановіть: {doctor.GCLOUD_INSTALL_URL}\n"
             "  після встановлення запустіть `adn run` ще раз. Або скористайтеся ключем Gemini API."
         )
-        if typer.confirm("Налаштувати Gemini API замість Vertex?", default=False):
+        if dialogs.confirm("Налаштувати Gemini API замість Vertex?", default=False):
             configure_llm(root, provider=2)
             return
         raise typer.Exit(1)
-    console.print("\nПотрібен вхід у Google Cloud. Відкриється браузер — увійдіть робочим обліковим записом.")
-    if not typer.confirm("Виконати вхід зараз?", default=True):
+    why = "Термін дії входу минув. " if expired else ""
+    if not dialogs.confirm(
+        "Виконати вхід у Google Cloud зараз?" if not expired else "Повторити вхід у Google Cloud зараз?",
+        note=f"{why}Відкриється браузер — увійдіть робочим обліковим записом.",
+    ):
         console.print(f"Вхід можна виконати самостійно: {doctor.ADC_LOGIN}")
         raise typer.Exit(1)
     if not doctor.login_gcloud(gcloud):
@@ -84,7 +91,8 @@ def ensure_ready(root: Path, *, online: bool = True) -> LLMSettings:
 
         config = doctor.check_llm_config(settings)
         if not config.ok:
-            console.print(f"[yellow]{config.detail}[/]")
+            unset = not settings.project and not settings.api_key
+            console.print(f"[yellow]{'Доступ до LLM ще не налаштовано.' if unset else config.detail}[/]")
             configure_llm(root)
             continue
 
@@ -101,7 +109,10 @@ def ensure_ready(root: Path, *, online: bool = True) -> LLMSettings:
         show(result)
         if result.ok:
             return settings
-        if not typer.confirm("Змінити налаштування доступу?", default=True):
+        if result.relogin:
+            _vertex_login(root, expired=True)  # з'ясовує gcloud, питає згоду, виходить при відмові
+            continue
+        if not dialogs.confirm("Змінити налаштування доступу?"):
             raise typer.Exit(1)
         configure_llm(root)
 

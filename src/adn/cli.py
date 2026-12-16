@@ -12,8 +12,9 @@ import typer
 from rich.markup import escape
 from rich.text import Text
 
-from adn import __version__, doctor, guided, onboarding
+from adn import __version__, dialogs, doctor, guided, onboarding
 from adn.config import INCLUDE_COLUMN, ITEM_TEXT_COLUMN, ConfigError, MarketConfig, load_config
+from adn.dialogs import Option
 from adn.engine import MAX_PROMPT_CHARS, CatalogKey, ClipMode, LoopOptions
 from adn.filtering import filter_rows
 from adn.llm import LLMClient, LLMError, create_client
@@ -441,10 +442,18 @@ def _run_review(project: str, approve_all: bool) -> None:
             console.print(f"  [dim]шаблон моделі: {entry.get('pattern', '')}[/]")
             for reason in entry.get("reasons") or []:
                 console.print(f"  [yellow]відхилено:[/] {reason}")
-            choice = typer.prompt(
-                "  a — прийняти, r — значення немає, s — пропустити, q — вийти", default="s"
-            )
-            choice = choice.strip().lower()[:1]
+            choice = "arsq"[
+                dialogs.select(
+                    "Що зробити з пропозицією?",
+                    [
+                        Option("Прийняти", f"значення «{value}»"),
+                        Option("Значення немає", "характеристики в описі немає"),
+                        Option("Пропустити", "вирішити пізніше"),
+                        Option("Завершити перегляд"),
+                    ],
+                    default=2,
+                )
+            ]
             if choice == "q":
                 break
             if choice not in {"a", "r"}:

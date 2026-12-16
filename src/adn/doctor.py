@@ -34,6 +34,7 @@ class Check:
     ok: bool
     detail: str
     fix: str = ""
+    relogin: bool = False  # вхід у Google Cloud є, але недійсний: допоможе повторний вхід
 
 
 def load_settings() -> LLMSettings:
@@ -109,13 +110,30 @@ class _Ping(BaseModel):
     ok: bool
 
 
+AUTH_EXPIRED = (
+    "reauthentication",
+    "invalid_grant",
+    "expired or revoked",
+    "refresherror",
+    "unauthenticated",
+    "default credentials",
+    "defaultcredentialserror",
+)
+
+
+def needs_relogin(text: str, settings: LLMSettings) -> bool:
+    """Чи збій схожий на прострочений або відкликаний вхід у Google Cloud (лише для Vertex)."""
+    low = text.lower()
+    return settings.provider == "vertex" and any(marker in low for marker in AUTH_EXPIRED)
+
+
 def explain_llm_error(text: str, settings: LLMSettings) -> str:
     """Зрозуміла причина й дія для типових збоїв LLM; інакше — текст помилки як є."""
     low = text.lower()
     if "api key not valid" in low or "api_key_invalid" in low:
         return f"Ключ GEMINI_API_KEY недійсний. Створіть новий ({AI_STUDIO_URL}) і виконайте `adn setup`."
-    if "default credentials" in low or "defaultcredentialserror" in low or "reauthentication" in low:
-        return f"Немає чинного входу в Google Cloud. Виконайте: {ADC_LOGIN}"
+    if needs_relogin(text, settings):
+        return f"Вхід у Google Cloud недійсний або термін його дії минув. Виконайте: {ADC_LOGIN}"
     if "permission_denied" in low or "403" in low:
         if settings.provider == "vertex":
             return (
@@ -147,7 +165,9 @@ def ping(settings: LLMSettings, factory: Callable[[LLMSettings], LLMClient] = cr
             max_output_tokens=64,
         )
     except Exception as exc:  # SDK кидає власні типи; усі мають бути пояснені, а не обірвати старт
-        return Check(name, False, explain_llm_error(str(exc), settings))
+        return Check(
+            name, False, explain_llm_error(str(exc), settings), relogin=needs_relogin(str(exc), settings)
+        )
     return Check(name, True, f"відповідь отримано ({settings.model})")
 
 

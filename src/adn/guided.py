@@ -9,9 +9,13 @@ from typing import TYPE_CHECKING
 
 import polars as pl
 import typer
+import yaml
+from rich.panel import Panel
+from rich.table import Table
 
-from adn import __version__, onboarding
+from adn import __version__, dialogs, onboarding
 from adn.config import ConfigError, load_config
+from adn.dialogs import Option
 from adn.steps import StepResult
 from adn.tables import TableError, peek_columns, resolve_column, sheet_names
 from adn.ui import console, fail, n
@@ -26,17 +30,6 @@ LABELS = {"pdv": "Реєстр ПДВ", "customs": "Митні декларац�
 OTHER_FORMATS = {".xls", ".csv"}
 
 
-def _choose(title: str, labels: list[str], default: int = 1) -> int:
-    console.print(f"\n[bold]{title}[/]")
-    for i, label in enumerate(labels, 1):
-        console.print(f"  {i}. {label}")
-    while True:
-        raw = typer.prompt("Номер", default=str(default)).strip()
-        if raw.isdigit() and 1 <= int(raw) <= len(labels):
-            return int(raw)
-        console.print(f"[yellow]Введіть номер від 1 до {len(labels)}.[/]")
-
-
 def _clean_path(raw: str) -> Path:
     """Шлях, вставлений у термінал (перетягуванням файла): без лапок і зайвих пробілів."""
     return Path(raw.strip().strip("'\"")).expanduser()
@@ -49,34 +42,47 @@ def list_inputs(folder: Path) -> list[Path]:
     )
 
 
+def _xlsx_problem(raw: str) -> str | None:
+    path = _clean_path(raw)
+    if path.is_file() and path.suffix.lower() in SUPPORTED:
+        return None
+    return "Файл не знайдено або це не xlsx/xlsm. Вставте повний шлях або перетягніть файл у вікно."
+
+
+def _ask_path() -> Path:
+    raw = dialogs.ask(
+        "Шлях до файла xlsx",
+        note="Перетягніть файл у це вікно або вставте шлях.",
+        validate=_xlsx_problem,
+    )
+    return _clean_path(raw)
+
+
 def _pick_file(inputs: Path) -> Path:
     while True:
         files = list_inputs(inputs)
         if files:
-            labels = [f.name for f in files] + ["Інший файл (вказати шлях)"]
-            index = _choose("Файл для обробки", labels)
-            if index <= len(files):
-                return files[index - 1]
-            raw = typer.prompt("Шлях до xlsx")
-        else:
-            console.print(f"\nУ {inputs.as_posix()}/ немає файлів xlsx. Покладіть туди таблицю.")
-            others = [p.name for p in inputs.glob("*") if p.suffix.lower() in OTHER_FORMATS]
-            if others:
-                console.print(
-                    f"[yellow]Знайдено {', '.join(others[:3])}: підтримується лише xlsx — "
-                    "збережіть файл у Excel як «Книга Excel (.xlsx)».[/]"
-                )
-            raw = typer.prompt(
-                "Шлях до xlsx (порожньо — перевірити папку ще раз, q — вийти)", default="", show_default=False
+            options = [Option(f.name) for f in files] + [Option("Інший файл…", "вказати шлях")]
+            index = dialogs.select("Файл для обробки", options, note=f"Папка {inputs.as_posix()}/")
+            if index < len(files):
+                return files[index]
+            return _ask_path()
+        note = f"У {inputs.as_posix()}/ немає файлів xlsx. Покладіть туди таблицю."
+        others = [p.name for p in inputs.glob("*") if p.suffix.lower() in OTHER_FORMATS]
+        if others:
+            note += (
+                f" Знайдено {', '.join(others[:3])}: підтримується лише xlsx — "
+                "збережіть файл у Excel як «Книга Excel (.xlsx)»."
             )
-            if raw.strip().lower() == "q":
-                raise typer.Exit(0)
-            if not raw.strip():
-                continue
-        path = _clean_path(raw)
-        if path.is_file() and path.suffix.lower() in SUPPORTED:
-            return path
-        console.print("[yellow]Файл не знайдено або це не xlsx/xlsm.[/]")
+        index = dialogs.select(
+            "Файл для обробки",
+            [Option("Перевірити папку ще раз"), Option("Вказати шлях до файла"), Option("Вийти")],
+            note=note,
+        )
+        if index == 1:
+            return _ask_path()
+        if index == 2:
+            raise typer.Exit(0)
 
 
 def _has_column(columns: list[str], wanted: str) -> bool:
@@ -112,12 +118,13 @@ def _ensure_workspace(root: Path) -> None:
     if is_workspace(root):
         init_workspace(root, full=False)  # докладає відсутні папки й .env, решту не чіпає
         return
-    if not typer.confirm(
-        f"Папка {root} ще не підготовлена. Створити тут configs/, data/, docs/ та .env?", default=True
+    if not dialogs.confirm(
+        "Створити робочу структуру в цій папці?",
+        note=f"{root} ще не підготовлена: потрібні configs/, data/, docs/ та .env.",
     ):
         raise typer.Exit(0)
     init_workspace(root)
-    console.print("[green]Структуру створено.[/]")
+    dialogs.done("Робоча структура", "створено")
 
 
 def _until_done(label: str, run: Callable[[bool], StepResult], max_calls: int) -> StepResult:
@@ -125,9 +132,9 @@ def _until_done(label: str, run: Callable[[bool], StepResult], max_calls: int) -
     result = run(True)
     while result.unfinished:
         left = result.unfinished
-        if not typer.confirm(
-            f"{label}: лишилось {n(left)} рядків без рішення. Виконати ще раз (до {max_calls} викликів)?",
-            default=True,
+        if not dialogs.confirm(
+            f"Виконати {label} ще раз?",
+            note=f"Лишилось {n(left)} рядків без рішення; повтор використає до {max_calls} викликів LLM.",
         ):
             break
         result = run(False)
@@ -142,7 +149,7 @@ def run_guided(max_calls: int) -> None:
 
     sources = {"pdv": cli.PDV, "customs": cli.CUSTOMS}
     root = Path.cwd()
-    console.print(f"[bold]ADN {__version__}[/] · робоча папка: {root}")
+    _banner(root)
     _ensure_workspace(root)
     onboarding.ensure_ready(root)
 
@@ -155,10 +162,14 @@ def run_guided(max_calls: int) -> None:
         fail(str(exc))
         raise typer.Exit(1) from exc
     if source_name is None:
-        index = _choose("Тип даних у файлі", [LABELS[k] for k in sources])
-        source_name = list(sources)[index - 1]
+        index = dialogs.select(
+            "Тип даних у файлі",
+            [Option(LABELS[k], f"колонка «{sources[k].column}»") for k in sources],
+            note="За заголовком файла тип визначити не вдалося.",
+        )
+        source_name = list(sources)[index]
     else:
-        console.print(f"Джерело даних визначено за колонками: [bold]{LABELS[source_name]}[/]")
+        dialogs.done("Тип даних", f"{LABELS[source_name]} (визначено за колонками)")
     source = sources[source_name]
     if len(sheets) > 1:
         console.print(f"[yellow]У книзі {len(sheets)} аркуші; обробляється перший: «{sheets[0]}».[/]")
@@ -173,7 +184,13 @@ def run_guided(max_calls: int) -> None:
             "[dim]Власних конфігів ще немає: скопіюйте приклад у configs/ і змініть "
             "(docs/config-guide.md).[/]"
         )
-    config_path = configs[_choose("Конфіг ринку", [label for _, label in configs]) - 1][0]
+    config_path = configs[
+        dialogs.select(
+            "Конфіг ринку",
+            [Option(label, _market_name(path)) for path, label in configs],
+            note="Опис ринку: які характеристики шукати в описах товарів.",
+        )
+    ][0]
     try:
         market = load_config(config_path, require_fields=True)
         resolve_column(_header_frame(file), source.column)
@@ -187,23 +204,19 @@ def run_guided(max_calls: int) -> None:
     out_dir = root / "data" / "output" / project
     fresh = False
     if any(out_dir.glob("*.yml")):
-        console.print(
-            f"Проєкт «{project}» має збережені рішення: ADN продовжить із них, це швидше й дешевше."
+        fresh = dialogs.confirm(
+            "Почати проєкт з нуля?",
+            default=False,
+            note=f"Проєкт «{project}» має збережені рішення. «Ні» — продовжити з них (швидше й дешевше); "
+            "«Так» — скинути їх.",
         )
-        fresh = typer.confirm("Почати з нуля? Збережені рішення проєкту буде скинуто.", default=False)
     result_file = Path("data/output") / project / f"{project}_result.xlsx"
 
     steps = ["filter", *(["split"] if source.splittable else []), "parse"]
-    console.print(
-        f"\n[bold]План[/]\n"
-        f"  Ринок:     {market.name} ({config_path.relative_to(root).as_posix()})\n"
-        f"  Джерело:   {LABELS[source_name]}\n"
-        f"  Файл:      {file.relative_to(root).as_posix() if file.is_relative_to(root) else file}\n"
-        f"  Проєкт:    {project}{' (з нуля)' if fresh else ''}\n"
-        f"  Результат: {result_file.as_posix()} (вихідний файл не змінюється)\n"
-        f"  Кроки:     {' → '.join(steps)}; до {max_calls} викликів LLM на крок"
+    _show_plan(
+        market.name, config_path, file, source_name, project, fresh, result_file, steps, max_calls, root
     )
-    if not typer.confirm("Запустити?", default=True):
+    if not dialogs.confirm("Запустити?"):
         raise typer.Exit(0)
 
     # 4. Кроки: перший читає вихідний файл і пише результат, наступні доповнюють результат
@@ -234,12 +247,13 @@ def run_guided(max_calls: int) -> None:
             ),
             max_calls,
         )
-        if outcome.pending:
-            console.print(f"\n{n(outcome.pending)} пропозицій моделі чекають вашого рішення.")
-            if typer.confirm("Переглянути зараз?", default=True):
-                cli._run_review(project, approve_all=False)
-                stage("parse (застосування рішень)")
-                cli._run_parse(project, config_path, result_file, None, None, 0, False, source)
+        if outcome.pending and dialogs.confirm(
+            "Переглянути пропозиції моделі зараз?",
+            note=f"{n(outcome.pending)} пропозицій чекають вашого рішення.",
+        ):
+            cli._run_review(project, approve_all=False)
+            stage("parse (застосування рішень)")
+            cli._run_parse(project, config_path, result_file, None, None, 0, False, source)
     except typer.Exit as exc:
         if exc.exit_code:
             console.print(
@@ -249,8 +263,13 @@ def run_guided(max_calls: int) -> None:
         raise
 
     console.print(
-        f"\n[bold green]Готово.[/] Результат: {result_file}\n"
-        "Продовжити чи повторити: adn run (збережені рішення підхопляться)."
+        Panel.fit(
+            f"[bold]Результат[/]  {result_file.as_posix()}\n"
+            "[dim]Продовжити чи повторити: adn run — збережені рішення підхопляться.[/]",
+            title="[bold green]Готово[/]",
+            border_style="green",
+            padding=(0, 2),
+        )
     )
 
 
@@ -262,9 +281,56 @@ def _header_frame(file: Path) -> pl.DataFrame:
 def _ask_project(default: str) -> str:
     from adn import cli
 
-    while True:
-        name = typer.prompt("Назва проєкту (під нею зберігаються рішення)", default=default).strip()
+    def problem(value: str) -> str | None:
         try:
-            return cli._check_project(name)
+            cli._check_project(value)
         except typer.BadParameter as exc:
-            console.print(f"[yellow]{exc.message}[/]")
+            return exc.message
+        return None
+
+    return dialogs.ask(
+        "Назва проєкту",
+        default=default,
+        note="Під цією назвою зберігаються рішення та результат; повторний запуск продовжить роботу.",
+        validate=problem,
+    )
+
+
+def _market_name(path: Path) -> str:
+    """Назва ринку з конфігу для підказки біля пункту; порожньо, якщо файл не читається."""
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError):
+        return ""
+    return str(data.get("name", "")) if isinstance(data, dict) else ""
+
+
+def _banner(root: Path) -> None:
+    grid = Table.grid(padding=(0, 2))
+    grid.add_row("[dim]Робоча папка[/]", str(root))
+    console.print(
+        Panel.fit(grid, title=f"[bold]ADN {__version__}[/] · нормалізація описів товарів", padding=(0, 2))
+    )
+
+
+def _show_plan(
+    market: str,
+    config_path: Path,
+    file: Path,
+    source_name: str,
+    project: str,
+    fresh: bool,
+    result_file: Path,
+    steps: list[str],
+    max_calls: int,
+    root: Path,
+) -> None:
+    shown = file.relative_to(root) if file.is_relative_to(root) else file
+    grid = Table.grid(padding=(0, 2))
+    grid.add_row("[dim]Ринок[/]", market)
+    grid.add_row("[dim]Джерело[/]", f"{LABELS[source_name]} · {shown.as_posix()}")
+    grid.add_row("[dim]Проєкт[/]", project + (" [yellow](з нуля)[/]" if fresh else ""))
+    grid.add_row("[dim]Результат[/]", result_file.as_posix())
+    grid.add_row("[dim]Кроки[/]", f"{' → '.join(steps)}  [dim]· до {max_calls} викликів LLM на крок[/]")
+    console.print(Panel.fit(grid, title="[bold]План запуску[/]", padding=(0, 2)))
+    console.print("[dim]Вихідний файл не змінюється: результат пишеться в окрему таблицю.[/]")

@@ -125,6 +125,22 @@ def test_llm_errors_are_explained(raw: str, expected: str) -> None:
     assert expected in doctor.explain_llm_error(raw, settings(provider="vertex", project="p"))
 
 
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "google.auth.exceptions.RefreshError: ('invalid_grant: Token has been expired or revoked.')",
+        "Reauthentication is needed. Please run `gcloud auth application-default login`",
+        "401 UNAUTHENTICATED. Request had invalid authentication credentials.",
+    ],
+)
+def test_expired_vertex_login_is_recognised_and_explained(raw: str) -> None:
+    vertex = settings(provider="vertex", project="p")
+    assert doctor.needs_relogin(raw, vertex)
+    assert doctor.ADC_LOGIN in doctor.explain_llm_error(raw, vertex)
+    assert not doctor.needs_relogin(raw, settings(provider="gemini", api_key="k"))  # у Gemini входу немає
+    assert not doctor.needs_relogin("429 RESOURCE_EXHAUSTED", vertex)
+
+
 def test_ping_reports_success_and_explained_failure() -> None:
     class Ok:
         def generate(self, **kwargs: object) -> str:
@@ -208,6 +224,80 @@ def test_vertex_login_runs_gcloud_and_continues(clean_env: Path, monkeypatch: py
     monkeypatch.setattr(typer, "confirm", lambda *a, **k: True)
     ok_ping(monkeypatch)
     assert onboarding.ensure_ready(clean_env).project == "p"
+
+
+def _expired_vertex(clean_env: Path, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Vertex із файлом облікових даних, який модель відхиляє як прострочений; повертає журнал дій."""
+    init_workspace(clean_env, full=False)
+    doctor.set_env_values(clean_env / ".env", {"LLM_PROVIDER": "vertex", "GOOGLE_CLOUD_PROJECT": "p"})
+    config_dir = clean_env / "gcloud"
+    config_dir.mkdir()
+    (config_dir / "application_default_credentials.json").write_text("{}")
+    monkeypatch.setenv("CLOUDSDK_CONFIG", str(config_dir))
+    monkeypatch.setattr(doctor, "gcloud_path", lambda: "/usr/bin/gcloud")
+    log: list[str] = []
+    state = {"fresh": False}
+
+    def login(gcloud: str) -> bool:
+        log.append("login")
+        state["fresh"] = True
+        return True
+
+    def ping(s: LLMSettings, factory: object = None) -> Check:
+        log.append("ping")
+        if state["fresh"]:
+            return Check("З'єднання з LLM", True, "ok")
+        raw = "RefreshError: invalid_grant: Token has been expired or revoked."
+        return Check("З'єднання з LLM", False, doctor.explain_llm_error(raw, s), relogin=True)
+
+    monkeypatch.setattr(doctor, "login_gcloud", login)
+    monkeypatch.setattr(doctor, "ping", ping)
+    return log
+
+
+def test_expired_login_offers_relogin_and_then_succeeds(
+    clean_env: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    log = _expired_vertex(clean_env, monkeypatch)
+    asked: list[str] = []
+    monkeypatch.setattr(typer, "confirm", lambda text, **k: asked.append(text) or True)
+    assert onboarding.ensure_ready(clean_env).project == "p"
+    assert log == ["ping", "login", "ping"]  # перевірка → повторний вхід → перевірка знову
+    assert any("Повторити вхід" in text for text in asked)
+
+
+def test_expired_login_can_be_declined_with_manual_command(
+    clean_env: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    log = _expired_vertex(clean_env, monkeypatch)
+    monkeypatch.setattr(typer, "confirm", lambda *a, **k: False)
+    with pytest.raises(typer.Exit) as exit_info:
+        onboarding.ensure_ready(clean_env)
+    assert exit_info.value.exit_code == 1 and log == ["ping"]  # без згоди gcloud не запускається
+    assert doctor.ADC_LOGIN in " ".join(capsys.readouterr().out.split())
+
+
+def test_expired_login_without_gcloud_points_to_install(
+    clean_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    log = _expired_vertex(clean_env, monkeypatch)
+    monkeypatch.setattr(doctor, "gcloud_path", lambda: None)
+    monkeypatch.setattr(typer, "confirm", lambda *a, **k: False)  # від Gemini теж відмовляємось
+    with pytest.raises(typer.Exit):
+        onboarding.ensure_ready(clean_env)
+    assert log == ["ping"]
+
+
+def test_relogin_that_keeps_failing_stops_after_attempt_limit(
+    clean_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    log = _expired_vertex(clean_env, monkeypatch)
+    # вхід «успішний», але ping далі падає
+    monkeypatch.setattr(doctor, "login_gcloud", lambda g: log.append("login") or True)
+    monkeypatch.setattr(typer, "confirm", lambda *a, **k: True)
+    with pytest.raises(typer.Exit):
+        onboarding.ensure_ready(clean_env)
+    assert log.count("login") == onboarding.MAX_ATTEMPTS  # не зациклюється
 
 
 def test_failed_login_stops_with_manual_command(

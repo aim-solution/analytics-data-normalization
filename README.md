@@ -89,6 +89,9 @@ column headers, and runs `filter` → (`split`) → `parse` in order. Before the
 LLM access (see [Setup checks](#setup-checks)), and at the end it offers `review` if the model made
 proposals that were not accepted automatically.
 
+- Dialogs are keyboard-driven (↑/↓ + Enter, Т/Н or Y/N for yes/no, a key-hint line under each question).
+  When there is no real terminal (pipes, CI) they fall back to plain numbered prompts, so the whole
+  flow can still be scripted through stdin.
 - The input file is never modified: the table is written to `data/output/<project>/<project>_result.xlsx`.
 - Steps that end with rows left undecided (call budget, failures) offer to run again; the run stops
   when a repeat makes no progress.
