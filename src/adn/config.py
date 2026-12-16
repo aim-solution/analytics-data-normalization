@@ -12,7 +12,15 @@ from pathlib import Path
 from typing import Annotated, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, StringConstraints, ValidationError, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 # Службові колонки, які ADN дописує у файл: з ними не можуть збігатися назви характеристик.
 INCLUDE_COLUMN = "include"
@@ -28,7 +36,10 @@ SPLIT_COLUMNS = (
     ITEM_TEXT_COLUMN,
     "split_status",
 )
-RESERVED_COLUMNS = frozenset({INCLUDE_COLUMN, *SPLIT_COLUMNS})
+# Ключ рядка (хеш опису) і група research, за якою формула аркуша даних знаходить рядок у Catalog.
+ADN_KEY_COLUMN = "adn_key"
+ADN_GROUP_COLUMN = "adn_group"
+RESERVED_COLUMNS = frozenset({INCLUDE_COLUMN, ADN_KEY_COLUMN, ADN_GROUP_COLUMN, *SPLIT_COLUMNS})
 FIELD_TYPES = frozenset({"measure"})
 
 NonEmptyStr = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
@@ -45,21 +56,23 @@ class FieldKind(StrEnum):
 
 
 class MeasureDecl(BaseModel):
-    """Поле-вимір: одне число з одиницею з hint."""
+    """Поле-вимір: одне число з одиницею з hint. `from` — вивести зі значення іншої характеристики."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
     type: Literal["measure"]
     hint: NonEmptyStr
+    source: NonEmptyStr | None = Field(None, alias="from")
 
 
 class EnumDecl(BaseModel):
     """Закритий перелік із правилом класифікації лише для цього поля (не роздуває інші промпти)."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
     values: list[NonEmptyStr]
     hint: str = ""
+    source: NonEmptyStr | None = Field(None, alias="from")
 
 
 class FieldSpec(BaseModel):
@@ -71,6 +84,12 @@ class FieldSpec(BaseModel):
     kind: FieldKind = FieldKind.TEXT
     hint: str = ""
     values: tuple[str, ...] = ()
+    # Похідна характеристика: значення виводиться (LLM) зі значення іншої характеристики, а не з опису.
+    source: str | None = None
+
+    @property
+    def is_derived(self) -> bool:
+        return self.source is not None
 
     @property
     def is_closed(self) -> bool:
@@ -135,6 +154,19 @@ class MarketConfig(BaseModel):
                     raise ValueError(f"{name!r}: для type: {kind} потрібен hint")
         return value
 
+    @model_validator(mode="after")
+    def _check_sources(self) -> MarketConfig:
+        specs = {spec.name: spec for spec in self.field_specs()}
+        for spec in specs.values():
+            if spec.source is None:
+                continue
+            origin = specs.get(spec.source)
+            if origin is None:
+                raise ValueError(f"{spec.name!r}: from — немає характеристики {spec.source!r}")
+            if origin.name == spec.name or origin.is_derived:
+                raise ValueError(f"{spec.name!r}: from має вказувати на звичайну (не похідну) характеристику")
+        return self
+
     def field_specs(self) -> list[FieldSpec]:
         specs: list[FieldSpec] = []
         for name, spec in self.fields.items():
@@ -142,10 +174,18 @@ class MarketConfig(BaseModel):
                 specs.append(FieldSpec(name=name, kind=FieldKind.ENUM, values=tuple(spec)))
             elif isinstance(spec, EnumDecl):
                 specs.append(
-                    FieldSpec(name=name, kind=FieldKind.ENUM, hint=spec.hint, values=tuple(spec.values))
+                    FieldSpec(
+                        name=name,
+                        kind=FieldKind.ENUM,
+                        hint=spec.hint,
+                        values=tuple(spec.values),
+                        source=spec.source,
+                    )
                 )
             elif isinstance(spec, MeasureDecl):
-                specs.append(FieldSpec(name=name, kind=FieldKind.MEASURE, hint=spec.hint))
+                specs.append(
+                    FieldSpec(name=name, kind=FieldKind.MEASURE, hint=spec.hint, source=spec.source)
+                )
             else:
                 specs.append(FieldSpec(name=name, kind=FieldKind.TEXT, hint=spec))
         return specs

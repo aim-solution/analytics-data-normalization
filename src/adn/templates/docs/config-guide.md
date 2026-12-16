@@ -48,7 +48,7 @@ codes: ["3920", "3921"]
 
 Назва характеристики стає назвою колонки. Не використовуйте назви `include`, `source_row`,
 `item_no`, `item_count`, `item_share`, `item_quantity`, `item_unit`, `item_text`,
-`split_status`: вони зарезервовані.
+`split_status`, `adn_key`, `adn_group`: вони зарезервовані.
 
 ## Як писати `description`
 
@@ -117,7 +117,7 @@ codes: необов'язково, список початків кодів то�
 - Лише ті характеристики, які я попросив. Назви коротко, як назви колонок.
 - Не вигадуй значень переліків, яких немає в моїх даних; якщо не впевнений, запитай мене.
 - Не використовуй назви include, source_row, item_no, item_count, item_share,
-  item_quantity, item_unit, item_text, split_status.
+  item_quantity, item_unit, item_text, split_status, adn_key, adn_group.
 - Для measure завжди вказуй одиницю й приклад у hint.
 
 ПРАВИЛА YAML

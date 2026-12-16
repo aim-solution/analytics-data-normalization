@@ -159,9 +159,15 @@ def print_usage(llm: LLMClient) -> None:
     cached = f", кеш {n(u.cached_tokens)}" if u.cached_tokens else ""
     cost = llm.cost()
     price = f" · [/][bold]≈ ${cost:.4f}[/]" if cost is not None else "[/]"
+    searches = ""
+    if u.searches:
+        priced = getattr(getattr(llm, "settings", None), "price_search_1k", None)
+        searches = f" · пошуків Google {n(u.searches)}" + (
+            f" (≈ ${u.search_cost(priced):.4f} у сумі)" if priced else " (ціну LLM_PRICE_SEARCH_1K не задано)"
+        )
     console.print(
         f"[dim]LLM {escape(llm.model)}: {n(u.calls)} викликів · вхід {n(u.input_tokens)}{cached} · "
-        f"вихід {n(u.output_tokens)}{thinking} токенів · у LLM {duration(u.seconds)}{price}"
+        f"вихід {n(u.output_tokens)}{thinking} токенів{searches} · у LLM {duration(u.seconds)}{price}"
     )
 
 
@@ -223,7 +229,7 @@ def print_split_stats(stats: SplitStats) -> None:
     table.add_column(justify="right")
     table.add_row("рядків у файлі", n(stats.rows))
     table.add_row("у роботі (include = true)", n(stats.scope))
-    table.add_row("з кількома кількостями (кандидати)", n(stats.candidates))
+    table.add_row("з кількістю в тексті (до моделі)", n(stats.candidates))
     table.add_row("[magenta]розбито на товари[/]", n(stats.split))
     table.add_row("один товар", n(stats.single))
     if stats.no_target:

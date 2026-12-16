@@ -8,7 +8,7 @@ import polars as pl
 import pytest
 
 from adn.config import MarketConfig
-from adn.llm import Usage
+from adn.llm import ResearchFindings, Usage
 
 Responder = Callable[[str, str], dict[str, Any] | str]
 
@@ -25,12 +25,20 @@ class FakeLLM:
 
     model = "fake"
 
-    def __init__(self, responder: Responder, *, by_system: bool = False) -> None:
+    def __init__(
+        self,
+        responder: Responder,
+        *,
+        by_system: bool = False,
+        researcher: Callable[[str], ResearchFindings] | None = None,
+    ) -> None:
         self.responder = responder
         self.by_system = by_system  # responder(row, prompt, system): поля parse йдуть паралельно
+        self.researcher = researcher  # пошук у вебі: prompt → нотатка з джерелами
         self.usage = Usage()
         self.prompts: list[str] = []
         self.systems: list[str] = []
+        self.research_prompts: list[str] = []
 
     def generate(
         self, *, system: str, prompt: str, schema: type, max_output_tokens: int | None = None
@@ -41,6 +49,14 @@ class FakeLLM:
         args = (row_of(prompt), prompt, system) if self.by_system else (row_of(prompt), prompt)
         reply = self.responder(*args)
         return reply if isinstance(reply, str) else json.dumps(reply, ensure_ascii=False)
+
+    def research(self, *, system: str, prompt: str) -> ResearchFindings:
+        if self.researcher is None:
+            raise AssertionError(f"research не очікувався: {prompt[:80]}")
+        self.research_prompts.append(prompt)
+        self.usage.add(input_tokens=len(system + prompt) // 3, output_tokens=40)
+        self.usage.add_searches(1)
+        return self.researcher(prompt)
 
     def cost(self) -> float | None:
         return self.usage.cost(0.30, 2.50)

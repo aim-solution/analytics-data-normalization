@@ -10,7 +10,6 @@
 from __future__ import annotations
 
 import re
-from collections import Counter
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -31,7 +30,7 @@ from adn.llm import LLMClient
 from adn.parsing import include_scope
 from adn.prompts import split_system
 from adn.rules import PatternError, _atomic_write, _read_yaml, row_key
-from adn.schemas import ResponseError, SplitAnswer, SplitItem
+from adn.schemas import RecheckRequest, ResponseError, SplitAnswer, SplitItem
 
 TASK = "split"
 SPLIT_PROMPT_CHARS = 6000  # декларацію не обрізаємо: маркери шукаються в повному тексті
@@ -66,7 +65,7 @@ class Piece:
 class SplitStats:
     rows: int  # рядків у файлі
     scope: int  # рядків у області (include = true)
-    candidates: int  # рядків із кількома кількостями
+    candidates: int  # рядків із кількістю в тексті (до моделі)
     split: int
     single: int
     failed: int
@@ -119,23 +118,20 @@ class SplitCache:
 
 
 # Кількість — число з одиницею або лічильним словом після нього, якою б вона не була: м3, кг, л,
-# шт, «рулонів» (рушій одиниць не знає й не тлумачить). Один товар зазвичай має по одній кількості
-# в кількох одиницях («76 м3 — 1056 шт»); кілька товарів — кілька кількостей ОДНІЄЇ одиниці
-# («28,8 м.кв; 316,8 м.кв»). Не кількість: число всередині розміру («1200х600х50мм»), роздільник
-# розміру («57х3») і величина «на одиницю» («35 кг/м3»).
+# шт, «рулонів» (рушій одиниць не знає й не тлумачить). Не кількість: число всередині розміру
+# («1200х600х50мм»), роздільник розміру («57х3») і величина «на одиницю» («35 кг/м3»).
 _AMOUNT = re.compile(r"(?<![xх×*\d.,])\d+(?:[.,]\d+)?\s*([^\W\d_]+)([23³²]?)(\s*/)?", re.IGNORECASE)
 _SIZE_SEPARATORS = {"x", "х", "×"}
 
 
 def is_candidate(text: str) -> bool:
-    """Щонайменше дві кількості в одній одиниці — можливо, кілька товарів."""
-    units: Counter[str] = Counter()
-    for word, power, per in _AMOUNT.findall(text):
-        unit = word.casefold()
-        if per or unit in _SIZE_SEPARATORS:
-            continue
-        units[(unit + power.replace("³", "3").replace("²", "2"))[:4]] += 1
-    return any(count >= 2 for count in units.values())
+    """У рядку є хоч одна кількість — модель вирішує, скільки в ньому товарів і яка кількість кожного.
+
+    Рядок одного товару теж іде в модель: його кількість («41,472 м3») потрібна аналітикові
+    (item_quantity, item_unit), а знайти її в тексті й назвати одиницю — рішення моделі."""
+    return any(
+        not per and word.casefold() not in _SIZE_SEPARATORS for word, _power, per in _AMOUNT.findall(text)
+    )
 
 
 # ── Розрізання за маркерами ──────────────────────────────────────────────────
@@ -223,8 +219,13 @@ def shares(items: list[SplitItem]) -> list[float]:
 
 
 def pieces(text: str, answer: SplitAnswer) -> list[Piece]:
-    """Записи-товари ринку (target) з частками; товари поза ринком лише займають свою частку."""
+    """Записи-товари ринку (target) з частками; товари поза ринком лише займають свою частку.
+
+    Один товар у рядку — текст лишається цілим: різати нічого, а той самий опис зберігає свої
+    вже вирішені правила й групи research."""
     header, spans, footer = cut(text, answer)
+    if len(answer.items) == 1:
+        spans, header, footer = [text], "", ""
     result = []
     for item, span, share in zip(answer.items, spans, shares(answer.items), strict=True):
         if item.target:
@@ -239,8 +240,40 @@ def pieces(text: str, answer: SplitAnswer) -> list[Piece]:
     return result
 
 
-def _validate(answer: SplitAnswer, text: str) -> SplitAnswer:
+_SUM_TOLERANCE = 0.001  # відносна похибка суми кількостей (округлення в декларації)
+_WHY_TOTAL = "кількість одного товару дорівнює сумі інших — можливо, це підсумок, а не товар"
+
+
+def total_item(items: list[SplitItem]) -> SplitItem | None:
+    """Товар, чия кількість дорівнює сумі кількостей щонайменше двох інших у тій самій одиниці.
+
+    Арифметика, не знання про ринок: така «кількість» зазвичай — загальна сума рядка, записана перед
+    переліком товарів. Тоді вона потрапила б у записи двічі (і забрала б собі половину ваги рядка)."""
+    for item in items:
+        if item.quantity is None or not item.unit:
+            continue
+        unit = item.unit.casefold()
+        others = [
+            o.quantity for o in items if o is not item and o.quantity and (o.unit or "").casefold() == unit
+        ]
+        if len(others) >= 2 and abs(sum(others) - item.quantity) <= _SUM_TOLERANCE * item.quantity:
+            return item
+    return None
+
+
+def _validate(answer: SplitAnswer, text: str, warned: set[str]) -> SplitAnswer:
     cut(text, answer)
+    total = total_item(answer.items)
+    if total is not None and text not in warned:
+        # Один раз: модель може наполягти (тоді це справді окремий товар) — рішення за нею.
+        warned.add(text)
+        raise RecheckRequest(
+            f"Кількість товару «{total.start}» ({total.quantity:g} {total.unit}) дорівнює сумі кількостей "
+            "інших товарів рядка в тій самій одиниці. Схоже, це загальна кількість, записана перед "
+            "переліком, а не окремий товар: тоді не включай її в items (ці слова належать шапці). "
+            "Якщо це справді окремий товар — поверни ту саму відповідь.",
+            _WHY_TOTAL,
+        )
     return answer
 
 
@@ -276,6 +309,7 @@ def split_rows(
     pending = sorted((t for t in counts if cache.get(t) is None), key=lambda t: -counts[t])
 
     system = split_system(config)
+    warned: set[str] = set()  # рядки, де модель уже бачила зауваження про підсумок
     used = 0
     remaining_rows = sum(counts[t] for t in pending)
     total_rows = sum(counts.values())
@@ -288,7 +322,7 @@ def split_rows(
             text=text,
             similar=[],
             schema=SplitAnswer,
-            validate=lambda a, t=text: _validate(a, t),
+            validate=lambda a, t=text: _validate(a, t, warned),
             retries=options.retries,
             prompt_chars=SPLIT_PROMPT_CHARS,
             clip_mode=ClipMode.HEAD,

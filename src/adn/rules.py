@@ -11,7 +11,7 @@ import os
 import re
 import tempfile
 import threading
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from decimal import Decimal
 from functools import wraps
 from pathlib import Path
@@ -90,12 +90,26 @@ def match_mask(texts: pl.Series, pattern: str) -> pl.Series:
     return texts.str.contains(full_pattern(pattern)).fill_null(False)
 
 
-# Шаблон значення: `{}` замінюється числом, яке захоплює єдина група `(…)` патерна
-# («{} mm» + `(\d+)x\d+x\d+\s*mm`). Один патерн закриває всі рядки з такою ознакою.
+# Шаблон значення: кожен `{}` замінюється числом, яке захоплює група `(…)` патерна з тим самим
+# порядковим номером («{} mm» + `(\d+)x\d+x\d+\s*mm`; «{}x{}» + `(\d+)\*(\d+)`). Формат значення —
+# від моделі; рушій лише підставляє числа рядка. Один патерн закриває всі рядки з такою ознакою.
 # `{}*0.001 кг` — число з групи множиться на множник, який дала модель (рядок пише іншу одиницю).
 VALUE_SLOT = "{}"
 _SLOT = re.compile(r"\{\}(?:\*(\d+(?:\.\d+)?))?")
 _NUMBER_TEXT = re.compile(r"^(?:\d+(?:[.,]\d+)?|[.,]\d+)$")  # «.75mm» — теж число
+
+
+# Група, що захоплює число (`(\d+)`, `(\d+(?:\.\d+)?)`, `(\d+[.,]?\d*)`…): лише цифри, десятковий
+# роздільник і квантори. Така група приводиться до повного числа з крапкою чи комою, інакше з «1,75мм»
+# група `(\d+(?:\.\d+)?)\s*мм` бере «75» — шматок числа, а не число.
+_NUMBER_PIECE = r"(?:\\d|\\\.|\[[.,\\]+\]|[.,?*+]|\(\?:(?:\\d|\\\.|\[[.,\\]+\]|[.,?*+])+\))"
+_NUMBER_CAPTURE = re.compile(rf"\((?!\?)\\d{_NUMBER_PIECE}*\)")
+NUMBER_GROUP = "(\\d+(?:[.,]\\d+)?)"
+
+
+def widen_number_groups(pattern: str) -> str:
+    """Кожна група-число патерна захоплює число повністю: цілу частину й дробову після «.» або «,»."""
+    return _NUMBER_CAPTURE.sub(lambda _m: NUMBER_GROUP, pattern)
 
 
 def is_template(value: str) -> bool:
@@ -207,39 +221,56 @@ def scaled_template(template: str, scale: float | None) -> str:
     return template.replace(VALUE_SLOT, f"{VALUE_SLOT}*{factor}", 1)
 
 
-def fill_template(template: str, raw: str | None) -> str | None:
-    """Шаблон + число з групи → значення рядка («{}*0.001 кг» + «500» → «0.5 кг»); не число — None."""
-    number = canonical_number(raw)
-    slot = _SLOT.search(template)
-    if number is None or slot is None:
+def template_slots(template: str) -> int:
+    return len(_SLOT.findall(template))
+
+
+def fill_template(template: str, raw: str | Sequence[str | None] | None) -> str | None:
+    """Шаблон + числа з груп → значення рядка («{}*0.001 кг» + «500» → «0.5 кг»,
+    «{}x{}» + («1200», «600») → «1200x600»). Слот бере число групи з тим самим порядковим номером;
+    не число чи бракує групи — None."""
+    raws = [raw] if raw is None or isinstance(raw, str) else list(raw)
+    slots = list(_SLOT.finditer(template))
+    if not slots or len(raws) < len(slots):
         return None
-    if slot.group(1):
-        number = canonical_number(format((Decimal(number) * Decimal(slot.group(1))).normalize(), "f"))
-    return template[: slot.start()] + str(number) + template[slot.end() :]
+    out, at = [], 0
+    for slot, item in zip(slots, raws, strict=False):
+        number = canonical_number(item)
+        if number is None:
+            return None
+        if slot.group(1):
+            number = canonical_number(format((Decimal(number) * Decimal(slot.group(1))).normalize(), "f"))
+        out += [template[at : slot.start()], str(number)]
+        at = slot.end()
+    return "".join([*out, template[at:]])
 
 
 def extract_values(texts: pl.Series, pattern: str, value: str) -> pl.Series:
-    """Значення правила для кожного рядка: `value` (або число з групи для шаблону) / null.
+    """Значення правила для кожного рядка: `value` (або числа з груп для шаблону) / null.
 
-    Шаблон, що захоплює в рядку кілька різних чисел, цей рядок не вирішує: значення неоднозначне."""
+    Шаблон, що в рядку дає кілька різних значень (різні збіги — різні числа), цей рядок не
+    вирішує: значення неоднозначне."""
+    if is_template(value):
+        pattern = widen_number_groups(pattern)  # і для правил, збережених до цього розширення
     mask = match_mask(texts, pattern)
     if not is_template(value):
         return pl.select(pl.when(mask).then(pl.lit(value)).otherwise(None)).to_series()
     full = full_pattern(pattern)
+    groups = [f"g{n}" for n in range(1, template_slots(value) + 1)]
     found = (
         pl.DataFrame({"i": pl.int_range(len(texts), eager=True), "m": texts.str.extract_all(full)})
         .explode("m")
         .drop_nulls("m")
-        .with_columns(pl.col("m").str.extract(full, 1).alias("g"))
-        .drop_nulls("g")
-        .group_by("i")
-        .agg(pl.col("g").unique())
+        .with_columns(pl.col("m").str.extract(full, n).alias(g) for n, g in enumerate(groups, 1))
     )
+    options: dict[int, set[str | None]] = {}
+    for i, *raws in found.select("i", *groups).iter_rows():
+        options.setdefault(i, set()).add(fill_template(value, raws))
     filled: list[str | None] = [None] * len(texts)
-    for i, groups in found.iter_rows():
-        numbers = {canonical_number(raw) for raw in groups} - {None}
-        if len(numbers) == 1:
-            filled[i] = fill_template(value, numbers.pop())
+    for i, values in options.items():
+        values.discard(None)
+        if len(values) == 1:
+            filled[i] = values.pop()
     return pl.Series("value", filled, dtype=pl.String)
 
 
@@ -578,6 +609,10 @@ class PendingStore:
     @_locked
     def items(self) -> list[tuple[str, str, dict[str, object]]]:
         return [(field, key, entry) for field, entries in self.data.items() for key, entry in entries.items()]
+
+    def keys(self) -> set[str]:
+        """Хеші рядків, що чекають review (за будь-якою характеристикою)."""
+        return {key for entries in self.data.values() for key in entries}
 
     @_locked
     def drop(self, field: str, keys: Iterable[str]) -> int:
