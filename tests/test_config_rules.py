@@ -25,6 +25,8 @@ from adn.rules import (
 )
 from adn.schemas import ExtractAnswer, FilterAnswer, parse_answer
 
+TEMPLATES = Path("src/adn/templates/configs")
+
 
 def write(tmp_path: Path, text: str) -> Path:
     path = tmp_path / "config.yaml"
@@ -33,7 +35,7 @@ def write(tmp_path: Path, text: str) -> Path:
 
 
 def test_thermal_insulation_example_config_loads() -> None:
-    cfg = load_config(Path("examples/thermal-insulation.config.yaml"), require_fields=True)
+    cfg = load_config(TEMPLATES / "thermal-insulation.config.yaml", require_fields=True)
     assert cfg.name == "Теплоізоляційні матеріали"
     specs = cfg.field_specs()
     assert [s.name for s in specs] == [
@@ -52,7 +54,7 @@ def test_thermal_insulation_example_config_loads() -> None:
 
 @pytest.mark.parametrize("source", ["pdv", "customs"])
 def test_advertising_sheets_example_configs_load(source: str) -> None:
-    cfg = load_config(Path(f"examples/advertising-sheets.{source}.config.yaml"), require_fields=True)
+    cfg = load_config(TEMPLATES / f"advertising-sheets.{source}.config.yaml", require_fields=True)
     specs = cfg.field_specs()
     names = ["тип", "Brand", "розмір", "товщина"] + (["кг", "м²"] if source == "customs" else [])
     assert [s.name for s in specs] == names

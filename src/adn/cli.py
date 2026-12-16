@@ -31,6 +31,7 @@ from adn.ui import (
     print_usage,
     step_progress,
 )
+from adn.workspace import init_workspace
 
 # Схема джерела даних (реєстр ПДВ, митні декларації): колонка, вікно промпта, ключ каталогу.
 # Не знання про ринок — усе ринкове приходить із config.yaml.
@@ -87,6 +88,34 @@ customs_app = typer.Typer(
 )
 app.add_typer(pdv_app, name="pdv")
 app.add_typer(customs_app, name="customs")
+
+
+
+@app.command("init")
+def init_command(
+    folder: Annotated[
+        Path,
+        typer.Argument(help="Робоча папка (створюється, якщо немає).", show_default="поточна"),
+    ] = Path(),
+) -> None:
+    """Створює робочу папку: configs/, data/input, data/output, .env і приклади конфігів.
+
+    Наявні файли (зокрема .env) не перезаписуються — команду можна запускати повторно.
+    """
+    root = folder.resolve()
+    items = init_workspace(root)
+    for item in items:
+        mark = "[green]+[/]" if item.created else "[dim]=[/]"
+        console.print(f"{mark} {item.path.relative_to(root).as_posix()}")
+    new = sum(i.created for i in items)
+    console.print(f"\nГотово: {root} (створено {new}, без змін {len(items) - new}).")
+    console.print(
+        "Далі: заповніть [bold].env[/] (провайдер LLM), покладіть xlsx у data/input/ і запускайте "
+        "команди з цієї папки:\n"
+        "  adn pdv filter my-project -c configs/examples/thermal-insulation.config.yaml "
+        "-f data/input/file.xlsx"
+    )
+
 
 _PROJECT_RE = re.compile(r"^[\w][\w.\- ]*$")
 

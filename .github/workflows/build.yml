@@ -51,6 +51,9 @@ jobs:
           printf '# Ukrainian: Теплоізоляція\nLLM_PROVIDER=vertex\n' > .env
           ${{ matrix.binary }} pdv filter --help > help.txt
           grep -q "Відсіює" help.txt
+          # init must find its bundled templates inside the binary
+          mkdir ws && ${{ matrix.binary }} init ws
+          test -f ws/configs/examples/thermal-insulation.config.yaml
       - name: Rename
         run: mv ${{ matrix.binary }} ${{ matrix.asset }}
       - uses: actions/upload-artifact@v4

@@ -23,7 +23,7 @@ Requires Python 3.11+.
 ```bash
 python -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"
-cp .env.example .env
+adn init            # folders, .env and example configs in the current directory
 ```
 
 Then choose an LLM provider in `.env`:
@@ -31,7 +31,7 @@ Then choose an LLM provider in `.env`:
 - **Vertex AI** (default): set `GOOGLE_CLOUD_PROJECT`, then run `gcloud auth application-default login`.
 - **Gemini API**: set `LLM_PROVIDER=gemini` and `GEMINI_API_KEY`.
 
-`.env.example` documents the model and timeouts. Token usage is read from the API response; set the optional `LLM_PRICE_*` variables to also see an estimated cost.
+The generated `.env` documents the model and timeouts (template: `src/adn/templates/env.example`). Token usage is read from the API response; set the optional `LLM_PRICE_*` variables to also see an estimated cost.
 Check the install with `adn --version`.
 
 ## Describe the market
@@ -70,7 +70,7 @@ field is one more pass over the file.
 Write it the way you would brief a colleague: no brand lists, sizes or spelling variants —
 the model and the saved patterns handle those. The config is a reference, not a rulebook: the
 model follows it wherever it speaks, and where it is silent it decides from its own knowledge of
-the market (with thinking on, see `.env.example`). Each field — its name, `hint` and allowed
+the market (with thinking on, see the generated `.env`). Each field — its name, `hint` and allowed
 values — is part of that brief.
 
 A closed value still needs a cue of the item itself in the row (a word, an abbreviation, a
@@ -79,12 +79,12 @@ another field's saved pattern already captures (a brand, a product line). Cues n
 `description` or `hint` are always accepted. If a closed list changes, saved values outside it
 are dropped on the next `parse`.
 
-The more specific the `description`, the better the results. Working examples live in [`examples/`](examples/).
+The more specific the `description`, the better the results. Working examples live in [`src/adn/templates/configs/`](src/adn/templates/configs/) and are copied to `configs/examples/` by `adn init`.
 
 ## Flow
 
 ```bash
-CFG=examples/thermal-insulation.config.yaml
+CFG=configs/examples/thermal-insulation.config.yaml
 FILE=data/input/declarations.xlsx
 
 adn customs filter my-project -c $CFG -f $FILE   # 1. mark rows in scope   → column `include`
@@ -171,7 +171,21 @@ download the artifacts from the run.
 **Running it** (analyst):
 
 1. Make a working folder and put the binary in it. Rename it to `adn` (macOS) or `adn.exe` (Windows).
-2. In the same folder create `.env` (the template is `.env.example` in the repo):
+2. Create the folder structure with one command (safe to repeat, never overwrites existing files):
+
+   ```bash
+   ./adn init        # macOS      |      .\adn.exe init     # Windows
+   ```
+
+   ```
+   .env                 # credentials: fill in, never share
+   configs/examples/    # example market configs; copy one to configs/ and edit
+   data/input/          # put source xlsx files here
+   data/output/         # created results per project (patterns, decisions)
+   ```
+
+   `adn init some-folder` sets up a different folder instead of the current one.
+3. Fill in `.env`:
 
    ```ini
    # Vertex AI (default)           # or Gemini API
@@ -179,17 +193,17 @@ download the artifacts from the run.
    GOOGLE_CLOUD_PROJECT=my-project GEMINI_API_KEY=...
    ```
 
-   For Vertex, run `gcloud auth application-default login` once. All other `.env.example` settings are optional.
-3. Put the config and input xlsx in the folder (or under `data/input/`) and run from that folder:
+   For Vertex, run `gcloud auth application-default login` once. All other settings in the file are optional.
+4. Put your input xlsx in `data/input/`, copy an example config to `configs/` and edit it, then run from the working folder:
 
    ```bash
    # macOS
    chmod +x adn
    xattr -d com.apple.quarantine adn      # once, if macOS blocks the downloaded file
-   ./adn pdv filter my-project -c market.config.yaml -f data.xlsx
+   ./adn pdv filter my-project -c configs/market.config.yaml -f data/input/data.xlsx
 
    # Windows (PowerShell)
-   .\adn.exe pdv filter my-project -c market.config.yaml -f data.xlsx
+   .\adn.exe pdv filter my-project -c configs/market.config.yaml -f data/input/data.xlsx
    ```
 
 `.env` is read from the **current directory**, and results are written to `data/output/<project>/` there,
@@ -214,5 +228,5 @@ Code map: `engine.py` (pick → ask → validate → apply loop), `filtering.py`
 - The config (`name`, `description`, `fields`: list, `values` + `hint`, `measure`, free text) is the contract for a future
   service with a form that builds it; a JSON Schema can be exported from the pydantic `MarketConfig`.
 - The VAT and customs configs of one market differ only by a short paragraph about the source (see
-  `examples/advertising-sheets.*.config.yaml`); a service would keep one market definition plus per-source notes.
+  `configs/examples/advertising-sheets.*.config.yaml`); a service would keep one market definition plus per-source notes.
 - The form can collect the `description` step by step (what is in, what is out, the unit of volume) and the fields from a table.
