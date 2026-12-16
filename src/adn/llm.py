@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 import time
+import warnings
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Protocol
@@ -11,6 +12,19 @@ from typing import Protocol
 from pydantic import BaseModel
 
 from adn.settings import LLMSettings
+
+# google-auth попереджає, що вхід через `gcloud auth application-default login` не має quota project.
+# Для Vertex це інформація без дії для аналітика (квота йде на проєкт із GOOGLE_CLOUD_PROJECT), а
+# виставляти quota project не можна: потрібне право serviceusage.services.use, якого немає в «Vertex AI User».
+# Справжні збої прав і квоти пояснює doctor.explain_llm_error.
+_QUOTA_WARNING = "Your application has authenticated using end user credentials from Google Cloud SDK"
+
+
+def quiet_known_warnings() -> None:
+    warnings.filterwarnings("ignore", message=_QUOTA_WARNING, category=UserWarning)
+
+
+quiet_known_warnings()
 
 
 class LLMError(RuntimeError):

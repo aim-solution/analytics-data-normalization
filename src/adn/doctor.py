@@ -134,6 +134,12 @@ def explain_llm_error(text: str, settings: LLMSettings) -> str:
         return f"Ключ GEMINI_API_KEY недійсний. Створіть новий ({AI_STUDIO_URL}) і виконайте `adn setup`."
     if needs_relogin(text, settings):
         return f"Вхід у Google Cloud недійсний або термін його дії минув. Виконайте: {ADC_LOGIN}"
+    if "user_project_denied" in low or "quota project" in low or "serviceusage.services.use" in low:
+        return (
+            "Вхід у Google Cloud привʼязаний до проєкту квоти, до якого у вас немає доступу. Скиньте його: "
+            "gcloud auth application-default set-quota-project <ID вашого проєкту> "
+            "(або зверніться до адміністратора проєкту)."
+        )
     if "permission_denied" in low or "403" in low:
         if settings.provider == "vertex":
             return (

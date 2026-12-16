@@ -141,6 +141,29 @@ def test_expired_vertex_login_is_recognised_and_explained(raw: str) -> None:
     assert not doctor.needs_relogin("429 RESOURCE_EXHAUSTED", vertex)
 
 
+def test_quota_project_errors_point_to_set_quota_project() -> None:
+    raw = "403 USER_PROJECT_DENIED: Caller does not have required permission to use project"
+    text = doctor.explain_llm_error(raw, settings(provider="vertex", project="p"))
+    assert "set-quota-project" in text and "Vertex AI User" not in text
+
+
+def test_known_end_user_credentials_warning_is_silenced_but_others_are_not() -> None:
+    import warnings
+
+    from adn import llm
+
+    message = (
+        "Your application has authenticated using end user credentials from Google Cloud SDK "
+        "without a quota project. You might receive a \"quota exceeded\" error."
+    )
+    with warnings.catch_warnings(record=True) as seen:
+        warnings.simplefilter("always")
+        llm.quiet_known_warnings()
+        warnings.warn(message, UserWarning, stacklevel=2)
+        warnings.warn("щось інше", UserWarning, stacklevel=2)
+    assert [str(w.message) for w in seen] == ["щось інше"]
+
+
 def test_ping_reports_success_and_explained_failure() -> None:
     class Ok:
         def generate(self, **kwargs: object) -> str:
