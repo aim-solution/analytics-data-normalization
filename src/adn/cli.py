@@ -819,6 +819,8 @@ def check_config_command(
             kind = f"перелік із {len(spec.values)} значень"
         else:
             kind = "вільний текст"
+        if spec.is_derived:
+            kind += f", похідна від «{escape(str(spec.source))}» (не з тексту опису)"
         console.print(f"    • {escape(spec.name)} — {kind}")
     if market.codes:
         console.print(f"  Коди товару: {', '.join(market.codes)}")

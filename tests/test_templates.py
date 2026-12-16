@@ -8,10 +8,11 @@ from pathlib import Path
 
 import pytest
 import typer.main
+import yaml
 from typer.testing import CliRunner
 
 from adn import cli
-from adn.config import RESERVED_COLUMNS, load_config
+from adn.config import RESERVED_COLUMNS, MarketConfig, load_config
 from adn.workspace import init_workspace
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -52,6 +53,16 @@ def test_config_guide_lists_every_reserved_column_and_the_ai_prompt() -> None:
     for column in RESERVED_COLUMNS:
         assert column in guide, f"посібник не згадує зарезервовану колонку {column}"
     assert "Запит для асистента" in guide and "type: measure" in guide
+
+
+def test_config_guide_example_of_a_derived_field_is_a_valid_config() -> None:
+    """Приклад `from` у посібнику — робочий: асистент і аналітик копіюють його як є."""
+    guide = (TEMPLATES / "docs" / "config-guide.md").read_text(encoding="utf-8")
+    [snippet] = [block for block in guide.split("```yaml")[1:] if "from: розміри" in block]
+    fields = yaml.safe_load("fields:\n" + snippet.split("```")[0])["fields"]
+    market = MarketConfig.model_validate({"name": "A", "description": "B", "fields": fields})
+    [derived] = [spec for spec in market.field_specs() if spec.is_derived]
+    assert derived.source == "розміри" and derived.is_measure
 
 
 def test_docs_mention_only_commands_that_exist() -> None:

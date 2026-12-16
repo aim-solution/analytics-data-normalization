@@ -364,6 +364,15 @@ def test_check_config_command(tmp_path: Path) -> None:
     assert "вільний текст" in result.output and "перелік із 2 значень" in result.output
     assert "вимір" in result.output and "Опис короткий" in result.output
 
+    derived = tmp_path / "derived.yaml"
+    derived.write_text(
+        'name: М\ndescription: д\nfields:\n  "розміри": "мм"\n'
+        '  "товщина":\n    type: measure\n    from: розміри\n    hint: "в мм, «50 мм»"\n',
+        encoding="utf-8",
+    )
+    shown = runner.invoke(cli.app, ["check-config", str(derived)])
+    assert shown.exit_code == 0 and "похідна від «розміри»" in shown.output
+
     bad = tmp_path / "bad.yaml"
     bad.write_text("name: М\ndescription: д\nfields:\n  include: x\n", encoding="utf-8")
     failed = runner.invoke(cli.app, ["check-config", str(bad)])
