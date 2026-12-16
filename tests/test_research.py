@@ -743,7 +743,9 @@ def test_customs_split_rows_share_a_group_and_rows_out_of_scope_stay_out(
         return {"items": items}
 
     def llm(command: str) -> FakeLLM:
-        return FakeLLM(split_llm) if command == "split" else FakeLLM(answers, by_system=True, researcher=found)
+        if command == "split":
+            return FakeLLM(split_llm)
+        return FakeLLM(answers, by_system=True, researcher=found)
 
     monkeypatch.setattr(cli, "_llm", llm)
     base = ["-c", str(config), "-f", str(source)]
