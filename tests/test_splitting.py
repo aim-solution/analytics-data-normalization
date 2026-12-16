@@ -89,9 +89,19 @@ def declarations() -> pl.DataFrame:
     )
 
 
-def run(frame, llm, tmp_path, **options):
+def run(frame, llm, tmp_path, *, all_quantities: bool = True, **options):
+    """Типово — з кількістю й однотоварних рядків (повний сценарій); False — стара поведінка."""
     cache = SplitCache(tmp_path / "splits.yml").load()
-    return split_rows(frame, COLUMN, market(), llm, cache, LoopOptions(**options), ("GRN", "KOL1", "KOL2"))
+    return split_rows(
+        frame,
+        COLUMN,
+        market(),
+        llm,
+        cache,
+        LoopOptions(**options),
+        ("GRN", "KOL1", "KOL2"),
+        all_quantities=all_quantities,
+    )
 
 
 def test_cut_finds_repeated_names_in_order_with_shared_header_and_footer() -> None:
@@ -245,19 +255,43 @@ def test_already_split_file_is_refused(tmp_path: Path) -> None:
         run(once, FakeLLM(answers), tmp_path)
 
 
-def test_candidate_is_any_row_with_a_quantity() -> None:
+def test_candidate_needs_two_quantities_by_default() -> None:
     assert is_candidate(IZOVAT)
-    assert is_candidate(SINGLE)  # один товар: модель дає його кількість
-    assert is_candidate("IZOVAT 90 плита - 20.736 М3")
-    assert is_candidate("КІЛЬКІСТЬ - 20.736 М3 - 288 ШТ")
+    assert not is_candidate(SINGLE)
+    assert not is_candidate("КІЛЬКІСТЬ - 20.736 М3 - 288 ШТ")  # один товар у двох одиницях
+    assert not is_candidate("густина 35 кг/м3, 120 кг/м3; 10 м3")
+    assert is_candidate("10 упаковок; 12 упаковок")
+    assert is_candidate("ALU M 20x1000 - 150 рулонів. ALU M 30x1000 - 180 рулонів.")
     assert is_candidate("47,52м3Плита 21,12м3")
+    assert not is_candidate("IZOVAT 90 плита - 20.736 М3")
     # Одиниці будь-якого ринку, не лише з переліку: рушій їх не тлумачить.
-    assert is_candidate("Олія соняшникова 5 л")
-    assert is_candidate("Черевики шкіряні 12 пар")
+    assert is_candidate("Олія соняшникова 5 л; Олія оливкова 10 л")
+    assert is_candidate("Черевики шкіряні 12 пар; Чоботи 8 пар")
+    assert not is_candidate("Труба сталева 57х3, 1200х600х50мм - 10 М3")
+
+
+def test_candidate_with_all_quantities_is_any_row_with_a_quantity() -> None:
+    def every(text: str) -> bool:
+        return is_candidate(text, all_quantities=True)
+
+    assert every(IZOVAT)
+    assert every(SINGLE)  # один товар: модель дає його кількість
+    assert every("IZOVAT 90 плита - 20.736 М3")
+    assert every("КІЛЬКІСТЬ - 20.736 М3 - 288 ШТ")
+    assert every("Олія соняшникова 5 л")
+    assert every("Черевики шкіряні 12 пар")
     # Розмір, роздільник розміру й величина «на одиницю» — не кількість.
-    assert not is_candidate("Плити IZOVAT 90, 1200х600х100мм")
-    assert not is_candidate("Труба сталева 57х3")
-    assert not is_candidate("густина 35 кг/м3")
+    assert not every("Плити IZOVAT 90, 1200х600х100мм")
+    assert not every("Труба сталева 57х3")
+    assert not every("густина 35 кг/м3")
+
+
+def test_single_product_rows_skip_the_model_unless_asked(tmp_path: Path) -> None:
+    llm = FakeLLM(answers)
+    result = run(declarations(), llm, tmp_path, all_quantities=False)
+    assert llm.usage.calls == 3  # IZOVAT (двічі у файлі) + MIXED + PIPES; SINGLE — без моделі
+    single = result.frame.filter(pl.col(COLUMN) == SINGLE)
+    assert single["item_quantity"].to_list() == [None] and single["item_count"].to_list() == [1]
 
 
 # ── CLI ──────────────────────────────────────────────────────────────────────

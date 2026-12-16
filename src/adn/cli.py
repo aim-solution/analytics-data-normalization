@@ -612,6 +612,7 @@ def _run_split(
     max_calls: int,
     fresh: bool,
     source: Source,
+    all_quantities: bool = False,
 ) -> StepResult:
     target = _out_dir(project)
     cache = SplitCache(target / "splits.yml")
@@ -633,7 +634,17 @@ def _run_split(
         llm = _llm("split")
         options = _options(max_calls, source, market)
         with step_progress("split") as on_step:
-            result = split_rows(frame, col, market, llm, cache, options, source.amount_columns, on_step)
+            result = split_rows(
+                frame,
+                col,
+                market,
+                llm,
+                cache,
+                options,
+                source.amount_columns,
+                on_step,
+                all_quantities=all_quantities,
+            )
     except KeyboardInterrupt:
         console.print("\n[yellow]Перервано.[/] Розбиті описи збережено — повторіть команду, щоб продовжити.")
         raise typer.Exit(130) from None
@@ -723,6 +734,14 @@ def _bind_source(group: typer.Typer, source: Source) -> None:
         output: OutputOpt = None,
         max_calls: MaxCallsOpt = 500,
         fresh: FreshOpt = False,
+        all_quantities: Annotated[
+            bool,
+            typer.Option(
+                "--all-quantities",
+                help="Питати модель і про рядки з одним товаром, щоб заповнити його кількість та "
+                "одиницю [dim](приблизно вдвічі більше викликів)[/].",
+            ),
+        ] = False,
     ) -> None:
         """Розбиває рядок із кількома товарами на окремі записи товарів ринку.
 
@@ -731,8 +750,10 @@ def _bind_source(group: typer.Typer, source: Source) -> None:
         одиницею товару ([bold]item_quantity[/], [bold]item_unit[/]) і пропорційно поділеними
         числовими колонками; товари поза ринком відкидаються. Розбиття кешується в
         [bold]splits.yml[/]. Повторний split запускайте на результаті filter, не split.
+        Рядок з одним товаром лишається цілим без моделі (його кількість не заповнюється), якщо
+        не вказано [bold]--all-quantities[/].
         """
-        _run_split(project, config, file, output, max_calls, fresh, source)
+        _run_split(project, config, file, output, max_calls, fresh, source, all_quantities)
 
 
 @app.command("run")

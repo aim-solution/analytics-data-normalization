@@ -265,7 +265,7 @@ def _new_sheet(
     workbook: Workbook, name: str, columns: Sequence[str], width: int, *, hidden: Sequence[int] = ()
 ):
     sheet = workbook.create_sheet(title=name[:31])
-    for position in hidden:  # службові колонки (ключі для формул) — сховані
+    for position in hidden:  # службові колонки (ключі рядка й групи) — сховані
         sheet.column_dimensions[get_column_letter(position + 1)].hidden = True
     sheet.freeze_panes = "A2"
     sheet.auto_filter.ref = f"A1:{get_column_letter(max(width, 1))}1"

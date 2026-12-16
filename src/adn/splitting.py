@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import re
+from collections import Counter
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -124,14 +125,22 @@ _AMOUNT = re.compile(r"(?<![xх×*\d.,])\d+(?:[.,]\d+)?\s*([^\W\d_]+)([23³²]?)
 _SIZE_SEPARATORS = {"x", "х", "×"}
 
 
-def is_candidate(text: str) -> bool:
-    """У рядку є хоч одна кількість — модель вирішує, скільки в ньому товарів і яка кількість кожного.
+def is_candidate(text: str, *, all_quantities: bool = False) -> bool:
+    """Чи йде рядок у модель: щонайменше дві кількості в одній одиниці — можливо, кілька товарів.
 
-    Рядок одного товару теж іде в модель: його кількість («41,472 м3») потрібна аналітикові
-    (item_quantity, item_unit), а знайти її в тексті й назвати одиницю — рішення моделі."""
-    return any(
-        not per and word.casefold() not in _SIZE_SEPARATORS for word, _power, per in _AMOUNT.findall(text)
-    )
+    Один товар зазвичай має по одній кількості в кількох одиницях («76 м3 — 1056 шт»); кілька
+    товарів — кілька кількостей ОДНІЄЇ одиниці («28,8 м.кв; 316,8 м.кв»).
+    `all_quantities` — і рядок з однією кількістю: модель назве кількість і одиницю товару
+    (item_quantity, item_unit). Це приблизно вдвічі більше викликів, тож лише на вимогу."""
+    units: Counter[str] = Counter()
+    for word, power, per in _AMOUNT.findall(text):
+        unit = word.casefold()
+        if per or unit in _SIZE_SEPARATORS:
+            continue
+        if all_quantities:
+            return True
+        units[(unit + power.replace("³", "3").replace("²", "2"))[:4]] += 1
+    return any(count >= 2 for count in units.values())
 
 
 # ── Розрізання за маркерами ──────────────────────────────────────────────────
@@ -289,6 +298,8 @@ def split_rows(
     options: LoopOptions,
     amount_columns: tuple[str, ...] = (),
     on_step: StepCallback | None = None,
+    *,
+    all_quantities: bool = False,
 ) -> SplitResult:
     if ITEM_TEXT_COLUMN in frame.columns:
         raise ValueError(
@@ -301,7 +312,10 @@ def split_rows(
     texts = normalize(frame[column])
     in_scope = scope if scope is not None else pl.Series([True] * frame.height)
 
-    candidate = [bool(s) and bool(t) and is_candidate(t) for s, t in zip(in_scope, texts, strict=True)]
+    candidate = [
+        bool(s) and bool(t) and is_candidate(t, all_quantities=all_quantities)
+        for s, t in zip(in_scope, texts, strict=True)
+    ]
     counts: dict[str, int] = {}
     for t, c in zip(texts, candidate, strict=True):
         if c:

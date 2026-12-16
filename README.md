@@ -167,8 +167,9 @@ adn customs parse  my-project -c $CFG -f $FILE   # 3. extract fields        → 
    or narrows it. A confirmed exclude never flips rows already included: they go back to the queue,
    the model judges each on its own, and that per-row decision (`rows.yml`) beats every pattern.
 2. **split** (customs only): a declaration listing several products becomes one row per in-market
-   product. Every row that states a quantity goes to the model, single-product rows too, so their
-   quantity is captured as well. It adds `item_text`, `item_share`, `item_quantity`, `item_unit` (the item's own quantity and normalized unit from the text; empty when unknown), `source_row`, `item_no`, `item_count` and `split_status`.
+   product. A row goes to the model when it states two or more quantities in the same unit (likely
+   several products). With `--all-quantities` single-product rows go too, so their quantity and unit
+   are captured as well (about twice the calls on typical customs files). It adds `item_text`, `item_share`, `item_quantity`, `item_unit` (the item's own quantity and normalized unit from the text; empty when unknown), `source_row`, `item_no`, `item_count` and `split_status`.
    Amount columns (`KOL1`, `GRN`, `USD`, …) are divided in proportion to each item's quantity in the
    unit all items of the row share (the model picks it; say in the `description` which unit matters
    for the market). Without a shared unit, equally. Out-of-market items are dropped along with their share.
@@ -286,7 +287,7 @@ it is human-readable, and you can edit it.
 | `include_patterns.yml`, `exclude_patterns.yml` | filter regexes |
 | `patterns.yml` | field → value → regexes |
 | `rows.yml` | decisions for single long rows, stored as row hashes |
-| `splits.yml` | cached split (items and quantities) of each declaration that states a quantity |
+| `splits.yml` | cached split (items and quantities) of each declaration sent to the model |
 | `pending.yml` | model proposals waiting for `review` (full row, value, pattern, reasons) |
 | `derived.yml` | derived fields: field → source value → value |
 | `research.yml` | research groups: subject, member rows, searchable fields, and values with basis, sources, origin (`model` / `analyst`) |
