@@ -107,7 +107,7 @@ class GeminiClient:
             if not settings.project:
                 raise LLMError(
                     "LLM_PROVIDER=vertex, але GOOGLE_CLOUD_PROJECT не задано. "
-                    "Заповніть .env (див. .env.example)."
+                    "Заповніть .env (створіть його командою `adn init`)."
                 )
             self._client = genai.Client(
                 vertexai=True,

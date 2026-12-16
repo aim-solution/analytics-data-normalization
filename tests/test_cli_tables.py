@@ -229,3 +229,28 @@ def test_progress_clock_keeps_running_after_task_completes(monkeypatch: pytest.M
     task = progress.tasks[0]
     now[0] += 65
     assert column.render(task).plain == "1:05"
+
+
+def test_init_creates_workspace_and_keeps_existing_files(tmp_path: Path) -> None:
+    root = tmp_path / "work"
+    result = runner.invoke(cli.app, ["init", str(root)])
+    assert result.exit_code == 0, result.output
+    for rel in ("configs", "data/input", "data/output", ".env"):
+        assert (root / rel).exists()
+    examples = sorted(p.name for p in (root / "configs/examples").glob("*.yaml"))
+    assert "thermal-insulation.config.yaml" in examples
+    assert (root / ".env").read_text(encoding="utf-8").startswith("# ")  # Cyrillic template, UTF-8
+
+    (root / ".env").write_text("GEMINI_API_KEY=secret\n", encoding="utf-8")
+    again = runner.invoke(cli.app, ["init", str(root)])
+    assert again.exit_code == 0
+    assert (root / ".env").read_text(encoding="utf-8") == "GEMINI_API_KEY=secret\n"
+    assert "створено 0" in again.output
+
+
+def test_init_example_configs_load(tmp_path: Path) -> None:
+    from adn.config import load_config
+
+    runner.invoke(cli.app, ["init", str(tmp_path)])
+    for path in (tmp_path / "configs/examples").glob("*.yaml"):
+        load_config(path, require_fields=True)
