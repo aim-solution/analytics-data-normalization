@@ -228,16 +228,15 @@ The technical columns `adn_group`, `adn_open` and `adn:<column>` are hidden. The
 without a password: only the yellow, green and empty field cells can be edited, while sorting and
 filtering still work.
 
-In the `data` sheet the assumed cells are **yellow** and hold a formula that reads the value from
-Catalog by the row's group (`adn_group`, a hidden column next to `adn_key`). An edit in Catalog
-therefore shows up at once in every row of the group. The next `parse` reads Catalog first and
-keeps the analyst's edits (`origin: analyst`). An edit is a field cell that differs from the
+In the `data` sheet the assumed cells are **yellow** and hold the plain value, so any program can
+read the file without Excel recalculating it (pandas, Power Query, ADN itself). The row's group is in
+the hidden column `adn_group` (next to `adn_key`). An edit in Catalog reaches the `data` sheet on the
+next `parse` (`--max-calls 0` is enough), which reads Catalog first and keeps the analyst's edits
+(`origin: analyst`) for every row of the group. An edit is a field cell that differs from the
 hidden `adn:<column>` (the value ADN wrote), so a Catalog older than `research.yml` (after a crash or
 `--fresh`) is not read as edits. Patterns always win over research: once a rule decides the cell,
 it is no longer an assumption.
 
-Formula cells carry no cached value until Excel (or LibreOffice) recalculates the file; the workbook
-asks for recalculation on open. ADN itself never reads them: it takes the values from `research.yml`.
 
 ### When the model's answer is not accepted
 

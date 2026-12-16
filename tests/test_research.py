@@ -28,7 +28,7 @@ from adn.research import (
     value_of_cell,
 )
 from adn.rules import PendingStore, RowMarks, ValuePatterns, row_key
-from adn.tables import write_table
+from adn.tables import read_table, write_table
 
 COLUMN = "Номенклатура товарів/послуг"
 CONFIG = {
@@ -260,7 +260,9 @@ def test_catalog_workbook_layout_and_group_edit_roundtrip(tmp_path: Path, monkey
     header = [c.value for c in data[1]]
     density = header.index("густина (кг/м³)") + 1
     cell = data.cell(2, density)
-    assert str(cell.value).startswith("=IFERROR(") and cell.fill.fgColor.rgb.endswith("FFFF00")
+    assert cell.value == 110 and cell.fill.fgColor.rgb.endswith("FFFF00")  # значення, не формула
+    # Без Excel (pandas, Power Query, сам ADN) значення теж видно: формул без кешу в книзі немає.
+    assert read_table(source)["густина (кг/м³)"].to_list() == [110.0, 110.0, None]
     for name in ("adn_key", "adn_group"):
         letter = data.cell(1, header.index(name) + 1).column_letter
         assert data.column_dimensions[letter].hidden
@@ -334,7 +336,7 @@ def test_closed_field_gets_dropdown_on_its_catalog_column(tmp_path: Path) -> Non
     report = research.ResearchReport(groups=1, group_rows={gid: 1}, open_fields={gid: ["тип"]})
     sheet = catalog_sheet(store, MarketConfig.model_validate(CONFIG).field_specs(), report)
     path = tmp_path / "book.xlsx"
-    write_research_workbook(pl.DataFrame({"a": [1]}), path, catalog=sheet, cells=[], key_column="a")
+    write_research_workbook(pl.DataFrame({"a": [1]}), path, catalog=sheet, cells=[])
     validations = load_workbook(path)["Catalog"].data_validations.dataValidation
     column = sheet.header.index("тип") + 1
     letter = "ABCDEFGHIJ"[column - 1]

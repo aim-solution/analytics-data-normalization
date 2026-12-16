@@ -321,7 +321,7 @@ def parse_fields(
         stats.append(_derived_stats(spec, catalog, sources, mapped, derived))
 
     if report is not None:
-        # Останніми — службові: ключ опису і його група research, за якою формули знаходять Catalog.
+        # Останніми — службові: ключ опису і його група research (рядок групи в аркуші Catalog).
         out = out.with_columns(
             _row_keys(catalog), _by_row(catalog, store.groups_of(texts), ADN_GROUP_COLUMN)
         )
@@ -369,7 +369,7 @@ def _derived_stats(
 
 
 def _row_keys(catalog: Catalog) -> pl.Series:
-    """Ключ рядка файлу (хеш опису) — службова колонка для звірок і формул."""
+    """Ключ рядка файлу (хеш опису) — службова колонка для звірок."""
     return _by_row(catalog, row_keys(catalog.texts), ADN_KEY_COLUMN)
 
 
@@ -1009,7 +1009,7 @@ def _attach(
 ) -> tuple[pl.DataFrame, pl.Series]:
     """Колонка характеристики: рішення правил; де його немає — значення з research (`fallback`).
 
-    Повертає фрейм і маску рядків, узятих із research (для формул у книзі)."""
+    Повертає фрейм і маску рядків, узятих із research (у книзі вони жовті)."""
     values = pl.DataFrame({"key": ledger.texts, "value": ledger.values, "fallback": fallback})
     joined = catalog.keys.to_frame().join(values, on="key", how="left", maintain_order="left")
     decided = pl.col("value").is_not_null() & (pl.col("value") != EMPTY_VALUE)

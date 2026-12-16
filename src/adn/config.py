@@ -36,7 +36,7 @@ SPLIT_COLUMNS = (
     ITEM_TEXT_COLUMN,
     "split_status",
 )
-# Ключ рядка (хеш опису) і група research, за якою формула аркуша даних знаходить рядок у Catalog.
+# Ключ рядка (хеш опису) і група research: за нею рядок даних знаходиться в аркуші Catalog.
 ADN_KEY_COLUMN = "adn_key"
 ADN_GROUP_COLUMN = "adn_group"
 RESERVED_COLUMNS = frozenset({INCLUDE_COLUMN, ADN_KEY_COLUMN, ADN_GROUP_COLUMN, *SPLIT_COLUMNS})

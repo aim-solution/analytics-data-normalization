@@ -17,7 +17,6 @@ from openpyxl.cell import WriteOnlyCell
 from openpyxl.comments import Comment
 from openpyxl.styles import Font, PatternFill, Protection
 from openpyxl.utils import get_column_letter
-from openpyxl.workbook.properties import CalcProperties
 from openpyxl.worksheet.datavalidation import DataValidation
 from openpyxl.worksheet.protection import SheetProtection
 from rapidfuzz import fuzz, process
@@ -34,7 +33,7 @@ class TableError(ValueError):
     """Проблема з вхідним файлом або колонкою."""
 
 
-# Клітинка даних, яку книга тягне формулою з аркуша Catalog (INDEX/MATCH за ключем групи).
+# Клітинка даних зі значенням research (його джерело й обґрунтування — в аркуші Catalog).
 HIGHLIGHT = PatternFill(fill_type="solid", start_color="FFFF00", end_color="FFFF00")
 UNLOCKED = Protection(locked=False)
 
@@ -134,7 +133,7 @@ class CatalogSheet:
     """Аркуш Catalog — довідник: рядок на групу товарів, колонка на характеристику.
 
     Редагуються лише клітинки станів RESEARCH / ANALYST / OPEN (решта захищена; захист без пароля —
-    від випадкових змін). `key` — колонка ключа групи, за нею формула аркуша даних знаходить рядок;
+    від випадкових змін). `key` — колонка ключа групи (та сама прихована колонка є в аркуші даних);
     `fields` — характеристика → її колонка. `choices` — колонка → допустимі значення (випадний список)."""
 
     header: Sequence[str]
@@ -163,40 +162,29 @@ def write_research_workbook(
     *,
     catalog: CatalogSheet,
     cells: Sequence[LookupCells],
-    key_column: str,
     hidden_columns: Sequence[str] = (),
     sheet_name: str = "data",
     catalog_sheet: str = "Catalog",
 ) -> None:
-    """Книга: аркуш даних + аркуш Catalog. Клітинки research — формули з жовтим підсвічуванням.
+    """Книга: аркуш даних + аркуш Catalog. Клітинки з research — готові значення, жовті.
 
-    Формула знаходить рядок групи в Catalog за ключем рядка (колонка `key_column`) і бере клітинку
-    з колонки характеристики, тож правка в Catalog одразу видна в робочому аркуші. Значення формул
-    не кешуються: книга перераховується під час відкриття (fullCalcOnLoad)."""
+    Значення, а не формула з Catalog: openpyxl не зберігає результат формули, тож будь-яка програма,
+    що читає книгу без перерахунку в Excel (pandas, Power Query, сам ADN), бачила б порожні клітинки.
+    Правка в Catalog потрапляє в аркуш даних наступним parse (він спершу читає Catalog)."""
     path.parent.mkdir(parents=True, exist_ok=True)
     safe = _sanitize_strings(data)
     workbook = Workbook(write_only=True)
-    workbook.calculation = CalcProperties(fullCalcOnLoad=True)
     hidden = [safe.columns.index(name) for name in hidden_columns if name in safe.columns]
     sheet = _new_sheet(workbook, sheet_name, safe.columns, safe.width, hidden=hidden)
-
-    key_letter = get_column_letter(safe.columns.index(key_column) + 1) if key_column in safe.columns else None
-    header = list(catalog.header)
-    catalog_key = get_column_letter(header.index(catalog.key) + 1)
-    lookups = {
-        cell.column: (get_column_letter(header.index(catalog.fields[cell.field]) + 1), cell.rows.to_list())
-        for cell in cells
-        if catalog.fields.get(cell.field) in header
-    }
-    for position, row in enumerate(safe.iter_rows(), start=2):
+    marked = {cell.column: cell.rows.to_list() for cell in cells if cell.column in safe.columns}
+    for position, row in enumerate(safe.iter_rows()):
         out: list[object] = []
         for name, value in zip(safe.columns, row, strict=True):
-            found = lookups.get(name)
-            if found is None or key_letter is None or not found[1][position - 2]:
+            rows = marked.get(name)
+            if rows is None or not rows[position]:
                 out.append(value)
                 continue
-            formula = _lookup_formula(catalog_sheet, catalog_key, found[0], key_letter, position)
-            cell = WriteOnlyCell(sheet, value=formula)
+            cell = WriteOnlyCell(sheet, value=value)
             cell.fill = HIGHLIGHT
             out.append(cell)
         sheet.append(out)
@@ -261,14 +249,6 @@ def _add_choices(sheet, spec: CatalogSheet, header: list[str]) -> None:
         )
         validation.add(f"{letter}2:{letter}{rows + 1}")
         sheet.data_validations.append(validation)  # write-only: без add_data_validation
-
-
-def _lookup_formula(sheet: str, key_col: str, value_col: str, data_key: str, row: int) -> str:
-    found = (
-        f"INDEX({sheet}!${value_col}:${value_col},MATCH(${data_key}{row},{sheet}!${key_col}:${key_col},0))"
-    )
-    # INDEX порожньої клітинки дає 0: стерте в Catalog значення має лишатися порожнім, а не «0».
-    return f'=IFERROR(IF({found}="","",{found}),"")'
 
 
 def _header_cells(sheet, names: Sequence[str]) -> list[WriteOnlyCell]:

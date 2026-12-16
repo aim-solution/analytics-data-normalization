@@ -454,7 +454,6 @@ def _run_parse(
                     destination,
                     catalog=catalog_sheet(research, market.field_specs(), result.research),
                     cells=result.research_cells,
-                    key_column=ADN_GROUP_COLUMN,
                     hidden_columns=(ADN_KEY_COLUMN, ADN_GROUP_COLUMN),
                     catalog_sheet=CATALOG_SHEET,
                 )
@@ -482,8 +481,8 @@ def _run_parse(
     researched = sum(int(cell.rows.sum()) for cell in result.research_cells)
     if researched:
         console.print(
-            f"[yellow]{n(researched)} клітинок — припущення research[/] (жовті; значення й джерела — "
-            f"аркуш {CATALOG_SHEET}, правки там підтягуються формулою)."
+            f"[yellow]{n(researched)} клітинок — припущення research[/] (жовті; джерела й обґрунтування — "
+            f"аркуш {CATALOG_SHEET}; правки там потрапляють у дані наступним parse)."
         )
     console.print(f"\n[bold green]Готово.[/]\n  файл:    {destination}\n  патерни: {patterns.path}")
     return StepResult(
