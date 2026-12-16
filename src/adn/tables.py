@@ -1,8 +1,11 @@
-"""Читання (Polars + calamine) і запис (openpyxl, потоково) xlsx-таблиць."""
+"""Читання (Polars + calamine) і запис xlsx-таблиць: openpyxl (потоково) для звичайного результату,
+XlsxWriter для книги з Catalog — лише він записує формулу разом із її значенням."""
 
 from __future__ import annotations
 
+import datetime as dt
 import logging
+import math
 import os
 import re
 import tempfile
@@ -14,12 +17,11 @@ from pathlib import Path
 import polars as pl
 from openpyxl import Workbook
 from openpyxl.cell import WriteOnlyCell
-from openpyxl.comments import Comment
 from openpyxl.styles import Font, PatternFill, Protection
 from openpyxl.utils import get_column_letter
-from openpyxl.worksheet.datavalidation import DataValidation
-from openpyxl.worksheet.protection import SheetProtection
 from rapidfuzz import fuzz, process
+from xlsxwriter import Workbook as XlsxBook
+from xlsxwriter.utility import quote_sheetname, xl_col_to_name
 
 logging.getLogger("fastexcel").setLevel(logging.ERROR)
 
@@ -145,15 +147,18 @@ class CatalogSheet:
     widths: dict[str, float] = field(default_factory=dict)
 
 
-_FILLS = {
-    CellState.RESEARCH: HIGHLIGHT,
-    CellState.ANALYST: PatternFill(fill_type="solid", start_color="C6EFCE", end_color="C6EFCE"),
-    CellState.DECIDED: PatternFill(fill_type="solid", start_color="F2F2F2", end_color="F2F2F2"),
-}
 _EDITABLE = {CellState.RESEARCH, CellState.ANALYST, CellState.OPEN}
-_GREY = Font(color="808080")
-_LINK = Font(color="0563C1", underline="single")
 _LIST_LIMIT = 255  # Excel: формула списку валідації — до 255 символів
+_URL_LIMIT = 2079  # Excel: довше посилання не відкривається
+_COLORS = {CellState.RESEARCH: "#FFFF00", CellState.ANALYST: "#C6EFCE", CellState.DECIDED: "#F2F2F2"}
+# Текст — завжди текст: опис «=SUM(...)», «http://…» чи «00123» не стає формулою, посиланням чи числом.
+_BOOK_OPTIONS = {
+    "strings_to_formulas": False,
+    "strings_to_urls": False,
+    "strings_to_numbers": False,
+    "remove_timezone": True,
+    "constant_memory": True,  # рядок за рядком, як потоковий openpyxl: сотні тисяч рядків без зайвої пам'яті
+}
 
 
 def write_research_workbook(
@@ -166,71 +171,175 @@ def write_research_workbook(
     sheet_name: str = "data",
     catalog_sheet: str = "Catalog",
 ) -> None:
-    """Книга: аркуш даних + аркуш Catalog. Клітинки з research — готові значення, жовті.
+    """Книга: аркуш даних + аркуш Catalog. Клітинка з research — жовта формула, що бере значення групи
+    з Catalog, із уже записаним результатом.
 
-    Значення, а не формула з Catalog: openpyxl не зберігає результат формули, тож будь-яка програма,
-    що читає книгу без перерахунку в Excel (pandas, Power Query, сам ADN), бачила б порожні клітинки.
-    Правка в Catalog потрапляє в аркуш даних наступним parse (він спершу читає Catalog)."""
+    Правка в Catalog одразу видна в аркуші даних у Excel. Програми, що читають книгу без перерахунку
+    (pandas, Power Query, сам ADN), бачать записаний результат: той, що дав ADN, або той, що Excel
+    порахував і зберіг після правки. Без ключа групи в даних чи колонки характеристики в Catalog
+    клітинка лишається звичайним значенням."""
     path.parent.mkdir(parents=True, exist_ok=True)
     safe = _sanitize_strings(data)
-    workbook = Workbook(write_only=True)
-    hidden = [safe.columns.index(name) for name in hidden_columns if name in safe.columns]
-    sheet = _new_sheet(workbook, sheet_name, safe.columns, safe.width, hidden=hidden)
-    marked = {cell.column: cell.rows.to_list() for cell in cells if cell.column in safe.columns}
-    for position, row in enumerate(safe.iter_rows()):
-        out: list[object] = []
-        for name, value in zip(safe.columns, row, strict=True):
-            rows = marked.get(name)
-            if rows is None or not rows[position]:
-                out.append(value)
+    header = list(catalog.header)
+    rows = len(catalog.rows)
+
+    def build(target: str) -> None:
+        book = XlsxBook(target, _BOOK_OPTIONS)
+        styles = _Styles(book)
+        sheet = book.add_worksheet(sheet_name[:31])
+        # Catalog створюється другим (порядок аркушів), але заповнюється після даних: constant_memory
+        # пише кожен аркуш лише рядок за рядком.
+        lookup = book.add_worksheet(catalog_sheet[:31])
+        formulas = _lookup_formulas(safe, catalog, cells, quote_sheetname(lookup.name), rows)
+        _write_data(sheet, safe, hidden_columns, formulas, styles)
+        _write_catalog(lookup, catalog, header, styles)
+        book.close()
+
+    _save_with(build, path)
+
+
+class _Styles:
+    """Формати клітинок XlsxWriter: створюються один раз на поєднання ознак."""
+
+    def __init__(self, book: XlsxBook) -> None:
+        self._book = book
+        self._made: dict[tuple, object] = {}
+
+    def get(self, *, fill: str = "", grey: bool = False, link: bool = False, unlocked: bool = False,
+            bold: bool = False, number: str = "") -> object | None:
+        key = (fill, grey, link, unlocked, bold, number)
+        if not any(key):
+            return None
+        if key not in self._made:
+            spec: dict[str, object] = {}
+            if fill:
+                spec |= {"bg_color": fill, "pattern": 1}
+            if grey:
+                spec["font_color"] = "#808080"
+            if link:
+                spec |= {"font_color": "#0563C1", "underline": 1}
+            if unlocked:
+                spec["locked"] = False
+            if bold:
+                spec["bold"] = True
+            if number:
+                spec["num_format"] = number
+            self._made[key] = self._book.add_format(spec)
+        return self._made[key]
+
+
+def _lookup_formulas(
+    data: pl.DataFrame, catalog: CatalogSheet, cells: Sequence[LookupCells], sheet: str, rows: int
+) -> dict[str, tuple[list[bool], str]]:
+    """Колонка даних → (маска рядків, шаблон формули з {row} — номером рядка в Excel).
+
+    INDEX/MATCH за ключем групи, а не за позицією: аналітик може сортувати й фільтрувати Catalog.
+    Діапазони обмежені рядками Catalog (аркуш захищено — нових рядків там не додати): перерахунок
+    у великій книзі швидший, ніж по цілій колонці. Порожня клітинка в Catalog дає порожнечу, а не 0."""
+    header = list(catalog.header)
+    if not rows or catalog.key not in data.columns or catalog.key not in header:
+        return {}
+    data_key = xl_col_to_name(data.columns.index(catalog.key))
+    group_col = xl_col_to_name(header.index(catalog.key))
+    out: dict[str, tuple[list[bool], str]] = {}
+    for cell in cells:
+        column = catalog.fields.get(cell.field)
+        if cell.column not in data.columns or column not in header:
+            continue
+        value_col = xl_col_to_name(header.index(column))
+        found = (
+            f"INDEX({sheet}!${value_col}$2:${value_col}${rows + 1},"
+            f"MATCH(${data_key}{{row}},{sheet}!${group_col}$2:${group_col}${rows + 1},0))"
+        )
+        out[cell.column] = (cell.rows.to_list(), f'=IFERROR(IF({found}="","",{found}),"")')
+    return out
+
+
+def _write_data(sheet, data: pl.DataFrame, hidden: Sequence[str], formulas, styles: _Styles) -> None:
+    for name in hidden:  # службові колонки (ключі рядка й групи) — сховані
+        if name in data.columns:
+            position = data.columns.index(name)
+            sheet.set_column(position, position, None, None, {"hidden": True})
+    sheet.freeze_panes(1, 0)
+    sheet.autofilter(0, 0, 0, max(data.width - 1, 0))
+    bold = styles.get(bold=True)
+    for position, name in enumerate(data.columns):
+        sheet.write_string(0, position, name, bold)
+    lookups = [formulas.get(name) for name in data.columns]
+    for index, row in enumerate(data.iter_rows(), start=1):
+        for position, value in enumerate(row):
+            lookup = lookups[position]
+            if lookup is None or not lookup[0][index - 1]:
+                _put(sheet, index, position, value, styles)
                 continue
-            cell = WriteOnlyCell(sheet, value=value)
-            cell.fill = HIGHLIGHT
-            out.append(cell)
-        sheet.append(out)
-
-    _write_catalog(workbook, catalog_sheet, catalog)
-    _save(workbook, path)
+            fill = _COLORS[CellState.RESEARCH]
+            formula = lookup[1].format(row=index + 1)
+            sheet.write_formula(index, position, formula, styles.get(fill=fill), _cached(value))
 
 
-def _write_catalog(workbook: Workbook, title: str, spec: CatalogSheet) -> None:
-    header = list(spec.header)
-    sheet = workbook.create_sheet(title=title)
-    # Write-only: розміри колонок, закріплення, фільтр, валідація й захист — до першого рядка.
-    for position, name in enumerate(header, start=1):
-        dimension = sheet.column_dimensions[get_column_letter(position)]
-        if name in spec.widths:
-            dimension.width = spec.widths[name]
-        if name in spec.hidden:
-            dimension.hidden = True
-    sheet.freeze_panes = "C2"
-    last = get_column_letter(len(header))
-    sheet.auto_filter.ref = f"A1:{last}{max(len(spec.rows) + 1, 1)}"
-    # Захищено все, крім клітинок для правок; сортувати й фільтрувати можна й на захищеному аркуші.
-    sheet.protection = SheetProtection(
-        sheet=True, autoFilter=False, sort=False, formatColumns=False, formatRows=False
-    )
+def _cached(value: object) -> object:
+    """Результат формули, який бачать програми без перерахунку: той самий тип, що й у даних."""
+    if value is None or (isinstance(value, float) and not math.isfinite(value)):
+        return ""
+    if isinstance(value, bool | int | float | str):
+        return value
+    return str(value)
+
+
+def _put(sheet, row: int, col: int, value: object, styles: _Styles, **look: object) -> None:
+    """Значення відповідного типу Excel; NaN/нескінченність — порожня клітинка, не помилка Excel."""
+    style = styles.get(**look)
+    if value is None or (isinstance(value, float) and not math.isfinite(value)):
+        sheet.write_blank(row, col, None, style)
+    elif isinstance(value, bool):
+        sheet.write_boolean(row, col, value, style)
+    elif isinstance(value, int | float):
+        sheet.write_number(row, col, value, style)
+    elif isinstance(value, dt.datetime | dt.date | dt.time | dt.timedelta):
+        number = "yyyy-mm-dd" if type(value) is dt.date else "yyyy-mm-dd hh:mm:ss"
+        if isinstance(value, dt.time | dt.timedelta):
+            number = "hh:mm:ss"
+        sheet.write_datetime(row, col, value, styles.get(**look, number=number))
+    else:
+        sheet.write_string(row, col, _clean(value if isinstance(value, str) else str(value)), style)
+
+
+def _write_catalog(sheet, spec: CatalogSheet, header: list[str], styles: _Styles) -> None:
+    for position, name in enumerate(header):
+        width = spec.widths.get(name)
+        options = {"hidden": True} if name in spec.hidden else None
+        if width is not None or options:
+            sheet.set_column(position, position, width, None, options)
+    sheet.freeze_panes(1, 2)
+    sheet.autofilter(0, 0, max(len(spec.rows), 0), max(len(header) - 1, 0))
+    # Захищено все, крім клітинок для правок (захист без пароля — від випадкових змін); сортувати,
+    # фільтрувати й міняти ширину колонок можна й на захищеному аркуші.
+    sheet.protect("", {"autofilter": True, "sort": True, "format_columns": True, "format_rows": True})
     _add_choices(sheet, spec, header)
 
-    sheet.append(_header_cells(sheet, header))
-    for line in spec.rows:
-        out: list[object] = []
-        for item in line:
-            cell = WriteOnlyCell(sheet, value=_clean(item.value))
-            fill = _FILLS.get(item.state)
-            if fill is not None:
-                cell.fill = fill
-            if item.state in _EDITABLE:
-                cell.protection = UNLOCKED
-            if item.state is CellState.DECIDED:
-                cell.font = _GREY
-            if item.link:
-                cell.hyperlink = item.link
-                cell.font = _LINK
+    bold = styles.get(bold=True)
+    for position, name in enumerate(header):
+        sheet.write_string(0, position, name, bold)
+    for index, line in enumerate(spec.rows, start=1):
+        for position, item in enumerate(line):
+            look = {
+                "fill": _COLORS.get(item.state, ""),
+                "unlocked": item.state in _EDITABLE,
+                "grey": item.state is CellState.DECIDED,
+            }
+            if item.link and _link_fits(item.link) and isinstance(item.value, str | int | float):
+                text = _clean(str(item.value))
+                sheet.write_url(index, position, item.link, styles.get(**look, link=True), text)
+            else:
+                _put(sheet, index, position, item.value, styles, **look)
             if item.note:
-                cell.comment = Comment(_clean(item.note), "ADN", width=320, height=140)
-            out.append(cell)
-        sheet.append(out)
+                note = {"author": "ADN", "width": 320, "height": 140}
+                sheet.write_comment(index, position, _clean(item.note), note)
+
+
+def _link_fits(url: str) -> bool:
+    """Excel відкриває лише посилання з протоколом і до 2079 символів; інше лишається текстом."""
+    return url.startswith(("http://", "https://")) and len(url) <= _URL_LIMIT
 
 
 def _add_choices(sheet, spec: CatalogSheet, header: list[str]) -> None:
@@ -242,13 +351,12 @@ def _add_choices(sheet, spec: CatalogSheet, header: list[str]) -> None:
             continue
         if any("," in value or '"' in value for value in allowed) or len(listed) > _LIST_LIMIT:
             continue
-        letter = get_column_letter(header.index(column) + 1)
+        position = header.index(column)
         # Попередження, не заборона: аналітик може свідомо вписати кілька значень через «; ».
-        validation = DataValidation(
-            type="list", formula1=f'"{listed}"', allow_blank=True, errorStyle="warning"
+        sheet.data_validation(
+            1, position, rows, position,
+            {"validate": "list", "source": list(allowed), "ignore_blank": True, "error_type": "warning"},
         )
-        validation.add(f"{letter}2:{letter}{rows + 1}")
-        sheet.data_validations.append(validation)  # write-only: без add_data_validation
 
 
 def _header_cells(sheet, names: Sequence[str]) -> list[WriteOnlyCell]:
@@ -274,10 +382,15 @@ def _new_sheet(
 
 
 def _save(workbook: Workbook, path: Path) -> None:
+    _save_with(workbook.save, path)
+
+
+def _save_with(write, path: Path) -> None:
+    """Запис у тимчасовий файл поруч і заміна: обірваний запис не псує попередній результат."""
     fd, tmp_name = tempfile.mkstemp(suffix=".xlsx", dir=path.parent)
     os.close(fd)
     try:
-        workbook.save(tmp_name)
+        write(tmp_name)
         os.replace(tmp_name, path)
     except PermissionError as exc:
         raise TableError(

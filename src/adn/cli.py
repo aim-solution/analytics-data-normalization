@@ -510,7 +510,7 @@ def _run_parse(
     if researched:
         console.print(
             f"[yellow]{n(researched)} клітинок — припущення research[/] (жовті; джерела й обґрунтування — "
-            f"аркуш {CATALOG_SHEET}; правки там потрапляють у дані наступним parse)."
+            f"аркуш {CATALOG_SHEET}; правка там одразу видна в даних, наступний parse її запам'ятає)."
         )
     console.print(f"\n[bold green]Готово.[/]\n  файл:    {destination}\n  патерни: {patterns.path}")
     return StepResult(

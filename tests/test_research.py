@@ -6,7 +6,7 @@ from pathlib import Path
 import polars as pl
 import pytest
 import yaml
-from conftest import FakeLLM
+from conftest import FakeLLM, lookup_mismatches
 from openpyxl import load_workbook
 from typer.testing import CliRunner
 
@@ -242,6 +242,12 @@ def test_research_measure_must_be_one_number_in_config_unit(tmp_path: Path, prop
     assert entry is not None and entry["value"] == "" and proposed in entry["basis"]
 
 
+
+def _hidden(sheet, column: int) -> bool:
+    """Сусідні сховані колонки записуються одним діапазоном <col min max>: openpyxl тримає його під
+    першою літерою, тож шукаємо діапазон, що містить колонку."""
+    return any(d.hidden and d.min <= column <= d.max for d in sheet.column_dimensions.values())
+
 def test_catalog_workbook_layout_and_group_edit_roundtrip(tmp_path: Path, monkeypatch) -> None:
     config = tmp_path / "config.yaml"
     config.write_text(yaml.safe_dump(CONFIG, allow_unicode=True), encoding="utf-8")
@@ -254,18 +260,21 @@ def test_catalog_workbook_layout_and_group_edit_roundtrip(tmp_path: Path, monkey
     result = CliRunner().invoke(cli.app, [*args, "--research", "--max-search", "5"])
     assert result.exit_code == 0, result.output
     assert "Research: груп 2" in result.output and "запитів Google 1" in result.output
+    assert lookup_mismatches(source) == []
 
     book = load_workbook(source)
     data = book["data"]
     header = [c.value for c in data[1]]
     density = header.index("густина (кг/м³)") + 1
     cell = data.cell(2, density)
-    assert cell.value == 110 and cell.fill.fgColor.rgb.endswith("FFFF00")  # значення, не формула
-    # Без Excel (pandas, Power Query, сам ADN) значення теж видно: формул без кешу в книзі немає.
+    # Формула з Catalog (правка там одразу видна в Excel) …
+    assert str(cell.value).startswith("=") and "Catalog!" in str(cell.value)
+    assert cell.fill.fgColor.rgb.endswith("FFFF00")
+    # … із записаним результатом: без Excel (pandas, Power Query, сам ADN) значення теж видно.
+    assert load_workbook(source, data_only=True)["data"].cell(2, density).value == 110
     assert read_table(source)["густина (кг/м³)"].to_list() == [110.0, 110.0, None]
     for name in ("adn_key", "adn_group"):
-        letter = data.cell(1, header.index(name) + 1).column_letter
-        assert data.column_dimensions[letter].hidden
+        assert _hidden(data, header.index(name) + 1)
 
     catalog = book["Catalog"]
     names = [c.value for c in catalog[1]]
@@ -281,7 +290,7 @@ def test_catalog_workbook_layout_and_group_edit_roundtrip(tmp_path: Path, monkey
         "приклад опису",
     ]
     for name in names[8:]:
-        assert catalog.column_dimensions[catalog.cell(1, names.index(name) + 1).column_letter].hidden
+        assert _hidden(catalog, names.index(name) + 1)
     assert catalog.protection.sheet
     at = {name: i + 1 for i, name in enumerate(names)}
     assert catalog.max_row == 3
@@ -320,6 +329,7 @@ def test_catalog_workbook_layout_and_group_edit_roundtrip(tmp_path: Path, monkey
     assert saved.value(group_id("IZOVAT Fasad 10"), "густина") == "95 кг/м³"
     assert saved.entry(group_id("скловата без марки"), "густина")["origin"] == "analyst"
     assert saved.entry(group_id("скловата без марки"), "тип") is None
+    assert lookup_mismatches(source) == []  # після правок аналітика формули й значення збігаються
     book = load_workbook(source)
     catalog = book["Catalog"]
     edited = catalog.cell(glass, at["густина (кг/м³)"])
@@ -758,6 +768,7 @@ def test_customs_split_rows_share_a_group_and_rows_out_of_scope_stay_out(
     izovat = group_id("IZOVAT Fasad 10")
     assert data["adn_group"].to_list() == [izovat, izovat, izovat, group_id("скловата без марки"), None]
     assert data["густина (кг/м³)"].to_list() == [110, 110, 110, None, None]
+    assert lookup_mismatches(source) == []
     catalog = load_workbook(source)["Catalog"]
     assert [[c.value for c in row][:2] for row in catalog.iter_rows(min_row=2)] == [
         ["IZOVAT Fasad 10", 3],

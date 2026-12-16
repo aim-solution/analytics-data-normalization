@@ -284,8 +284,8 @@ def run_guided(max_calls: int) -> None:
         Panel.fit(
             f"[bold]Результат[/]  {result_file.as_posix()}\n"
             + (
-                "[dim]Аркуш Catalog: правте значення там — наступний adn run їх збереже "
-                "й перенесе в дані.[/]\n"
+                "[dim]Аркуш Catalog: правте значення там — у даних видно одразу; "
+                "наступний adn run їх запам'ятає.[/]\n"
                 if catalog
                 else ""
             )

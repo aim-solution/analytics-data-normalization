@@ -8,7 +8,7 @@ import polars as pl
 import pytest
 import typer
 import yaml
-from conftest import FakeLLM
+from conftest import FakeLLM, lookup_mismatches
 from typer.testing import CliRunner
 
 from adn import cli, guided, onboarding
@@ -401,6 +401,7 @@ def test_catalog_edit_survives_the_next_run(work: Path, monkeypatch: pytest.Monk
     assert first.exit_code == 0, first.output
     result = work / "data" / "output" / "raw" / "raw_result.xlsx"
     assert read_table(result)["густина (кг/м³)"].to_list() == [110.0, 110.0, None]
+    assert lookup_mismatches(result) == []
 
     book = load_workbook(result)
     catalog = book["Catalog"]
@@ -412,4 +413,5 @@ def test_catalog_edit_survives_the_next_run(work: Path, monkeypatch: pytest.Monk
     assert second.exit_code == 0, second.output
     assert "Правки з Catalog" in second.output
     assert read_table(result)["густина (кг/м³)"].to_list() == [95.0, 95.0, None]
+    assert lookup_mismatches(result) == []
     assert (result.parent / "raw_result.prev.xlsx").is_file()
