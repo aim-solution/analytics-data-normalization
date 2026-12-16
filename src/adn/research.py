@@ -26,8 +26,8 @@ from adn.engine import Catalog, ClipMode, Ledger, clip
 from adn.llm import LLMClient, ResearchFindings, ResearchSource
 from adn.parsing import (
     checked_value,
+    measure_checked,
     measure_column,
-    measure_format,
     measure_number,
     measure_unit,
     normalize_value,
@@ -593,10 +593,10 @@ def value_of_cell(cell: object, spec: FieldSpec) -> str:
         text = _fmt(cell) if isinstance(cell, float) else str(cell).strip()  # «1001» читається як 1001.0
         return normalize_value(text, spec) if spec.is_closed else text
     number = cell if isinstance(cell, (int, float)) else _as_number(str(cell))
-    if number is None:
-        return measure_format(str(cell).strip(), spec)  # текст із одиницею, напр. «100 мм»
+    if number is None:  # текст із одиницею, напр. «100 мм»: та сама перевірка, що й відповідь моделі
+        return measure_checked(str(cell).strip(), spec)
     unit = measure_unit(spec)
-    return measure_format(f"{_fmt(number)} {unit}".strip(), spec)
+    return measure_checked(f"{_fmt(number)} {unit}".strip(), spec)
 
 
 def _as_number(text: str) -> float | None:

@@ -763,3 +763,39 @@ def test_customs_split_rows_share_a_group_and_rows_out_of_scope_stay_out(
         ["IZOVAT Fasad 10", 3],
         ["скловата без марки", 1],
     ]
+
+
+@pytest.mark.parametrize("typed", ["0,11 г/см³", "95-110", "≈100", "sw"])
+def test_catalog_edit_that_is_not_one_number_in_config_unit_is_rejected(typed: str) -> None:
+    """Інша одиниця, діапазон, наближення, текст — правка не береться, аналітик бачить, яку саме."""
+    specs = MarketConfig.model_validate(CONFIG).field_specs()
+    store = ResearchStore(None)
+    gid = store.add_member("IZOVAT Fasad 10", "k1", ROWS[0], researchable=True, fields=["густина"])
+    store.set(gid, "густина", "110 кг/м³", basis="", origin="model")
+    rows = [{**_catalog_row(store, specs, gid), "густина (кг/м³)": typed}]
+    rejected: list[str] = []
+    assert apply_catalog_edits(store, rows, specs, rejected) == 0
+    assert rejected == [f"{gid}|густина"] and store.value(gid, "густина") == "110 кг/м³"
+
+
+@pytest.mark.parametrize(
+    ("typed", "stored"), [(95, "95 кг/м³"), ("95,5", "95.5 кг/м³"), ("95 кг/м³", "95 кг/м³"), (None, "")]
+)
+def test_catalog_edit_accepted_forms(typed, stored: str) -> None:
+    """Число, число з комою, число з одиницею конфігу; стерта клітинка — «значення немає» від аналітика."""
+    specs = MarketConfig.model_validate(CONFIG).field_specs()
+    store = ResearchStore(None)
+    gid = store.add_member("IZOVAT Fasad 10", "k1", ROWS[0], researchable=True, fields=["густина"])
+    store.set(gid, "густина", "110 кг/м³", basis="", origin="model")
+    rows = [{**_catalog_row(store, specs, gid), "густина (кг/м³)": typed}]
+    assert apply_catalog_edits(store, rows, specs) == 1
+    entry = store.entry(gid, "густина")
+    assert entry["value"] == stored and entry["origin"] == "analyst"
+
+
+def _catalog_row(store: ResearchStore, specs, gid: str) -> dict[str, object]:
+    """Рядок аркуша Catalog для групи, як його прочитає parse (до правки аналітика)."""
+    report = research.ResearchReport(groups=1, group_rows={gid: 1}, open_fields={gid: ["густина"]})
+    sheet = catalog_sheet(store, specs, report)
+    [line] = sheet.rows
+    return {name: cell.value for name, cell in zip(sheet.header, line, strict=True)}
