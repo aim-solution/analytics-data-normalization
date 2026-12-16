@@ -9,10 +9,12 @@ from typing import Annotated
 
 import polars as pl
 import typer
+from rich.markup import escape
 from rich.text import Text
 
-from adn import __version__
+from adn import __version__, dialogs, doctor, guided, onboarding
 from adn.config import INCLUDE_COLUMN, ITEM_TEXT_COLUMN, ConfigError, MarketConfig, load_config
+from adn.dialogs import Option
 from adn.engine import MAX_PROMPT_CHARS, CatalogKey, ClipMode, LoopOptions
 from adn.filtering import filter_rows
 from adn.llm import LLMClient, LLMError, create_client
@@ -20,6 +22,7 @@ from adn.parsing import PENDING_FILE, parse_fields
 from adn.rules import EMPTY_VALUE, PatternError, PatternList, PendingStore, RowMarks, ValuePatterns
 from adn.settings import load_llm_settings
 from adn.splitting import SplitCache, split_rows
+from adn.steps import StepResult
 from adn.tables import TableError, read_table, resolve_column, sheet_names, write_table
 from adn.ui import (
     console,
@@ -98,7 +101,7 @@ def init_command(
         typer.Argument(help="Робоча папка (створюється, якщо немає).", show_default="поточна"),
     ] = Path(),
 ) -> None:
-    """Створює робочу папку: configs/, data/input, data/output, .env і приклади конфігів.
+    """Створює робочу папку: configs/ з прикладами, data/, docs/ і .env.
 
     Наявні файли (зокрема .env) не перезаписуються — команду можна запускати повторно.
     """
@@ -110,10 +113,9 @@ def init_command(
     new = sum(i.created for i in items)
     console.print(f"\nГотово: {root} (створено {new}, без змін {len(items) - new}).")
     console.print(
-        "Далі: заповніть [bold].env[/] (провайдер LLM), покладіть xlsx у data/input/ і запускайте "
-        "команди з цієї папки:\n"
-        "  adn pdv filter my-project -c configs/examples/thermal-insulation.config.yaml "
-        "-f data/input/file.xlsx"
+        "Далі: покладіть xlsx у [bold]data/input/[/] і запустіть [bold]adn run[/]; доступ до LLM "
+        "налаштується під час першого запуску (або командою [bold]adn setup[/]). "
+        "Шпаргалка: docs/cheatsheet.md."
     )
 
 
@@ -200,6 +202,14 @@ OnlyOpt = Annotated[
 ]
 
 
+def _write(frame: pl.DataFrame, destination: Path) -> None:
+    try:
+        with console.status(f"Записую {destination.name}…"):
+            write_table(frame, destination, sheet_name="data")
+    except TableError as exc:
+        raise _fail_exit(exc) from exc
+
+
 def _out_dir(project: str) -> Path:
     return Path("data/output") / project
 
@@ -270,7 +280,7 @@ def _run_filter(
     max_calls: int,
     fresh: bool,
     source: Source,
-) -> None:
+) -> StepResult:
     target = _out_dir(project)
     include = PatternList(target / "include_patterns.yml")
     exclude = PatternList(target / "exclude_patterns.yml")
@@ -303,8 +313,7 @@ def _run_filter(
         raise _fail_exit(exc, f"Знайдені патерни збережено в {target}; повторіть команду.") from exc
 
     destination = output or file
-    with console.status(f"Записую {destination.name}…"):
-        write_table(result.frame, destination, sheet_name="data")
+    _write(result.frame, destination)
 
     print_filter_stats(result.stats)
     print_usage(llm)
@@ -317,6 +326,7 @@ def _run_filter(
         f"\n[bold green]Готово.[/]\n  файл:    {destination}\n  патерни: {include.path.parent}"
         f"/{{include,exclude}}_patterns.yml"
     )
+    return StepResult(unfinished=result.stats.undecided)
 
 
 def _run_parse(
@@ -328,7 +338,7 @@ def _run_parse(
     max_calls: int,
     fresh: bool,
     source: Source,
-) -> None:
+) -> StepResult:
     target = _out_dir(project)
     patterns = ValuePatterns(target / "patterns.yml")
     marks = RowMarks(target / "rows.yml")
@@ -369,8 +379,7 @@ def _run_parse(
         raise _fail_exit(exc, f"Знайдені патерни збережено в {target}; повторіть команду.") from exc
 
     destination = output or file
-    with console.status(f"Записую {destination.name}…"):
-        write_table(result.frame, destination, sheet_name="data")
+    _write(result.frame, destination)
 
     print_parse_stats(result.scope_rows, result.stats)
     print_usage(llm)
@@ -385,6 +394,9 @@ def _run_parse(
             f"adn {source.name} review {project}, далі parse --max-calls 0."
         )
     console.print(f"\n[bold green]Готово.[/]\n  файл:    {destination}\n  патерни: {patterns.path}")
+    return StepResult(
+        unfinished=sum(s.undecided for s in result.stats), pending=len(pending)
+    )
 
 
 def _marked(text: str, entry: dict[str, object], value: str) -> Text:
@@ -430,10 +442,18 @@ def _run_review(project: str, approve_all: bool) -> None:
             console.print(f"  [dim]шаблон моделі: {entry.get('pattern', '')}[/]")
             for reason in entry.get("reasons") or []:
                 console.print(f"  [yellow]відхилено:[/] {reason}")
-            choice = typer.prompt(
-                "  a — прийняти, r — значення немає, s — пропустити, q — вийти", default="s"
-            )
-            choice = choice.strip().lower()[:1]
+            choice = "arsq"[
+                dialogs.select(
+                    "Що зробити з пропозицією?",
+                    [
+                        Option("Прийняти", f"значення «{value}»"),
+                        Option("Значення немає", "характеристики в описі немає"),
+                        Option("Пропустити", "вирішити пізніше"),
+                        Option("Завершити перегляд"),
+                    ],
+                    default=2,
+                )
+            ]
             if choice == "q":
                 break
             if choice not in {"a", "r"}:
@@ -458,7 +478,7 @@ def _run_split(
     max_calls: int,
     fresh: bool,
     source: Source,
-) -> None:
+) -> StepResult:
     target = _out_dir(project)
     cache = SplitCache(target / "splits.yml")
     try:
@@ -487,8 +507,7 @@ def _run_split(
         raise _fail_exit(exc, f"Розбиті описи збережено в {cache.path}; повторіть команду.") from exc
 
     destination = output or file
-    with console.status(f"Записую {destination.name}…"):
-        write_table(result.frame, destination, sheet_name="data")
+    _write(result.frame, destination)
 
     print_split_stats(result.stats)
     print_usage(llm)
@@ -498,6 +517,7 @@ def _run_split(
             "вони лишились цілими. Повторіть split на результаті filter, збільште --max-calls."
         )
     console.print(f"\n[bold green]Готово.[/]\n  файл:    {destination}\n  розбиття: {cache.path}")
+    return StepResult(unfinished=result.stats.failed)
 
 
 def _bind_source(group: typer.Typer, source: Source) -> None:
@@ -571,6 +591,79 @@ def _bind_source(group: typer.Typer, source: Source) -> None:
         [bold]splits.yml[/]. Повторний split запускайте на результаті filter, не split.
         """
         _run_split(project, config, file, output, max_calls, fresh, source)
+
+
+@app.command("run")
+def run_command(max_calls: MaxCallsOpt = 500) -> None:
+    """Керований режим: оберіть файл і конфіг — ADN виконає всі кроки по черзі.
+
+    Перевіряє налаштування, визначає джерело даних (реєстр ПДВ чи митні декларації), виконує
+    filter → (split) → parse й пропонує review. Вихідний файл не змінюється: результат
+    лягає в [bold]data/output/<проєкт>/[/]. Повторний запуск продовжує з збереженого.
+    """
+    guided.run_guided(max_calls)
+
+
+@app.command("setup")
+def setup_command() -> None:
+    """Налаштовує доступ до LLM (записує .env) і перевіряє, що він працює."""
+    root = Path.cwd()
+    init_workspace(root, full=False)
+    onboarding.configure_llm(root)
+    onboarding.ensure_ready(root)
+
+
+@app.command("doctor")
+def doctor_command(
+    offline: Annotated[
+        bool, typer.Option("--offline", help="Без пробного запиту до LLM (лише локальні перевірки).")
+    ] = False,
+) -> None:
+    """Перевіряє, чи все готово до роботи: папки, налаштування, вхід у Google Cloud, зв'язок з LLM."""
+    try:
+        settings = doctor.load_settings()
+    except doctor.SetupError as exc:
+        raise _fail_exit(exc) from exc
+    checks = doctor.run_checks(Path.cwd(), settings, online=not offline)
+    for check in checks:
+        onboarding.show(check)
+    if not all(c.ok for c in checks):
+        raise typer.Exit(1)
+    console.print("\nУсе готово до роботи.")
+
+
+@app.command("check-config")
+def check_config_command(
+    path: Annotated[
+        Path,
+        typer.Argument(
+            exists=True, dir_okay=False, readable=True, metavar="CONFIG", help="config.yaml ринку."
+        ),
+    ],
+) -> None:
+    """Перевіряє config.yaml ринку й показує, як ADN його прочитає."""
+    try:
+        market = load_config(path, require_fields=True)
+    except ConfigError as exc:
+        raise _fail_exit(exc) from exc
+    console.print(f"[green]✓[/] {escape(path.name)}: конфіг коректний.")
+    console.print(f"  Ринок: [bold]{escape(market.name)}[/]")
+    console.print(f"  Характеристик: {len(market.fields)}")
+    for spec in market.field_specs():
+        if spec.is_measure:
+            kind = "вимір"
+        elif spec.is_closed:
+            kind = f"перелік із {len(spec.values)} значень"
+        else:
+            kind = "вільний текст"
+        console.print(f"    • {escape(spec.name)} — {kind}")
+    if market.codes:
+        console.print(f"  Коди товару: {', '.join(market.codes)}")
+    if len(market.description) < 200:
+        console.print(
+            "[yellow]  Опис короткий. Від нього залежить якість: вкажіть, що входить, що не входить "
+            "і як відносити товар до значень переліків (docs/config-guide.md).[/]"
+        )
 
 
 _bind_source(pdv_app, PDV)

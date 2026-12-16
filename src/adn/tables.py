@@ -34,10 +34,27 @@ def read_table(path: Path, sheet: str | None = None) -> pl.DataFrame:
     try:
         frame = pl.read_excel(path, sheet_name=sheet) if sheet else pl.read_excel(path, sheet_id=1)
     except Exception as exc:  # fastexcel кидає власні типи помилок
-        raise TableError(f"Не вдалося прочитати {path.name}: {exc}") from exc
+        raise TableError(f"Не вдалося прочитати {path.name}: {_explain_io(exc)}") from exc
     if frame.width == 0:
         raise TableError(f"{path.name}: аркуш порожній")
     return frame
+
+
+def peek_columns(path: Path) -> list[str]:
+    """Назви колонок першого аркуша (читається лише заголовок) — щоб визначити джерело файлу."""
+    try:
+        return pl.read_excel(path, sheet_id=1, read_options={"n_rows": 1}).columns
+    except Exception as exc:  # fastexcel кидає власні типи помилок
+        raise TableError(f"Не вдалося прочитати {path.name}: {_explain_io(exc)}") from exc
+
+
+def _explain_io(exc: Exception) -> str:
+    """Файл, відкритий в Excel, блокується (Windows): пояснюємо дію замість системного коду."""
+    text = str(exc)
+    low = text.lower()
+    if any(m in low for m in ("os error 32", "os error 5", "permission denied", "used by another process")):
+        return "файл відкрито в іншій програмі (ймовірно, Excel). Закрийте його й повторіть."
+    return text
 
 
 def sheet_names(path: Path) -> list[str]:
@@ -47,7 +64,7 @@ def sheet_names(path: Path) -> list[str]:
     try:
         return list(fastexcel.read_excel(path).sheet_names)
     except Exception as exc:  # fastexcel кидає власні типи помилок
-        raise TableError(f"Не вдалося прочитати {path.name}: {exc}") from exc
+        raise TableError(f"Не вдалося прочитати {path.name}: {_explain_io(exc)}") from exc
 
 
 def resolve_column(frame: pl.DataFrame, wanted: str) -> str:
@@ -87,6 +104,11 @@ def write_table(frame: pl.DataFrame, path: Path, *, sheet_name: str = "data") ->
     try:
         workbook.save(tmp_name)
         os.replace(tmp_name, path)
+    except PermissionError as exc:
+        raise TableError(
+            f"Не вдалося записати {path.name}: файл відкрито в іншій програмі (ймовірно, Excel). "
+            "Закрийте його й повторіть."
+        ) from exc
     finally:
         if os.path.exists(tmp_name):
             os.unlink(tmp_name)

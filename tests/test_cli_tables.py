@@ -237,7 +237,7 @@ def test_init_creates_workspace_and_keeps_existing_files(tmp_path: Path) -> None
     assert result.exit_code == 0, result.output
     for rel in ("configs", "data/input", "data/output", ".env"):
         assert (root / rel).exists()
-    examples = sorted(p.name for p in (root / "configs/examples").glob("*.yaml"))
+    examples = sorted(p.name for p in (root / "configs/examples/customs").glob("*.yaml"))
     assert "thermal-insulation.config.yaml" in examples
     assert (root / ".env").read_text(encoding="utf-8").startswith("# ")  # Cyrillic template, UTF-8
 
@@ -252,5 +252,5 @@ def test_init_example_configs_load(tmp_path: Path) -> None:
     from adn.config import load_config
 
     runner.invoke(cli.app, ["init", str(tmp_path)])
-    for path in (tmp_path / "configs/examples").glob("*.yaml"):
+    for path in (tmp_path / "configs/examples").rglob("*.yaml"):
         load_config(path, require_fields=True)
