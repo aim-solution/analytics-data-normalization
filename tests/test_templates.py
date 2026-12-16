@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -92,4 +93,10 @@ def test_launchers_are_safe_to_ship() -> None:
     command = (ROOT / "packaging" / "start.command").read_text(encoding="utf-8")
     assert command.startswith("#!/bin/bash")
     assert "com.apple.quarantine" in command and "./adn run" in command and "exec " in command
-    assert (ROOT / "packaging" / "start.command").stat().st_mode & 0o111, "start.command без прав на запуск"
+    # біт виконання береться з індексу git: на Windows файлова система його не має
+    staged = subprocess.run(
+        ["git", "ls-files", "--stage", "packaging/start.command"],
+        cwd=ROOT, capture_output=True, text=True, check=False,
+    ).stdout
+    if staged:
+        assert staged.startswith("100755"), "start.command без прав на запуск (git update-index --chmod=+x)"
