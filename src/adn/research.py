@@ -218,6 +218,35 @@ class ResearchStore:
         }
 
     @_locked
+    def drop_invalid(self, specs: Sequence[FieldSpec]) -> dict[str, list[str]]:
+        """Конфіг змінився: значення, що не проходять перевірку за ним (значення переліку прибрано,
+        інша одиниця виміру), більше не застосовуються — інакше вони потрапили б у таблицю.
+        Їхні групи знову відкриті для пошуку й правок. Повертає характеристика → прибрані значення."""
+        by_name = {spec.name: spec for spec in specs}
+        dropped: dict[str, list[str]] = {}
+        for entry in self.groups.values():
+            values = entry.get("values")
+            if not isinstance(values, dict):
+                continue
+            for name in list(values):
+                spec = by_name.get(name)
+                found = values[name]
+                value = str(found.get("value", EMPTY_VALUE)) if isinstance(found, dict) else ""
+                if spec is None or value == EMPTY_VALUE:
+                    continue
+                try:
+                    valid = checked_value(value, spec) == value
+                except ResponseError:
+                    valid = False
+                if not valid:
+                    del values[name]
+                    if value not in dropped.setdefault(name, []):
+                        dropped[name].append(value)
+        if dropped:
+            self.save()
+        return dropped
+
+    @_locked
     def clear(self) -> None:
         self.groups, self._rows = {}, {}
         self.save()

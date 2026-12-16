@@ -668,3 +668,46 @@ def test_research_alone_does_not_ask_fields_again(tmp_path: Path) -> None:
     assert report.queued == 1  # IZOVAT можна шукати; скловата без марки — ні
     assert not report.budget_hit  # пошуку не просили — це не вичерпаний ліміт
     assert llm.research_prompts == [] and grouped.unfilled == 3
+
+
+@pytest.mark.parametrize(
+    ("field", "old", "new"),
+    [
+        ("клас", ["SW", "GW"], ["GW", "XPS"]),  # значення прибрали з переліку
+        ("густина", "густина в кг/м³, «35 кг/м³»", "густина в г/см³, «0.035 г/см³»"),  # інша одиниця
+    ],
+)
+def test_research_value_that_no_longer_fits_the_config_is_dropped(
+    tmp_path: Path, field: str, old, new
+) -> None:
+    """Збережене припущення не потрапляє в таблицю, якщо конфіг його вже не допускає."""
+    rows = ["Плита Izovat Fasad 10", "Плита Izovat Fasad 10 товщ."]
+
+    def fields(spec) -> dict:
+        if field == "клас":
+            return {"клас": spec}
+        return {"густина": {"type": "measure", "hint": spec}}
+
+    store = ResearchStore(tmp_path / "research.yml")
+    for row in rows:
+        gid = store.add_member("IZOVAT Fasad 10", row_key(row), row, researchable=True, fields=[field])
+    store.set(gid, field, "SW" if field == "клас" else "110 кг/м³", basis="", origin="analyst")
+    store.save()
+
+    def run(spec):
+        return parse_fields(
+            pl.DataFrame({COLUMN: rows}),
+            COLUMN,
+            MarketConfig.model_validate({"name": "A", "description": "B", "fields": fields(spec)}),
+            FakeLLM(lambda row, prompt: {"pattern": "Плита", "value": None}),
+            ValuePatterns(tmp_path / "patterns.yml").load(),
+            LoopOptions(),
+            research=ResearchStore(store.path).load(),
+        )
+
+    column = run(old).frame.columns[1]
+    assert run(old).frame[column].to_list() != [None, None]  # за старим конфігом значення діє
+    changed = run(new)
+    assert changed.frame[changed.frame.columns[1]].to_list() == [None, None]
+    assert changed.stats[0].dropped  # аналітик бачить, що прибрано
+    assert ResearchStore(store.path).load().value(gid, field) is None  # група знову відкрита

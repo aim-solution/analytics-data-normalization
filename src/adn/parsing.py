@@ -259,6 +259,8 @@ def parse_fields(
     base = [spec for spec in specs if not spec.is_derived]
     late = [spec for spec in specs if spec.is_derived]
     dropped = {spec.name: _drop_disallowed(spec, patterns, marks) for spec in base}
+    for name, values in store.drop_invalid(base).items():  # те саме для значень research
+        dropped[name] = tuple(dict.fromkeys([*dropped[name], *values]))
     for spec in base:
         if spec.is_measure:  # значення попередніх запусків — в один запис («3мм» → «3 мм»)
             patterns.rename_values(spec.name, lambda value, s=spec: measure_format(value, s))

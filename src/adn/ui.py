@@ -218,8 +218,8 @@ def print_parse_stats(scope_rows: int, stats: list[FieldStats]) -> None:
         if s.dropped:
             shown = ", ".join(s.dropped[:8]) + (" …" if len(s.dropped) > 8 else "")
             console.print(
-                f"[yellow]{s.name}: збережені значення поза переліком конфігу прибрано[/] ({shown}); "
-                "їхні рядки знову підуть у LLM."
+                f"[yellow]{s.name}: збережені значення, що не відповідають конфігу (перелік, одиниця), "
+                f"прибрано[/] ({shown}); їхні рядки буде вирішено знову."
             )
 
 
