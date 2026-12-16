@@ -666,4 +666,5 @@ def test_research_alone_does_not_ask_fields_again(tmp_path: Path) -> None:
     report = grouped.research
     assert report is not None and report.groups == 2 and report.searched == 0
     assert report.queued == 1  # IZOVAT можна шукати; скловата без марки — ні
+    assert not report.budget_hit  # пошуку не просили — це не вичерпаний ліміт
     assert llm.research_prompts == [] and grouped.unfilled == 3

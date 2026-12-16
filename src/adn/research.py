@@ -432,7 +432,8 @@ def run_research(
             queue.append((gid, wanted))
     report.queued = len(queue)
     if not allow_llm or max_search <= 0 or not queue:
-        report.budget_hit = bool(queue) and allow_llm
+        # «Ліміт вичерпано» — лише коли пошук був дозволений: групи без пошуку — свідомий вибір.
+        report.budget_hit = bool(queue) and allow_llm and max_search > 0
         return report
 
     decided_rows = {gid: rows_ for gid, rows_ in members.items()}
