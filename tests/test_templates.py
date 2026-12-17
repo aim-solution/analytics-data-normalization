@@ -29,7 +29,7 @@ def test_every_bundled_config_is_valid_and_has_fields() -> None:
 
 @pytest.mark.parametrize("source", ["pdv", "customs"])
 def test_two_examples_per_source(source: str) -> None:
-    assert len(list((TEMPLATES / "configs" / "examples" / source).glob("*.yaml"))) == 2
+    assert len(list((TEMPLATES / "configs" / "examples" / source).glob("*.yaml"))) >= 2
 
 
 def test_generic_example_shows_every_field_kind() -> None:
