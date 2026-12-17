@@ -35,6 +35,8 @@ class Market:
     commands: tuple[str, ...] = ("filter", "split", "parse")
     source: str = "customs"
     defaults: dict[str, int] = field(default_factory=dict)  # n / out за замовчуванням
+    # Розмітка рядок у рядок із сирим файлом (ПДВ: еталон — колонки того самого реєстру), для recon.
+    read_labels: Callable[[], pl.DataFrame] | None = None
 
 
 # ── Пластики 3920 ────────────────────────────────────────────────────────────
@@ -88,4 +90,75 @@ TIM = Market(
     defaults={"n": 20, "out": 40},  # ТІМ: parse — найдовший крок; 20 пар ≈ 3 позиції на страту
 )
 
-MARKETS = {market.name: market for market in (PLASTICS, TIM)}
+
+# ── ПДВ: розмітка рядок у рядок із сирим файлом ──────────────────────────────
+
+CACHE = Path("data/eval/_cache")
+PDV_KEY = "Реєстраційний №"
+
+
+def _cached(name: str, build: Callable[[], pl.DataFrame]) -> pl.DataFrame:
+    """Розмітку з великих книг читаємо один раз (сотні тисяч рядків), далі — parquet."""
+    path = CACHE / f"{name}.parquet"
+    if not path.exists():
+        CACHE.mkdir(parents=True, exist_ok=True)
+        build().write_parquet(path)
+    return pl.read_parquet(path)
+
+
+def _pet_labels() -> pl.DataFrame:
+    def build() -> pl.DataFrame:
+        lab = pl.read_excel(INPUT / "Триплекс_1.xlsx", sheet_name="20244069_ПЗ_1", infer_schema_length=None)
+        return lab.filter(pl.col("Код УКТЗЕД").cast(pl.String).str.starts_with("2309"))
+
+    return _cached("pet_labels", build)
+
+
+PET = Market(
+    name="pet",
+    raw=INPUT / "test_petfeed_triplex_raw.xlsx",
+    reference=INPUT / "Триплекс_1.xlsx",
+    config=Path("examples/pet-feed.config.yaml"),
+    raw_key=lambda f: f[PDV_KEY].cast(pl.String),
+    ref_key=lambda r: r[PDV_KEY].cast(pl.String),
+    ref_stratum=lambda r: r["Type of feed"].cast(pl.String) + " · " + r["Appointment"].cast(pl.String),
+    read_reference=lambda _: _pet_labels().filter(pl.col("Type") == "Корм для тварин"),
+    text_column="Номенклатура товарів/послуг",
+    commands=("filter", "parse"),
+    source="pdv",
+    defaults={"n": 40, "out": 40},
+    read_labels=_pet_labels,
+)
+
+BENT_LABELS = (
+    "Type", "Size Applicable", "Shape", "Length, m", "d1, m", "d2, m", "d3, m", "d4, m", "d5, m",
+    "Thickness, m", "Area, m2", "Weight, kg/m", "Weight, kg", "Length, r.m", "Price, hrn",
+    "Вага, кг", "Вага, тон", "Вартість, грн", "Вартість тис. грн.", "Метр погоний", "Тис. м.п.",
+)  # fmt: skip
+
+
+def _bent_labels() -> pl.DataFrame:
+    return _cached(
+        "bent_labels",
+        lambda: pl.read_excel(INPUT / "bent-steel-profile.xlsx", infer_schema_length=None),
+    )
+
+
+BENT = Market(
+    name="bent",
+    raw=INPUT / "bent-steel-profile.xlsx",
+    reference=INPUT / "bent-steel-profile.xlsx",
+    config=Path("examples/bent-steel-profile.config.yaml"),
+    raw_key=lambda f: f[PDV_KEY].cast(pl.String),
+    ref_key=lambda r: r[PDV_KEY].cast(pl.String),
+    ref_stratum=lambda r: r["Shape"].cast(pl.String),
+    read_reference=lambda _: _bent_labels().filter(pl.col("Type") == "Профіль"),
+    drop_raw=BENT_LABELS,
+    text_column="Номенклатура товарів/послуг",
+    commands=("filter", "parse"),
+    source="pdv",
+    defaults={"n": 40, "out": 60},
+    read_labels=_bent_labels,
+)
+
+MARKETS = {market.name: market for market in (PLASTICS, TIM, PET, BENT)}

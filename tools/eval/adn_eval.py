@@ -129,6 +129,8 @@ def cmd_run(args: argparse.Namespace) -> None:
         "split": ["-f", str(filtered), "-o", str(result)],
         "parse": ["-f", str(result), "--max-search", str(args.max_search)],
     }
+    if "split" not in market.commands:  # ПДВ: parse одразу з результату filter
+        steps["parse"] = ["-f", str(filtered), "-o", str(result), "--max-search", str(args.max_search)]
     for name in market.commands:
         env = dict(os.environ, COLUMNS="140", PYTHONUNBUFFERED="1")
         if name == "filter" and args.filter_model:
