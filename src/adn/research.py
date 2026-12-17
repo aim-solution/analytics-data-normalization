@@ -662,21 +662,26 @@ def apply_catalog_edits(
             # одиниці в hint читається як «100» і кожен запуск вважав би це правкою аналітика.
             if value == stored or value == _shown(stored, spec):
                 continue
-            store.set(
-                gid,
-                field_name,
-                value,
-                basis=str(current.get("basis", "")),
-                origin="analyst",
-                confidence=str(current.get("confidence", "")),
-                sources=[
-                    ResearchSource(s.get("title", ""), s.get("url", "")) for s in current.get("sources") or []
-                ],
-            )
+            # Упевненість і джерела стосувались значення пошуку, не правки: їх не переносимо, а в
+            # поясненні лишаємо, що давав пошук (повторна правка це пояснення зберігає).
+            store.set(gid, field_name, value, basis=_edit_basis(current), origin="analyst")
             changed += 1
     if changed:
         store.save()
     return changed
+
+
+def _edit_basis(current: dict[str, object]) -> str:
+    """Пояснення до правки аналітика: що давав пошук (якщо давав)."""
+    basis = str(current.get("basis") or "")
+    if not current or current.get("origin") == "analyst":
+        return basis
+    found = str(current.get("value") or "")
+    if found in ("", EMPTY_VALUE):
+        return f"пошук не знайшов: {basis}" if basis else ""
+    confidence = str(current.get("confidence") or "")
+    head = f"пошук давав «{found}»" + (f" ({confidence})" if confidence else "")
+    return f"{head}: {basis}" if basis else head
 
 
 def _same_cell(value: object, written: object) -> bool:

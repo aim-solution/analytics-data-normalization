@@ -831,3 +831,35 @@ def _catalog_row(store: ResearchStore, specs, gid: str) -> dict[str, object]:
     sheet = catalog_sheet(store, specs, report)
     [line] = sheet.rows
     return {name: cell.value for name, cell in zip(sheet.header, line, strict=True)}
+
+
+def test_analyst_edit_does_not_keep_the_search_confidence_and_sources() -> None:
+    """Звіт з Windows: правка аналітика зберігалась із впевненістю й джерелами пошуку — наче це знайшов
+    ADN. Тепер упевненості й джерел у правки немає, а пояснення каже, що давав пошук."""
+    specs = MarketConfig.model_validate(CONFIG).field_specs()
+    store = ResearchStore(None)
+    gid = store.add_member("IZOVAT Fasad 10", "k1", ROWS[0], researchable=True, fields=["густина"])
+    store.set(gid, "густина", "110 кг/м³", basis="сайт виробника", origin="model", sources=[SOURCE],
+              confidence="medium")
+    rows = [{**_catalog_row(store, specs, gid), "густина (кг/м³)": 95}]
+    assert apply_catalog_edits(store, rows, specs) == 1
+    entry = store.entry(gid, "густина")
+    assert entry["origin"] == "analyst" and entry["confidence"] == "" and entry["sources"] == []
+    assert entry["basis"] == "пошук давав «110 кг/м³» (medium): сайт виробника"
+
+    # Друга правка того ж значення: пояснення про пошук лишається, не «пошук давав 95».
+    rows = [{**_catalog_row(store, specs, gid), "густина (кг/м³)": 90}]
+    assert apply_catalog_edits(store, rows, specs) == 1
+    assert store.entry(gid, "густина")["basis"] == "пошук давав «110 кг/м³» (medium): сайт виробника"
+
+
+def test_analyst_value_for_a_group_search_did_not_fill_has_no_borrowed_basis() -> None:
+    specs = MarketConfig.model_validate(CONFIG).field_specs()
+    store = ResearchStore(None)
+    gid = store.add_member("скловата", "k1", ROWS[0], researchable=True, fields=["густина"])
+    store.set(gid, "густина", "", basis="не знайдено даних", origin="model", confidence="low")
+    rows = [{**_catalog_row(store, specs, gid), "густина (кг/м³)": 20}]
+    assert apply_catalog_edits(store, rows, specs) == 1
+    entry = store.entry(gid, "густина")
+    assert entry["value"] == "20 кг/м³" and entry["confidence"] == ""
+    assert entry["basis"] == "пошук не знайшов: не знайдено даних"
