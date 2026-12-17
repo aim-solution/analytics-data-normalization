@@ -162,6 +162,10 @@ gives the value), and stores the decision. Deciding what the value is stays with
   `a` saves the value for that exact row (`rows.yml`). `r` records "no value", so the row is never
   asked again. `s` leaves the proposal in the queue.
 
+  A row waiting in the queue is not sent to the model again: the next parse would get the same answer.
+  The stats table shows it as `N на review`, not as undecided, so it is no reason to rerun parse.
+  A rule learned later still decides it; `--fresh` asks it again.
+
 By default the file is updated in place (data only, no formatting). Use `-o out.xlsx` to write
 elsewhere; this is required when the workbook has more than one sheet.
 

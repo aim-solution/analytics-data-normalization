@@ -64,6 +64,7 @@ class FieldStats:
     uniques: int
     stale: int = 0  # збережених точних збігів, що не знаходять жодного рядка
     dropped: tuple[str, ...] = ()  # збережені значення, яких більше немає в переліку конфігу
+    waiting: int = 0  # рядків, чия пропозиція моделі чекає review (не входять в undecided)
 
 
 @dataclass(frozen=True)
@@ -249,7 +250,10 @@ def parse_fields(
         )
         pending.drop(spec.name, row_keys(final.texts.filter(final.settled)).to_list())
         out = _attach(out, catalog, final, spec)
-        stats.append(_stats(spec, catalog, final, patterns, marks, stale[spec.name], dropped[spec.name]))
+        waiting = _waiting(catalog, pending, spec.name)
+        stats.append(
+            _stats(spec, catalog, final, patterns, marks, stale[spec.name], dropped[spec.name], waiting)
+        )
     return ParseResult(frame=out, scope_rows=catalog.total_rows, stats=stats)
 
 
@@ -370,7 +374,9 @@ def _run_field(
     pending: PendingStore | None = None,
     stop: threading.Event | None = None,
 ) -> None:
-    given_up: pl.Series | None = None
+    # Рядок, чия пропозиція чекає review, вирішує аналітик: модель його не перепитує (та сама відповідь
+    # щоразу — лише витрата). Правило, що з'явиться пізніше, все одно його вирішить; --fresh — перепитає.
+    given_up = _waiting(catalog, pending, spec.name)
     system = extract_system(config, spec)
     absent = _no_digits(catalog, spec)
     used = 0
@@ -762,6 +768,14 @@ def _attach(frame: pl.DataFrame, catalog: Catalog, ledger: Ledger, spec: FieldSp
     return frame.drop(spec.name, column.name, strict=False).with_columns(column)
 
 
+def _waiting(catalog: Catalog, pending: PendingStore | None, field: str) -> pl.Series | None:
+    """Маска описів, чия пропозиція моделі чекає review (None — таких немає)."""
+    keys = list(pending.data.get(field, {})) if pending is not None else []
+    if not keys:
+        return None
+    return row_keys(catalog.texts).is_in(keys).alias("given_up")
+
+
 def _stats(
     spec: FieldSpec,
     catalog: Catalog,
@@ -770,15 +784,18 @@ def _stats(
     marks: RowMarks,
     stale: int,
     dropped: tuple[str, ...] = (),
+    waiting: pl.Series | None = None,
 ) -> FieldStats:
     settled = ledger.settled
     empty_mask = settled & (ledger.values == EMPTY_VALUE)
     counts = ledger.counts
+    held = ~settled & waiting if waiting is not None else ~settled & False
     return FieldStats(
         name=spec.name,
         filled=int(counts.filter(settled & ~empty_mask).sum() or 0),
         empty=int(counts.filter(empty_mask).sum() or 0),
-        undecided=int(counts.filter(~settled).sum() or 0),
+        undecided=int(counts.filter(~settled & ~held).sum() or 0),
+        waiting=int(counts.filter(held).sum() or 0),
         patterns=sum(len(p) for p in patterns.data.get(spec.name, {}).values())
         + sum(len(h) for h in marks.field_marks(spec.name).values()),
         uniques=len(catalog.texts),

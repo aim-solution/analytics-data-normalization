@@ -204,8 +204,11 @@ def print_parse_stats(scope_rows: int, stats: list[FieldStats]) -> None:
     table.add_column("не вирішено", justify="right", style="yellow")
     table.add_column("патернів", justify="right")
     for s in stats:
-        undecided = n(s.undecided) if s.undecided else "—"
-        table.add_row(s.name, n(s.filled), n(s.empty), undecided, n(s.patterns))
+        # Пропозиції на review — окремо: це не збій і не ліміт, рішення за аналітиком.
+        parts = [n(s.undecided)] if s.undecided else []
+        if s.waiting:
+            parts.append(f"{n(s.waiting)} на review")
+        table.add_row(s.name, n(s.filled), n(s.empty), " + ".join(parts) or "—", n(s.patterns))
     console.print(table)
     _warn_stale(sum(s.stale for s in stats))
     for s in stats:

@@ -548,7 +548,7 @@ def test_row_copy_without_value_in_text_is_not_stored(tmp_path: Path) -> None:
     llm = FakeLLM(lambda row, prompt: {"pattern": row, "value": "вологий"})
     result = parse_fields(frame, COLUMN, spec, llm, patterns, LoopOptions(retries=0))
     assert result.frame["тип"].to_list() == [None]
-    assert result.stats[0].undecided == 1
+    assert (result.stats[0].undecided, result.stats[0].waiting) == (0, 1)  # пропозиція — на review
     assert "тип" not in patterns.data
 
 
@@ -973,7 +973,7 @@ def test_measure_rejects_full_dimension_triple(tmp_path: Path) -> None:
         LoopOptions(retries=0),
     )
     assert result.frame["товщина (мм)"].to_list() == [None]
-    assert result.stats[0].undecided == 1
+    assert (result.stats[0].undecided, result.stats[0].waiting) == (0, 1)  # пропозиція — на review
 
 
 @pytest.mark.parametrize(
@@ -1108,7 +1108,7 @@ def test_measure_does_not_fallback_to_value_anchor(tmp_path: Path) -> None:
         LoopOptions(retries=0),
     )
     assert result.frame["товщина (мм)"].to_list() == [None]
-    assert result.stats[0].undecided == 1
+    assert (result.stats[0].undecided, result.stats[0].waiting) == (0, 1)  # пропозиція — на review
 
 
 def test_measure_prompt_asks_for_capture_group_without_brands() -> None:
@@ -1476,3 +1476,64 @@ def test_rows_outside_codes_are_excluded_without_llm(config, tmp_path: Path) -> 
     assert result.frame["include"].to_list() == [True, False]
     assert result.frame[COLUMN].to_list() == frame[COLUMN].to_list()
     assert (llm.usage.calls, result.stats.outside, result.stats.blank) == (1, 1, 0)
+
+
+def _waiting_setup(tmp_path: Path):
+    from adn.rules import PendingStore
+
+    spec = MarketConfig.model_validate(
+        {"name": "A", "description": "B", "fields": {"тип": ["вологий", "сухий"]}}
+    )
+    # Той самий опис двічі: «на review» рахується в рядках файлу, як і решта статистики.
+    frame = pl.DataFrame({COLUMN: ["Корм 1 кг", "Корм 1 кг", "Корм сухий 2 кг"]})
+    pending = PendingStore(tmp_path / "pending.yml")
+    return spec, frame, pending
+
+
+def test_row_waiting_for_review_is_not_asked_again(tmp_path: Path) -> None:
+    """Пропозиція в pending.yml — рішення за аналітиком: повторний parse не питає модель про цей рядок
+    (інакше той самий виклик і та сама пропозиція щоразу) і не рахує його «не розібраним»."""
+    spec, frame, pending = _waiting_setup(tmp_path)
+
+    def answer(row: str, prompt: str) -> dict:
+        if "сухий 2" in row:
+            return {"pattern": "сухий", "value": "сухий"}
+        return {"pattern": "гранули", "value": "сухий"}  # шаблону немає в рядку → на review
+
+    patterns = ValuePatterns(tmp_path / "patterns.yml")
+    options = LoopOptions(retries=0)
+    first = parse_fields(frame, COLUMN, spec, FakeLLM(answer), patterns, options, pending=pending)
+    assert [(s.undecided, s.waiting) for s in first.stats] == [(0, 2)]
+
+    again = parse_fields(
+        frame,
+        COLUMN,
+        spec,
+        FakeLLM(lambda row, prompt: pytest.fail(f"рядок на review не має йти в модель: {row}")),
+        patterns,
+        LoopOptions(retries=0),
+        pending=pending,
+    )
+    assert again.frame["тип"].to_list() == [None, None, "сухий"]
+    assert [(s.undecided, s.waiting) for s in again.stats] == [(0, 2)]
+    assert len(pending) == 1
+
+
+def test_row_waiting_for_review_is_decided_once_a_rule_covers_it(tmp_path: Path) -> None:
+    """Правило, що з'явилось пізніше (з іншого рядка чи правки), вирішує рядок — пропозиція знімається."""
+    spec, frame, pending = _waiting_setup(tmp_path)
+    pending.propose("тип", "Корм 1 кг", "сухий", "гранули", [])
+    patterns = ValuePatterns(tmp_path / "patterns.yml")
+    patterns.add("тип", "сухий", r"Корм")
+    result = parse_fields(
+        frame,
+        COLUMN,
+        spec,
+        FakeLLM(lambda row, prompt: pytest.fail("LLM не потрібна")),
+        patterns,
+        LoopOptions(),
+        pending=pending,
+    )
+    assert result.frame["тип"].to_list() == ["сухий"] * 3
+    assert [(s.undecided, s.waiting) for s in result.stats] == [(0, 0)]
+    assert len(pending) == 0

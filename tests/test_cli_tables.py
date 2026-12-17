@@ -254,3 +254,24 @@ def test_init_example_configs_load(tmp_path: Path) -> None:
     runner.invoke(cli.app, ["init", str(tmp_path)])
     for path in (tmp_path / "configs/examples").rglob("*.yaml"):
         load_config(path, require_fields=True)
+
+
+def test_rows_waiting_for_review_are_not_a_reason_to_rerun(
+    project: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Рядки з пропозицією на review — не «ліміт або збій»: без поради повторити parse, без повтору
+    в adn run (unfinished = 0), а в таблиці — «на review»."""
+    single = {**CONFIG, "fields": {"тип": ["вологий", "сухий"]}}
+    project["config"].write_text(yaml.safe_dump(single, allow_unicode=True), encoding="utf-8")
+    # Шаблону «гранули» немає в рядку — пропозиція йде на review.
+    monkeypatch.setattr(
+        cli, "_llm", lambda command: FakeLLM(lambda row, prompt: {"pattern": "гранули", "value": "сухий"})
+    )
+    args = ["pdv", "parse", "demo", "--config", str(project["config"]), "--file", str(project["source"])]
+    result = runner.invoke(cli.app, [*args, "--max-calls", "50"])
+    assert result.exit_code == 0, result.output
+    assert "на review" in result.output and "чекають рішення" in result.output
+    assert "Частину рядків не розібрано" not in result.output
+
+    step = cli._run_parse("demo", project["config"], project["source"], None, None, 50, False, cli.PDV)
+    assert step.unfinished == 0 and step.pending == 3
