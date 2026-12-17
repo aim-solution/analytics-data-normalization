@@ -415,3 +415,31 @@ def test_catalog_edit_survives_the_next_run(work: Path, monkeypatch: pytest.Monk
     assert read_table(result)["густина (кг/м³)"].to_list() == [95.0, 95.0, None]
     assert lookup_mismatches(result) == []
     assert (result.parent / "raw_result.prev.xlsx").is_file()
+
+
+def test_busy_result_stops_the_run_before_the_backup_is_replaced(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Файл відкрито в Excel (Windows не дає його записати): adn run зупиняється одразу, а попередня
+    копія .prev.xlsx лишається — інакше її затерла б копія того самого файлу, а запуск усе одно впав."""
+    import builtins
+
+    from adn import tables
+
+    result = tmp_path / "p_result.xlsx"
+    backup = tmp_path / "p_result.prev.xlsx"
+    write_table(pl.DataFrame({"a": ["новий"]}), result)
+    write_table(pl.DataFrame({"a": ["попередня копія"]}), backup)
+    real_open = builtins.open
+
+    def locked(path, mode="r", *args, **kwargs):
+        if Path(path) == result and any(m in mode for m in "wa+"):
+            raise PermissionError(13, "The process cannot access the file")
+        return real_open(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(tables, "open", locked, raising=False)
+    with pytest.raises(typer.Exit) as stop:
+        cli._keep_result_edits("p", tmp_path / "config.yaml", result)
+    assert stop.value.exit_code == 1
+    assert read_table(backup)["a"].to_list() == ["попередня копія"]
+    assert read_table(result)["a"].to_list() == ["новий"]

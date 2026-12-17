@@ -385,6 +385,25 @@ def _save(workbook: Workbook, path: Path) -> None:
     _save_with(workbook.save, path)
 
 
+def _busy(path: Path) -> str:
+    return (
+        f"Не вдалося записати {path.name}: файл відкрито в іншій програмі (ймовірно, Excel). "
+        "Закрийте його й повторіть."
+    )
+
+
+def ensure_writable(path: Path) -> None:
+    """Файл можна перезаписати — перевірка до роботи, а не після неї. Windows не дає відкрити на
+    запис книгу, відкриту в Excel (відкриття без запису файл не змінює). macOS файл не блокує."""
+    if not path.is_file():
+        return
+    try:
+        with open(path, "r+b"):
+            pass
+    except PermissionError as exc:
+        raise TableError(_busy(path)) from exc
+
+
 def _save_with(write, path: Path) -> None:
     """Запис у тимчасовий файл поруч і заміна: обірваний запис не псує попередній результат."""
     fd, tmp_name = tempfile.mkstemp(suffix=".xlsx", dir=path.parent)
@@ -393,10 +412,7 @@ def _save_with(write, path: Path) -> None:
         write(tmp_name)
         os.replace(tmp_name, path)
     except PermissionError as exc:
-        raise TableError(
-            f"Не вдалося записати {path.name}: файл відкрито в іншій програмі (ймовірно, Excel). "
-            "Закрийте його й повторіть."
-        ) from exc
+        raise TableError(_busy(path)) from exc
     finally:
         if os.path.exists(tmp_name):
             os.unlink(tmp_name)

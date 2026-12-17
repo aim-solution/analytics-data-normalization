@@ -43,6 +43,7 @@ from adn.splitting import SplitCache, split_rows
 from adn.steps import StepResult
 from adn.tables import (
     TableError,
+    ensure_writable,
     read_table,
     resolve_column,
     sheet_names,
@@ -305,6 +306,10 @@ def _keep_result_edits(project: str, config: Path, result: Path) -> tuple[int, P
     if not result.is_file():
         return 0, None
     backup = result.with_name(f"{result.stem}.prev{result.suffix}")
+    try:  # файл відкрито в Excel: зупинитись до копії, інакше вона затре попередню, а запуск впаде
+        ensure_writable(result)
+    except TableError as exc:
+        raise _fail_exit(exc) from exc
     try:
         shutil.copy2(result, backup)
         market = load_config(config, require_fields=True)
