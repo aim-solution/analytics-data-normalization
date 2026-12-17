@@ -21,7 +21,7 @@ from adn.research import RESEARCH_FILE
 from adn.steps import StepResult
 from adn.tables import TableError, peek_columns, resolve_column, sheet_names
 from adn.ui import console, fail, n
-from adn.workspace import init_workspace, is_workspace
+from adn.workspace import Refresh, init_workspace, is_workspace, refresh_workspace
 
 if TYPE_CHECKING:
     from adn.cli import Source
@@ -119,6 +119,7 @@ def default_project(stem: str) -> str:
 def _ensure_workspace(root: Path) -> None:
     if is_workspace(root):
         init_workspace(root, full=False)  # докладає відсутні папки й .env, решту не чіпає
+        _show_refresh(refresh_workspace(root))  # нова версія ADN: свої docs/ і приклади — оновити
         return
     if not dialogs.confirm(
         "Створити робочу структуру в цій папці?",
@@ -127,6 +128,18 @@ def _ensure_workspace(root: Path) -> None:
         raise typer.Exit(0)
     init_workspace(root)
     dialogs.done("Робоча структура", "створено")
+
+
+def _show_refresh(done: Refresh | None) -> None:
+    if done is None:
+        return
+    dialogs.done("ADN оновлено", f"{done.old or '0.5.0'} → {done.new}")
+    if done.updated or done.created:
+        dialogs.done("Документація й приклади", "оновлено (docs/, configs/examples/)")
+    for source, kept in done.moved:
+        console.print(f"[yellow]{source}[/] ви змінювали — збережено як [bold]{kept}[/]")
+    if done.moved:
+        console.print("[dim]Нова версія файлу — на старому місці; ваші конфіги в configs/ не змінено.[/]")
 
 
 def _until_done(label: str, run: Callable[[bool], StepResult], max_calls: int) -> StepResult:
