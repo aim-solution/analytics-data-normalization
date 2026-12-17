@@ -793,6 +793,7 @@ def catalog_sheet(
             name for name in header if name in (GROUP_COLUMN, OPEN_COLUMN) or name.startswith(WRITTEN_PREFIX)
         ],
         choices={columns[spec.name]: spec.values for spec in base if spec.is_closed},
+        numbers=[columns[spec.name] for spec in base if spec.is_measure],
         widths=widths,
     )
 

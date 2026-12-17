@@ -350,7 +350,28 @@ def test_closed_field_gets_dropdown_on_its_catalog_column(tmp_path: Path) -> Non
     validations = load_workbook(path)["Catalog"].data_validations.dataValidation
     column = sheet.header.index("тип") + 1
     letter = "ABCDEFGHIJ"[column - 1]
-    assert [(v.formula1, str(v.sqref)) for v in validations] == [('"SW,GW"', f"{letter}2")]
+    lists = [(v.formula1, str(v.sqref)) for v in validations if v.type == "list"]
+    assert lists == [('"SW,GW"', f"{letter}2")]
+
+
+def test_measure_column_in_catalog_takes_only_a_number(tmp_path: Path) -> None:
+    """Звіт з Windows: «90-100» у клітинці виміру Excel приймав, і текст одразу йшов у дані (формула),
+    а ADN відхиляв його лише наступним запуском. Тепер Excel сам не дає вписати не число."""
+    from adn.tables import write_research_workbook
+
+    store = ResearchStore(None)
+    gid = store.add_member("Alpha", "k1", "Плита Alpha", researchable=True, fields=["густина"])
+    store.set(gid, "густина", "110 кг/м³", basis="b", origin="model")
+    report = research.ResearchReport(groups=1, group_rows={gid: 1}, open_fields={gid: ["густина"]})
+    sheet = catalog_sheet(store, MarketConfig.model_validate(CONFIG).field_specs(), report)
+    path = tmp_path / "book.xlsx"
+    write_research_workbook(pl.DataFrame({"a": [1]}), path, catalog=sheet, cells=[])
+    validations = load_workbook(path)["Catalog"].data_validations.dataValidation
+    letter = "ABCDEFGHIJ"[sheet.header.index("густина (кг/м³)")]
+    numbers = [v for v in validations if v.type == "decimal"]
+    assert [str(v.sqref) for v in numbers] == [f"{letter}2"]  # лише видима колонка, не прихована adn:
+    assert numbers[0].errorStyle in (None, "stop") and numbers[0].allow_blank  # очистити можна
+    assert "числ" in numbers[0].error
 
 
 def test_stale_catalog_is_not_read_as_analyst_edits() -> None:

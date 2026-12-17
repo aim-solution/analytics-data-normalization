@@ -144,6 +144,7 @@ class CatalogSheet:
     fields: dict[str, str] = field(default_factory=dict)
     hidden: Sequence[str] = ()
     choices: dict[str, Sequence[str]] = field(default_factory=dict)
+    numbers: Sequence[str] = ()  # колонки вимірів: Excel приймає лише число
     widths: dict[str, float] = field(default_factory=dict)
 
 
@@ -356,6 +357,25 @@ def _add_choices(sheet, spec: CatalogSheet, header: list[str]) -> None:
         sheet.data_validation(
             1, position, rows, position,
             {"validate": "list", "source": list(allowed), "ignore_blank": True, "error_type": "warning"},
+        )
+    for column in spec.numbers:
+        if column not in header or not rows:
+            continue
+        position = header.index(column)
+        # Заборона, не попередження: клітинка одразу йде формулою в дані, а ADN приймає лише одне число
+        # в одиниці колонки — «90-100» чи «≈100» інакше потрапили б у дані до наступного запуску.
+        sheet.data_validation(
+            1, position, rows, position,
+            {
+                "validate": "decimal",
+                "criteria": "between",
+                "minimum": -1e15,
+                "maximum": 1e15,
+                "ignore_blank": True,
+                "error_title": "Потрібне число",
+                "error_message": f"Одне число в одиниці з назви колонки «{column}», наприклад 95. "
+                "Діапазон чи текст ADN не прийме.",
+            },
         )
 
 
