@@ -262,6 +262,10 @@ gives the value), and stores the decision. Deciding what the value is stays with
   does not state it, so the row is never asked again (with `--research`, the web may still fill it).
   "Пропустити" leaves the proposal in the queue.
 
+  A row waiting in the queue is not sent to the model again: the next parse would get the same answer.
+  The stats table shows it as `N на review`, not as undecided, so it is no reason to rerun parse.
+  A rule learned later still decides it; `--fresh` asks it again.
+
 By default the file is updated in place (data only, no formatting). With research, `parse` writes
 two sheets, `data` and `Catalog`, and accepts such a workbook in place. Any other multi-sheet workbook
 needs `-o out.xlsx`.
