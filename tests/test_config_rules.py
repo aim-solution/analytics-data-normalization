@@ -37,27 +37,26 @@ def write(tmp_path: Path, text: str) -> Path:
 def test_thermal_insulation_example_config_loads() -> None:
     cfg = load_config(TEMPLATES / "customs" / "thermal-insulation.config.yaml", require_fields=True)
     assert cfg.name == "Теплоізоляційні матеріали"
-    specs = cfg.field_specs()
-    assert [s.name for s in specs] == [
-        "тип",
-        "форма",
-        "Brand",
-        "Subbrand",
-        "товщина",
-        "густина",
-    ]
-    assert specs[0].kind is FieldKind.ENUM
-    assert specs[0].hint
-    assert specs[2].kind is FieldKind.TEXT
-    assert specs[4].is_measure and specs[5].is_measure
+    specs = {s.name: s for s in cfg.field_specs()}
+    assert list(specs) == ["тип", "форма", "Brand", "Subbrand", "товщина", "густина", "розміри"]
+    assert specs["тип"].kind is FieldKind.ENUM and specs["тип"].hint
+    assert specs["Brand"].kind is FieldKind.TEXT
+    assert specs["товщина"].is_measure and specs["густина"].is_measure
+    # Товщина — з розмірів виробу, а не з тексту; коди УКТЗЕД звужують filter.
+    assert specs["товщина"].is_derived and specs["товщина"].source == "розміри"
+    assert not specs["розміри"].is_derived
+    assert cfg.codes == ["6806", "701980", "392111", "392590"]
 
 
-def test_advertising_sheets_example_config_loads() -> None:
-    cfg = load_config(TEMPLATES / "customs" / "advertising-sheets.config.yaml", require_fields=True)
-    specs = cfg.field_specs()
-    assert [s.name for s in specs] == ["тип", "Brand", "розмір", "товщина", "кг", "м²"]
-    assert specs[0].kind is FieldKind.ENUM and len(specs[0].values) == 12
-    assert all(s.is_measure for s in specs[3:])
+@pytest.mark.parametrize("source", ["customs", "pdv"])
+def test_advertising_sheets_example_config_loads(source: str) -> None:
+    cfg = load_config(TEMPLATES / source / "advertising-sheets.config.yaml", require_fields=True)
+    specs = {s.name: s for s in cfg.field_specs()}
+    extra = ["кг", "м²"] if source == "customs" else []
+    assert list(specs) == ["тип", "Brand", "товщина", "розміри", *extra]
+    assert specs["тип"].kind is FieldKind.ENUM and len(specs["тип"].values) == 12
+    assert specs["товщина"].is_measure and specs["товщина"].source == "розміри"
+    assert all(specs[name].is_measure for name in extra)
 
 
 def test_config_loads_free_and_closed_fields(tmp_path: Path) -> None:

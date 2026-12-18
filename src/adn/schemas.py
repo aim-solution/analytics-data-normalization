@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from typing import TypeVar
+from typing import Literal, TypeVar
 
 from pydantic import BaseModel, ConfigDict, ValidationError, field_validator, model_validator
 
@@ -104,6 +104,69 @@ class ExtractAnswer(BaseModel):
         if value is not None and value <= 0:
             raise ValueError("scale має бути додатним числом або null")
         return None if value == 1 else value
+
+
+class ResearchItem(BaseModel):
+    """research: припущення про одну невизначену характеристику рядка."""
+
+    model_config = ConfigDict(extra="ignore", str_strip_whitespace=True)
+
+    field: str
+    value: str | None = None
+    basis: str = ""  # коротко: на чому припущення і яке джерело його підтверджує
+    # high — джерело прямо про цей товар; medium — про лінійку/виробника; low — за аналогами
+    confidence: Literal["high", "medium", "low"] | None = None
+
+    @field_validator("confidence", mode="before")
+    @classmethod
+    def _confidence(cls, value: object) -> object:
+        return value.strip().lower() if isinstance(value, str) and value.strip() else None
+
+    _blank = field_validator("value", mode="before")(_blank_to_none)
+
+
+class ResearchAnswer(BaseModel):
+    """research: припущення по всіх запитаних характеристиках одного товару."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    items: list[ResearchItem]
+
+
+class ResearchGroup(BaseModel):
+    """research: описи, які відповідає один пошук (той самий товар чи лінійка виробника)."""
+
+    model_config = ConfigDict(extra="ignore", str_strip_whitespace=True)
+
+    subject: str  # що ідентифікує товар для пошуку: виробник + лінійка/модель
+    rows: list[int]
+    researchable: bool = True  # false — у рядках немає за чим шукати (немає виробника, моделі)
+    fields: list[str] = []  # які з відсутніх характеристик пошук за subject може встановити
+
+
+class GroupAnswer(BaseModel):
+    """research: групи невирішених описів."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    groups: list[ResearchGroup]
+
+
+class DeriveItem(BaseModel):
+    """Похідна характеристика: значення для одного значення характеристики-джерела."""
+
+    model_config = ConfigDict(extra="ignore", str_strip_whitespace=True)
+
+    id: int
+    value: str | None = None
+
+    _blank = field_validator("value", mode="before")(_blank_to_none)
+
+
+class DeriveAnswer(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    items: list[DeriveItem]
 
 
 class SplitItem(BaseModel):

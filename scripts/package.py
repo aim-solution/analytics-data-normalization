@@ -20,6 +20,7 @@ from pathlib import Path
 TOP = "ADN"
 REQUIRED = (
     ".env",
+    ".adn-workspace.yml",  # версія папки: наступний реліз оновить docs/ і приклади сам
     "configs/examples/pdv/pet-feed.config.yaml",
     "configs/examples/customs/thermal-insulation.config.yaml",
     "configs/examples/generic-annotated.config.yaml",

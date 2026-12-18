@@ -141,6 +141,23 @@ def test_expired_vertex_login_is_recognised_and_explained(raw: str) -> None:
     assert not doctor.needs_relogin("429 RESOURCE_EXHAUSTED", vertex)
 
 
+def test_ping_gives_up_when_the_network_does_not_answer() -> None:
+    import threading
+
+    release = threading.Event()
+
+    class Hanging:
+        def generate(self, **kwargs: object) -> str:
+            release.wait(5)  # «мовчазна» мережа: відповіді немає
+            return ""
+
+    try:
+        result = doctor.ping(settings(provider="vertex", project="p"), lambda s: Hanging(), timeout=0.2)
+    finally:
+        release.set()
+    assert not result.ok and "не відповів" in result.detail and not result.relogin
+
+
 def test_ping_reports_success_and_explained_failure() -> None:
     class Ok:
         def generate(self, **kwargs: object) -> str:
@@ -288,16 +305,23 @@ def test_expired_login_without_gcloud_points_to_install(
     assert log == ["ping"]
 
 
-def test_relogin_that_keeps_failing_stops_after_attempt_limit(
+def test_relogin_is_offered_once_then_failure_is_explained(
     clean_env: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     log = _expired_vertex(clean_env, monkeypatch)
-    # вхід «успішний», але ping далі падає
+    # вхід «успішний», але ping далі падає: браузер не відкривається повторно
     monkeypatch.setattr(doctor, "login_gcloud", lambda g: log.append("login") or True)
-    monkeypatch.setattr(typer, "confirm", lambda *a, **k: True)
+    asked: list[str] = []
+
+    def confirm(text: str, **k: object) -> bool:
+        asked.append(text)
+        return "Повторити вхід" in text  # на «Змінити налаштування доступу?» відповідаємо «ні»
+
+    monkeypatch.setattr(typer, "confirm", confirm)
     with pytest.raises(typer.Exit):
         onboarding.ensure_ready(clean_env)
-    assert log.count("login") == onboarding.MAX_ATTEMPTS  # не зациклюється
+    assert log.count("login") == 1
+    assert any("Змінити налаштування" in text for text in asked)
 
 
 def test_failed_login_stops_with_manual_command(
@@ -363,6 +387,15 @@ def test_check_config_command(tmp_path: Path) -> None:
     assert result.exit_code == 0
     assert "вільний текст" in result.output and "перелік із 2 значень" in result.output
     assert "вимір" in result.output and "Опис короткий" in result.output
+
+    derived = tmp_path / "derived.yaml"
+    derived.write_text(
+        'name: М\ndescription: д\nfields:\n  "розміри": "мм"\n'
+        '  "товщина":\n    type: measure\n    from: розміри\n    hint: "в мм, «50 мм»"\n',
+        encoding="utf-8",
+    )
+    shown = runner.invoke(cli.app, ["check-config", str(derived)])
+    assert shown.exit_code == 0 and "похідна від «розміри»" in shown.output
 
     bad = tmp_path / "bad.yaml"
     bad.write_text("name: М\ndescription: д\nfields:\n  include: x\n", encoding="utf-8")
