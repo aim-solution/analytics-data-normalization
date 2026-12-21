@@ -65,7 +65,8 @@ def test_project_of_the_previous_version_gives_the_same_result_without_the_model
     assert frame.columns[2:] == ["include", "TM", "призначення", "тип", "вага"]
     assert frame.drop("Номенклатура товарів/послуг").rows() == EXPECTED
     for name in ("patterns.yml", "pending.yml", "include_patterns.yml", "exclude_patterns.yml"):
-        saved = (tmp_path / "data" / "output" / "p" / name).read_bytes()
+        # ADN пише файли рішень текстом: на Windows — з \r\n, як і 0.5.0 там; порівнюємо вміст.
+        saved = (tmp_path / "data" / "output" / "p" / name).read_bytes().replace(b"\r\n", b"\n")
         assert saved == (FIXTURE / name).read_bytes(), f"{name} переписано — потрібна міграція?"
 
 
