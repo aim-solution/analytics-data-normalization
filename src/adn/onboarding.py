@@ -61,7 +61,8 @@ def _vertex_login(root: Path, *, expired: bool = False) -> None:
     why = "Термін дії входу минув. " if expired else ""
     if not dialogs.confirm(
         "Виконати вхід у Google Cloud зараз?" if not expired else "Повторити вхід у Google Cloud зараз?",
-        note=f"{why}Відкриється браузер — увійдіть робочим обліковим записом.",
+        note=f"{why}Відкриється браузер — увійдіть робочим обліковим записом. "
+        "Якщо він не відкрився, скопіюйте посилання з цього вікна. Скасувати: Ctrl+C.",
     ):
         console.print(f"Вхід можна виконати самостійно: {doctor.ADC_LOGIN}")
         raise typer.Exit(1)
@@ -82,6 +83,7 @@ def ensure_ready(root: Path, *, online: bool = True) -> LLMSettings:
 
     Виходить із кодом 1, якщо користувач відмовився виправляти або спроби вичерпано.
     """
+    relogged = False  # повторний вхід пропонуємо раз: далі це вже не прострочений токен, а немає доступу
     for _ in range(MAX_ATTEMPTS):
         try:
             settings = doctor.load_settings()
@@ -109,7 +111,8 @@ def ensure_ready(root: Path, *, online: bool = True) -> LLMSettings:
         show(result)
         if result.ok:
             return settings
-        if result.relogin:
+        if result.relogin and not relogged:
+            relogged = True
             _vertex_login(root, expired=True)  # з'ясовує gcloud, питає згоду, виходить при відмові
             continue
         if not dialogs.confirm("Змінити налаштування доступу?"):

@@ -9,6 +9,7 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -154,20 +155,40 @@ def explain_llm_error(text: str, settings: LLMSettings) -> str:
     return text
 
 
-def ping(settings: LLMSettings, factory: Callable[[LLMSettings], LLMClient] = create_client) -> Check:
+PING_TIMEOUT_SEC = 25.0  # без цього «мовчазна» мережа (VPN, проксі) тримає старт понад хвилину
+
+
+def ping(
+    settings: LLMSettings,
+    factory: Callable[[LLMSettings], LLMClient] = create_client,
+    timeout: float = PING_TIMEOUT_SEC,
+) -> Check:
     """Мінімальний запит (десятки токенів): збій ключа чи мережі видно одразу, а не посеред прогону."""
     name = "З'єднання з LLM"
-    try:
-        factory(settings).generate(
-            system="Відповідай лише JSON.",
-            prompt='Поверни {"ok": true}.',
-            schema=_Ping,
-            max_output_tokens=64,
-        )
-    except Exception as exc:  # SDK кидає власні типи; усі мають бути пояснені, а не обірвати старт
-        return Check(
-            name, False, explain_llm_error(str(exc), settings), relogin=needs_relogin(str(exc), settings)
-        )
+    outcome: dict[str, BaseException | None] = {}
+
+    def call() -> None:
+        try:
+            factory(settings).generate(
+                system="Відповідай лише JSON.",
+                prompt='Поверни {"ok": true}.',
+                schema=_Ping,
+                max_output_tokens=64,
+            )
+            outcome["error"] = None
+        except BaseException as exc:  # SDK кидає власні типи; усі мають бути пояснені, а не обірвати старт
+            outcome["error"] = exc
+
+    worker = threading.Thread(target=call, daemon=True)  # daemon: завислий запит не тримає вихід
+    worker.start()
+    worker.join(timeout)
+    if worker.is_alive():
+        detail = f"Google не відповів за {timeout:.0f} с. Перевірте мережу, VPN або проксі й повторіть."
+        return Check(name, False, detail)
+    error = outcome.get("error")
+    if error is not None:
+        text = str(error)
+        return Check(name, False, explain_llm_error(text, settings), relogin=needs_relogin(text, settings))
     return Check(name, True, f"відповідь отримано ({settings.model})")
 
 
